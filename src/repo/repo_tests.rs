@@ -1,14 +1,21 @@
 use super::*;
 use crate::config::AppConfig;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEST_DB_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn test_config() -> AppConfig {
     AppConfig::load().expect("测试环境应能加载默认配置")
 }
 
 async fn sqlite_repo() -> SqliteRepo {
-    SqliteRepo::new(&test_config())
+    // 每个用例使用独立临时 SQLite 文件，避免并发测试共享同一样例库互相清空。
+    let n = TEST_DB_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let db_path =
+        std::env::temp_dir().join(format!("wp-rust-test-{}-{}.sqlite", std::process::id(), n));
+    SqliteRepo::new_at(&test_config(), db_path)
         .await
-        .expect("SQLite 样例库应能初始化并播种")
+        .expect("SQLite 临时库应能初始化并播种")
 }
 
 #[tokio::test]
@@ -483,6 +490,77 @@ async fn post_can_be_trashed_and_deleted_permanently() {
     // 不存在的文章返回 404 口径。
     assert!(repo.trash_post(999_999).await.is_err());
     assert!(repo.delete_post_permanently(999_999).await.is_err());
+}
+
+#[tokio::test]
+async fn post_slug_gets_unique_suffix_on_conflict() {
+    let repo = sqlite_repo().await;
+
+    let make = |slug: &str| PostWriteRequest {
+        title: "slug 冲突临时文章".to_string(),
+        content: "正文".to_string(),
+        excerpt: String::new(),
+        slug: slug.to_string(),
+        status: "draft".to_string(),
+        post_type: "post".to_string(),
+        author_id: Some(1),
+        comment_status: "open".to_string(),
+        terms: vec![],
+    };
+
+    let id_a = repo
+        .upsert_post(&make("reg-slug-base"))
+        .await
+        .expect("A 新建失败");
+    let id_b = repo
+        .upsert_post(&make("reg-slug-base"))
+        .await
+        .expect("B 新建失败");
+    let id_c = repo
+        .upsert_post(&make("reg-slug-base"))
+        .await
+        .expect("C 新建失败");
+
+    let slug_a = repo.get_post_by_id(id_a).await.unwrap().unwrap().slug;
+    let slug_b = repo.get_post_by_id(id_b).await.unwrap().unwrap().slug;
+    let slug_c = repo.get_post_by_id(id_c).await.unwrap().unwrap().slug;
+    assert_eq!(slug_a, "reg-slug-base");
+    assert_eq!(slug_b, "reg-slug-base-2");
+    assert_eq!(slug_c, "reg-slug-base-3");
+
+    // 更新 A 抢占 B 的 slug：排除自身后输入 slug 冲突，按 WP 口径继续追加编号。
+    repo.update_post(id_a, &make("reg-slug-base-2"))
+        .await
+        .expect("A 更新失败");
+    let slug_a_after = repo.get_post_by_id(id_a).await.unwrap().unwrap().slug;
+    assert_eq!(slug_a_after, "reg-slug-base-2-2");
+
+    // 空 slug 按标题生成；标题清洗后为空时兜底为 post 开头。
+    let empty = PostWriteRequest {
+        title: "纯中文标题".to_string(),
+        content: "正文".to_string(),
+        excerpt: String::new(),
+        slug: String::new(),
+        status: "draft".to_string(),
+        post_type: "post".to_string(),
+        author_id: Some(1),
+        comment_status: "open".to_string(),
+        terms: vec![],
+    };
+    let id_empty = repo.upsert_post(&empty).await.expect("空 slug 新建失败");
+    let slug_empty = repo.get_post_by_id(id_empty).await.unwrap().unwrap().slug;
+    assert!(!slug_empty.is_empty());
+    assert!(
+        slug_empty.starts_with("post"),
+        "空 slug 兜底应为 post 系列，实际 {slug_empty}"
+    );
+
+    // 清理临时文章，避免污染共享 SQLite 样例库上的其他用例。
+    for temp_id in [id_a, id_b, id_c, id_empty] {
+        repo.delete_post_permanently(temp_id)
+            .await
+            .expect("临时文章清理失败");
+    }
 }
 
 trait SettingsWriteTestExt {

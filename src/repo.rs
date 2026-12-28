@@ -221,6 +221,39 @@ pub trait Repo: Send + Sync {
     async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> RepoResult<()>;
     async fn trash_post(&self, post_id: i64) -> RepoResult<()>;
     async fn delete_post_permanently(&self, post_id: i64) -> RepoResult<()>;
+    async fn slug_exists(&self, post_type: &str, slug: &str, exclude_id: i64) -> RepoResult<bool>;
+
+    /// 对齐 WP `wp_unique_post_slug`：基础 slug 被同类型其他文章占用时，按 -2、-3 递增编号。
+    /// 优先采用提交 slug，为空则按标题生成；清洗后仍为空时兜底为 `post`。
+    async fn unique_post_slug(
+        &self,
+        post_type: &str,
+        preferred: &str,
+        title: &str,
+        exclude_id: i64,
+    ) -> RepoResult<String> {
+        let base = {
+            let cleaned = if preferred.trim().is_empty() {
+                slugify(title)
+            } else {
+                slugify(preferred)
+            };
+            if cleaned.is_empty() {
+                "post".to_string()
+            } else {
+                cleaned
+            }
+        };
+        let mut candidate = base.clone();
+        let mut suffix = 2;
+        loop {
+            if !self.slug_exists(post_type, &candidate, exclude_id).await? {
+                return Ok(candidate);
+            }
+            candidate = format!("{}-{}", base, suffix);
+            suffix += 1;
+        }
+    }
     async fn list_admin_terms(&self, taxonomy: Option<&str>) -> RepoResult<Vec<TermSummary>>;
     async fn get_term_by_id(&self, term_id: i64) -> RepoResult<Option<TermSummary>>;
     async fn upsert_term(&self, request: &TermWriteRequest) -> RepoResult<i64>;
@@ -318,6 +351,11 @@ pub struct SqliteRepo {
 impl SqliteRepo {
     pub async fn new(config: &AppConfig) -> anyhow::Result<Self> {
         let db_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/sample.sqlite");
+        Self::new_at(config, db_path).await
+    }
+
+    /// 以指定数据库文件路径构造仓库；测试可为每个用例使用独立临时库，避免并发共享同一样例库。
+    async fn new_at(config: &AppConfig, db_path: PathBuf) -> anyhow::Result<Self> {
         let db_url = db_path.to_string_lossy().replace('\\', "/");
         let url = format!("sqlite://{db_url}?mode=rwc");
         let pool = SqlitePool::connect(&url).await?;
@@ -1149,9 +1187,11 @@ impl Repo for MysqlRepo {
         } else {
             request.comment_status.clone()
         };
-        let slug = request.slug.trim().to_string();
         let status = normalize_post_status(&request.status);
         let post_type = normalize_post_type(&request.post_type);
+        let slug = self
+            .unique_post_slug(&post_type, &request.slug, &request.title, 0)
+            .await?;
 
         let mut tx = self.pool.begin().await?;
         sqlx::query(&format!(
@@ -1206,6 +1246,9 @@ impl Repo for MysqlRepo {
         let now = chrono_now_string();
         let status = normalize_post_status(&request.status);
         let post_type = normalize_post_type(&request.post_type);
+        let slug = self
+            .unique_post_slug(&post_type, &request.slug, &request.title, post_id)
+            .await?;
         let comment_status = if request.comment_status.is_empty() {
             "open".to_string()
         } else {
@@ -1226,7 +1269,7 @@ impl Repo for MysqlRepo {
         .bind(&request.title)
         .bind(&request.content)
         .bind(&request.excerpt)
-        .bind(&request.slug)
+        .bind(&slug)
         .bind(&status)
         .bind(&post_type)
         .bind(&comment_status)
@@ -1306,6 +1349,20 @@ impl Repo for MysqlRepo {
         tx.commit().await?;
         self.recompute_term_counts().await?;
         Ok(())
+    }
+
+    async fn slug_exists(&self, post_type: &str, slug: &str, exclude_id: i64) -> RepoResult<bool> {
+        let row = sqlx::query(&format!(
+            "SELECT COUNT(*) AS n FROM {posts} WHERE post_type = ? AND post_name = ? AND ID <> ?",
+            posts = self.posts,
+        ))
+        .bind(post_type)
+        .bind(slug)
+        .bind(exclude_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let n: i64 = row.try_get("n")?;
+        Ok(n > 0)
     }
 
     async fn terms_for_post(&self, post_id: i64) -> RepoResult<Vec<TermSummary>> {
@@ -1965,9 +2022,11 @@ impl Repo for SqliteRepo {
         } else {
             request.comment_status.clone()
         };
-        let slug = request.slug.trim().to_string();
         let status = normalize_post_status(&request.status);
         let post_type = normalize_post_type(&request.post_type);
+        let slug = self
+            .unique_post_slug(&post_type, &request.slug, &request.title, 0)
+            .await?;
 
         let mut tx = self.pool.begin().await?;
         sqlx::query(&format!(
@@ -2018,6 +2077,9 @@ impl Repo for SqliteRepo {
         let now = chrono_now_string();
         let status = normalize_post_status(&request.status);
         let post_type = normalize_post_type(&request.post_type);
+        let slug = self
+            .unique_post_slug(&post_type, &request.slug, &request.title, post_id)
+            .await?;
         let comment_status = if request.comment_status.is_empty() {
             "open".to_string()
         } else {
@@ -2037,7 +2099,7 @@ impl Repo for SqliteRepo {
         .bind(&request.title)
         .bind(&request.content)
         .bind(&request.excerpt)
-        .bind(&request.slug)
+        .bind(&slug)
         .bind(&status)
         .bind(&post_type)
         .bind(&comment_status)
@@ -2116,6 +2178,20 @@ impl Repo for SqliteRepo {
         tx.commit().await?;
         self.recompute_term_counts().await?;
         Ok(())
+    }
+
+    async fn slug_exists(&self, post_type: &str, slug: &str, exclude_id: i64) -> RepoResult<bool> {
+        let row = sqlx::query(&format!(
+            "SELECT COUNT(*) AS n FROM {posts} WHERE post_type = ? AND post_name = ? AND ID <> ?",
+            posts = self.posts,
+        ))
+        .bind(post_type)
+        .bind(slug)
+        .bind(exclude_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let n: i64 = row.try_get("n")?;
+        Ok(n > 0)
     }
 
     async fn post_distribution(&self) -> RepoResult<Vec<(String, i64)>> {
