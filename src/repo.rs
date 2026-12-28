@@ -281,8 +281,15 @@ pub trait Repo: Send + Sync {
     async fn create_comment(&self, request: &CommentWriteRequest) -> RepoResult<i64>;
     async fn attachment_by_id(&self, attachment_id: i64) -> RepoResult<Option<AttachmentSummary>>;
     async fn thumbnail_for_post(&self, post_id: i64) -> RepoResult<Option<AttachmentSummary>>;
-    /// 媒体列表；`query` 为 Some 时按标题、slug、文件名做模糊匹配。
-    async fn list_attachments(&self, query: Option<&str>) -> RepoResult<Vec<AttachmentRecord>>;
+    /// 媒体列表；`query` 为 Some 时按标题、slug、文件名做模糊匹配，`limit`/`offset` 分页。
+    async fn list_attachments(
+        &self,
+        query: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> RepoResult<Vec<AttachmentRecord>>;
+    /// 媒体列表总数；与 `list_attachments` 同一筛选条件。
+    async fn count_attachments(&self, query: Option<&str>) -> RepoResult<i64>;
     async fn create_attachment(&self, request: &AttachmentWriteRequest) -> RepoResult<i64>;
     /// 删除附件记录及其 postmeta；不存在返回 NotFound。不级联清理物理文件与文章封面引用。
     async fn delete_attachment(&self, attachment_id: i64) -> RepoResult<()>;
@@ -1634,7 +1641,12 @@ impl Repo for MysqlRepo {
         self.attachment_by_id(thumbnail_id).await
     }
 
-    async fn list_attachments(&self, query: Option<&str>) -> RepoResult<Vec<AttachmentRecord>> {
+    async fn list_attachments(
+        &self,
+        query: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> RepoResult<Vec<AttachmentRecord>> {
         let like = query
             .map(str::trim)
             .filter(|q| !q.is_empty())
@@ -1658,6 +1670,7 @@ impl Repo for MysqlRepo {
             LEFT JOIN {postmeta} meta ON meta.post_id = p.ID AND meta.meta_key = '_wp_attachment_metadata'
             {where_clause}
             ORDER BY p.post_date DESC, p.ID DESC
+            LIMIT ? OFFSET ?
             "#,
             posts = self.posts,
             postmeta = self.postmeta,
@@ -1667,8 +1680,39 @@ impl Repo for MysqlRepo {
         if let Some(like) = &like {
             sql_query = sql_query.bind(like).bind(like).bind(like);
         }
+        sql_query = sql_query.bind(limit).bind(offset);
         let rows = sql_query.fetch_all(&self.pool).await?;
         Ok(rows)
+    }
+
+    async fn count_attachments(&self, query: Option<&str>) -> RepoResult<i64> {
+        let like = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(|q| format!("%{q}%"));
+        let where_clause = if like.is_some() {
+            "WHERE p.post_type = 'attachment' AND (p.post_title LIKE ? OR p.post_name LIKE ? OR COALESCE(att.meta_value, '') LIKE ?)"
+        } else {
+            "WHERE p.post_type = 'attachment'"
+        };
+        let sql = format!(
+            r#"
+            SELECT COUNT(*) AS total
+            FROM {posts} p
+            LEFT JOIN {postmeta} att ON att.post_id = p.ID AND att.meta_key = '_wp_attached_file'
+            {where_clause}
+            "#,
+            posts = self.posts,
+            postmeta = self.postmeta,
+            where_clause = where_clause,
+        );
+        let mut sql_query = sqlx::query(&sql);
+        if let Some(like) = &like {
+            sql_query = sql_query.bind(like).bind(like).bind(like);
+        }
+        let row = sql_query.fetch_one(&self.pool).await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total)
     }
 
     async fn delete_attachment(&self, attachment_id: i64) -> RepoResult<()> {
@@ -1695,6 +1739,9 @@ impl Repo for MysqlRepo {
     }
 
     async fn create_attachment(&self, request: &AttachmentWriteRequest) -> RepoResult<i64> {
+        if request.parent_id > 0 && self.get_post_by_id(request.parent_id).await?.is_none() {
+            return Err(RepoError::InvalidInput("附件归属文章不存在".to_string()));
+        }
         let now = chrono_now_string();
         let guid = format!("/wp-content/uploads/{}", request.file_path);
         let mut tx = self.pool.begin().await?;
@@ -2751,7 +2798,12 @@ impl Repo for SqliteRepo {
         Ok(comment_id)
     }
 
-    async fn list_attachments(&self, query: Option<&str>) -> RepoResult<Vec<AttachmentRecord>> {
+    async fn list_attachments(
+        &self,
+        query: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> RepoResult<Vec<AttachmentRecord>> {
         let like = query
             .map(str::trim)
             .filter(|q| !q.is_empty())
@@ -2775,6 +2827,7 @@ impl Repo for SqliteRepo {
             LEFT JOIN {postmeta} meta ON meta.post_id = p.ID AND meta.meta_key = '_wp_attachment_metadata'
             {where_clause}
             ORDER BY p.post_date DESC, p.ID DESC
+            LIMIT ? OFFSET ?
             "#,
             posts = self.posts,
             postmeta = self.postmeta,
@@ -2784,8 +2837,39 @@ impl Repo for SqliteRepo {
         if let Some(like) = &like {
             sql_query = sql_query.bind(like).bind(like).bind(like);
         }
+        sql_query = sql_query.bind(limit).bind(offset);
         let rows = sql_query.fetch_all(&self.pool).await?;
         Ok(rows)
+    }
+
+    async fn count_attachments(&self, query: Option<&str>) -> RepoResult<i64> {
+        let like = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(|q| format!("%{q}%"));
+        let where_clause = if like.is_some() {
+            "WHERE p.post_type = 'attachment' AND (p.post_title LIKE ? OR p.post_name LIKE ? OR COALESCE(att.meta_value, '') LIKE ?)"
+        } else {
+            "WHERE p.post_type = 'attachment'"
+        };
+        let sql = format!(
+            r#"
+            SELECT COUNT(*) AS total
+            FROM {posts} p
+            LEFT JOIN {postmeta} att ON att.post_id = p.ID AND att.meta_key = '_wp_attached_file'
+            {where_clause}
+            "#,
+            posts = self.posts,
+            postmeta = self.postmeta,
+            where_clause = where_clause,
+        );
+        let mut sql_query = sqlx::query(&sql);
+        if let Some(like) = &like {
+            sql_query = sql_query.bind(like).bind(like).bind(like);
+        }
+        let row = sql_query.fetch_one(&self.pool).await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total)
     }
 
     async fn delete_attachment(&self, attachment_id: i64) -> RepoResult<()> {
@@ -2812,6 +2896,9 @@ impl Repo for SqliteRepo {
     }
 
     async fn create_attachment(&self, request: &AttachmentWriteRequest) -> RepoResult<i64> {
+        if request.parent_id > 0 && self.get_post_by_id(request.parent_id).await?.is_none() {
+            return Err(RepoError::InvalidInput("附件归属文章不存在".to_string()));
+        }
         let now = chrono_now_string();
         let guid = format!("/wp-content/uploads/{}", request.file_path);
         let mut tx = self.pool.begin().await?;

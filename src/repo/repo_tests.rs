@@ -156,7 +156,10 @@ async fn created_comment_appears_in_approved_list_and_updates_count() {
 #[tokio::test]
 async fn attachment_can_be_created_and_listed_with_metadata() {
     let repo = sqlite_repo().await;
-    let before = repo.list_attachments(None).await.expect("媒体列表读取失败");
+    let before = repo
+        .list_attachments(None, 100, 0)
+        .await
+        .expect("媒体列表读取失败");
     assert_eq!(before.len(), 1, "样例库应只有 1 条附件记录");
     assert_eq!(before[0].id, 6);
     assert_eq!(before[0].file_path, "2026/01/cover-image.png");
@@ -178,7 +181,10 @@ async fn attachment_can_be_created_and_listed_with_metadata() {
         .expect("新增附件记录失败");
     assert!(new_id > 6);
 
-    let after = repo.list_attachments(None).await.expect("媒体列表读取失败");
+    let after = repo
+        .list_attachments(None, 100, 0)
+        .await
+        .expect("媒体列表读取失败");
     assert_eq!(after.len(), 2);
     let row = after
         .iter()
@@ -219,7 +225,7 @@ async fn attachment_list_filter_matches_title_slug_and_file() {
         .expect("新增附件记录失败");
 
     let by_title = repo
-        .list_attachments(Some("样张"))
+        .list_attachments(Some("样张"), 100, 0)
         .await
         .expect("标题筛选失败");
     assert!(
@@ -228,7 +234,7 @@ async fn attachment_list_filter_matches_title_slug_and_file() {
     );
 
     let by_slug = repo
-        .list_attachments(Some("cover-sample"))
+        .list_attachments(Some("cover-sample"), 100, 0)
         .await
         .expect("slug 筛选失败");
     assert!(
@@ -237,7 +243,7 @@ async fn attachment_list_filter_matches_title_slug_and_file() {
     );
 
     let by_file = repo
-        .list_attachments(Some("cover-sample.png"))
+        .list_attachments(Some("cover-sample.png"), 100, 0)
         .await
         .expect("文件名筛选失败");
     assert!(
@@ -246,7 +252,7 @@ async fn attachment_list_filter_matches_title_slug_and_file() {
     );
 
     let miss = repo
-        .list_attachments(Some("不存在的关键词xyz"))
+        .list_attachments(Some("不存在的关键词xyz"), 100, 0)
         .await
         .expect("筛选失败");
     assert!(
@@ -274,7 +280,10 @@ async fn attachment_delete_removes_record_and_meta_and_404s_missing() {
 
     repo.delete_attachment(created).await.expect("删除附件失败");
 
-    let list = repo.list_attachments(None).await.expect("读取列表失败");
+    let list = repo
+        .list_attachments(None, 100, 0)
+        .await
+        .expect("读取列表失败");
     assert!(
         !list.iter().any(|r| r.id == created),
         "删除后列表不应再含该附件"
@@ -299,6 +308,119 @@ async fn attachment_delete_removes_record_and_meta_and_404s_missing() {
         ),
         "不存在的附件 ID 应返回 NotFound"
     );
+}
+
+#[tokio::test]
+async fn attachment_parent_must_exist_when_nonzero() {
+    let repo = sqlite_repo().await;
+    let post = repo
+        .upsert_post(&PostWriteRequest {
+            title: "归属挂载文章".to_string(),
+            content: "正文".to_string(),
+            excerpt: String::new(),
+            slug: "reg-parent-post".to_string(),
+            status: "draft".to_string(),
+            post_type: "post".to_string(),
+            author_id: Some(1),
+            comment_status: "open".to_string(),
+            terms: vec![],
+            thumbnail_id: None,
+        })
+        .await
+        .expect("临时文章新建失败");
+
+    let attached = repo
+        .create_attachment(&AttachmentWriteRequest {
+            author_id: 1,
+            title: "归属附件".to_string(),
+            slug: "parent-att".to_string(),
+            mime_type: "image/png".to_string(),
+            parent_id: post,
+            file_path: "2026/12/parent-att.png".to_string(),
+            alt: String::new(),
+            metadata_json: String::new(),
+        })
+        .await
+        .expect("挂归属附件应成功");
+    let row = repo
+        .attachment_by_id(attached)
+        .await
+        .expect("回读失败")
+        .expect("附件应存在");
+    assert_eq!(row.parent_id, post);
+
+    let bad = repo
+        .create_attachment(&AttachmentWriteRequest {
+            author_id: 1,
+            title: "非法归属附件".to_string(),
+            slug: "bad-parent-att".to_string(),
+            mime_type: "image/png".to_string(),
+            parent_id: 999999,
+            file_path: "2026/12/bad-parent-att.png".to_string(),
+            alt: String::new(),
+            metadata_json: String::new(),
+        })
+        .await;
+    assert!(
+        matches!(bad, Err(RepoError::InvalidInput(_))),
+        "归属文章不存在应返回 InvalidInput"
+    );
+
+    repo.delete_attachment(attached)
+        .await
+        .expect("清理附件失败");
+    repo.delete_post_permanently(post)
+        .await
+        .expect("清理文章失败");
+}
+
+#[tokio::test]
+async fn attachment_list_paginates_and_counts_with_filter() {
+    let repo = sqlite_repo().await;
+    let baseline = repo.count_attachments(None).await.expect("基线总数失败");
+
+    let mut created = Vec::new();
+    for idx in 1..=3 {
+        let id = repo
+            .create_attachment(&AttachmentWriteRequest {
+                author_id: 1,
+                title: format!("分页附件{idx}"),
+                slug: format!("paging-att-{idx}"),
+                mime_type: "image/png".to_string(),
+                parent_id: 0,
+                file_path: format!("2026/12/paging-att-{idx}.png"),
+                alt: String::new(),
+                metadata_json: String::new(),
+            })
+            .await
+            .expect("分页附件新建失败");
+        created.push(id);
+    }
+
+    let total = repo.count_attachments(None).await.expect("总数失败");
+    assert_eq!(total, baseline + 3, "总数应等于基线加新增 3 条");
+
+    let first = repo.list_attachments(None, 2, 0).await.expect("第一页失败");
+    let second = repo.list_attachments(None, 2, 2).await.expect("第二页失败");
+    let third = repo.list_attachments(None, 2, 4).await.expect("第三页失败");
+    assert_eq!(first.len(), 2, "第一页每页 2 条");
+    assert_eq!(second.len(), 2, "第二页每页 2 条");
+    assert_eq!(third.len(), 0, "超出偏移应返回空");
+
+    let filtered_total = repo
+        .count_attachments(Some("分页附件"))
+        .await
+        .expect("筛选总数失败");
+    assert_eq!(filtered_total, 3, "按标题筛选应命中新增 3 条");
+    let filtered = repo
+        .list_attachments(Some("分页附件"), 100, 0)
+        .await
+        .expect("筛选列表失败");
+    assert_eq!(filtered.len(), 3, "筛选列表应返回 3 条");
+
+    for id in created {
+        repo.delete_attachment(id).await.expect("清理附件失败");
+    }
 }
 
 #[tokio::test]

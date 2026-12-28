@@ -19,11 +19,13 @@ use crate::util::html_escape;
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 pub struct MediaQuery {
     q: Option<String>,
+    page: Option<i64>,
 }
 
 pub const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 const THUMBNAIL_MAX: u32 = 150;
 const MAX_IMAGE_DIMENSION: u32 = 12_000;
+const MEDIA_PER_PAGE: i64 = 10;
 const UPLOAD_URL_PREFIX: &str = "/wp-content/uploads";
 
 #[derive(Clone, Debug)]
@@ -331,6 +333,7 @@ async fn process_upload(
     let mut file_bytes: Option<Vec<u8>> = None;
     let mut title_input = String::new();
     let mut alt = String::new();
+    let mut parent_id_input = String::new();
 
     loop {
         match multipart.next_field().await {
@@ -355,6 +358,9 @@ async fn process_upload(
                     }
                     "alt" => {
                         alt = field.text().await.unwrap_or_default();
+                    }
+                    "parent_id" => {
+                        parent_id_input = field.text().await.unwrap_or_default();
                     }
                     _ => {}
                 }
@@ -393,12 +399,13 @@ async fn process_upload(
     };
     let metadata_json = serde_json::to_string(&stored.metadata)
         .map_err(|err| UploadFailure::internal(format!("序列化附件元数据失败：{err}")))?;
+    let parent_id = parent_id_input.trim().parse::<i64>().unwrap_or(0).max(0);
     let request = AttachmentWriteRequest {
         author_id: user_id,
         title,
         slug: stored.base.clone(),
         mime_type: stored.mime_type.to_string(),
-        parent_id: 0,
+        parent_id,
         file_path: stored.file_path.clone(),
         alt: alt.trim().to_string(),
         metadata_json,
@@ -415,9 +422,19 @@ async fn process_upload(
                 let _ = tokio::fs::remove_file(thumbnail_abs).await;
             }
             eprintln!("保存附件记录失败：{err:#}");
-            Err(UploadFailure::internal("保存附件记录失败"))
+            match err {
+                RepoError::InvalidInput(message) => Err(UploadFailure::bad_request(message)),
+                RepoError::NotFound(message) => Err(UploadFailure::bad_request(message)),
+                RepoError::Internal(_) => Err(UploadFailure::internal("保存附件记录失败")),
+            }
         }
     }
+}
+
+fn media_paging(query: &MediaQuery) -> (i64, i64, i64) {
+    let page = query.page.unwrap_or(1).max(1);
+    let offset = (page - 1) * MEDIA_PER_PAGE;
+    (page, MEDIA_PER_PAGE, offset)
 }
 
 pub async fn admin_media_page(
@@ -425,16 +442,41 @@ pub async fn admin_media_page(
     Query(query): Query<MediaQuery>,
 ) -> Response {
     let keyword = query.q.as_deref();
-    match state.repo.list_attachments(keyword).await {
+    let (page, per_page, offset) = media_paging(&query);
+    let total = match state.repo.count_attachments(keyword).await {
+        Ok(total) => total,
+        Err(err) => {
+            eprintln!("读取媒体库总数失败：{err:#}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html(render_media_page(
+                    &[],
+                    Some("读取媒体库失败"),
+                    keyword,
+                    1,
+                    1,
+                )),
+            )
+                .into_response();
+        }
+    };
+    match state.repo.list_attachments(keyword, per_page, offset).await {
         Ok(records) => {
             let items: Vec<MediaItem> = records.iter().map(media_item_from_record).collect();
-            Html(render_media_page(&items, None, keyword)).into_response()
+            let total_pages = (total + per_page - 1) / per_page.max(1);
+            Html(render_media_page(&items, None, keyword, page, total_pages)).into_response()
         }
         Err(err) => {
             eprintln!("读取媒体库失败：{err:#}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Html(render_media_page(&[], Some("读取媒体库失败"), keyword)),
+                Html(render_media_page(
+                    &[],
+                    Some("读取媒体库失败"),
+                    keyword,
+                    1,
+                    1,
+                )),
             )
                 .into_response()
         }
@@ -456,10 +498,32 @@ pub async fn api_admin_media_list(
     State(state): State<AppState>,
     Query(query): Query<MediaQuery>,
 ) -> Response {
-    match state.repo.list_attachments(query.q.as_deref()).await {
+    let keyword = query.q.as_deref();
+    let (page, per_page, offset) = media_paging(&query);
+    let total = match state.repo.count_attachments(keyword).await {
+        Ok(total) => total,
+        Err(err) => {
+            eprintln!("读取媒体列表总数失败：{err:#}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "服务器读取媒体数据失败" })),
+            )
+                .into_response();
+        }
+    };
+    match state.repo.list_attachments(keyword, per_page, offset).await {
         Ok(records) => {
             let items: Vec<MediaItem> = records.iter().map(media_item_from_record).collect();
-            Json(serde_json::json!({ "count": items.len(), "items": items })).into_response()
+            let total_pages = (total + per_page - 1) / per_page.max(1);
+            Json(serde_json::json!({
+                "count": items.len(),
+                "total": total,
+                "page": page,
+                "per_page": per_page,
+                "total_pages": total_pages,
+                "items": items,
+            }))
+            .into_response()
         }
         Err(err) => {
             eprintln!("读取媒体列表失败：{err:#}");
@@ -562,7 +626,13 @@ fn format_file_size(size: Option<u64>) -> String {
     }
 }
 
-fn render_media_page(items: &[MediaItem], error: Option<&str>, keyword: Option<&str>) -> String {
+fn render_media_page(
+    items: &[MediaItem],
+    error: Option<&str>,
+    keyword: Option<&str>,
+    page: i64,
+    total_pages: i64,
+) -> String {
     let error_html = match error {
         Some(message) => format!(
             "<p class=\"error\" style=\"color:#b00\">{}</p>",
@@ -571,6 +641,13 @@ fn render_media_page(items: &[MediaItem], error: Option<&str>, keyword: Option<&
         None => String::new(),
     };
     let keyword_escaped = html_escape(keyword.unwrap_or(""));
+    let pagination = crate::util::render_pagination(
+        page,
+        total_pages,
+        keyword.unwrap_or(""),
+        "/admin/media",
+        "q",
+    );
 
     let rows: Vec<String> = items
         .iter()
@@ -604,12 +681,21 @@ fn render_media_page(items: &[MediaItem], error: Option<&str>, keyword: Option<&
 <button type="submit">删除</button></form>"#,
                 id = item.id,
             );
+            let parent = if item.parent_id > 0 {
+                format!(
+                    r#"<a href="/admin/posts/{id}/edit">文章 {id}</a>"#,
+                    id = item.parent_id
+                )
+            } else {
+                "—".to_string()
+            };
             format!(
                 r#"<tr>
 <td>{preview}</td>
 <td>{id}</td>
 <td>{title}</td>
 <td>{mime}</td>
+<td>{parent}</td>
 <td><code>{file}</code>{thumbnail_note}</td>
 <td>{dimensions}<br><small>{size}</small></td>
 <td>{alt}</td>
@@ -620,6 +706,7 @@ fn render_media_page(items: &[MediaItem], error: Option<&str>, keyword: Option<&
                 id = item.id,
                 title = html_escape(&item.title),
                 mime = html_escape(&item.mime_type),
+                parent = parent,
                 file = html_escape(&item.file_path),
                 thumbnail_note = thumbnail_note,
                 dimensions = dimensions,
@@ -631,7 +718,7 @@ fn render_media_page(items: &[MediaItem], error: Option<&str>, keyword: Option<&
         })
         .collect();
     let rows_html = if rows.is_empty() {
-        "<tr><td colspan=\"9\">暂无附件。</td></tr>".to_string()
+        "<tr><td colspan=\"10\">暂无附件。</td></tr>".to_string()
     } else {
         rows.join("\n")
     };
@@ -646,6 +733,7 @@ fn render_media_page(items: &[MediaItem], error: Option<&str>, keyword: Option<&
   <label>图片文件 <input type="file" name="file" accept="image/png,image/jpeg,image/gif,image/webp" required></label>
   <label>标题 <input name="title" placeholder="默认使用文件名"></label>
   <label>替代文本 <input name="alt"></label>
+  <label>归属文章 ID <input name="parent_id" type="number" min="0" placeholder="留空则无归属"></label>
   <button type="submit">上传媒体</button>
   <p><small>支持 PNG、JPEG、GIF、WebP，单文件最大 10 MB；大于 150 像素的图片自动生成 thumbnail 缩略图。</small></p>
 </form>
@@ -655,14 +743,16 @@ fn render_media_page(items: &[MediaItem], error: Option<&str>, keyword: Option<&
   {reset_link}
 </form>
 <table>
-<thead><tr><th>预览</th><th>ID</th><th>标题</th><th>MIME</th><th>文件</th><th>尺寸 / 大小</th><th>替代文本</th><th>日期</th><th>操作</th></tr></thead>
+<thead><tr><th>预览</th><th>ID</th><th>标题</th><th>MIME</th><th>归属</th><th>文件</th><th>尺寸 / 大小</th><th>替代文本</th><th>日期</th><th>操作</th></tr></thead>
 <tbody>{rows_html}</tbody>
 </table>
+{pagination}
 <p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/media">媒体</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
 </body></html>"#,
         error_html = error_html,
         rows_html = rows_html,
         keyword_escaped = keyword_escaped,
+        pagination = pagination,
         reset_link = if keyword_escaped.is_empty() {
             String::new()
         } else {

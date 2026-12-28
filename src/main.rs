@@ -417,7 +417,7 @@ async fn article_list_page(
             let page = payload["page"].as_i64().unwrap_or(1);
             let total_pages = payload["total_pages"].as_i64().unwrap_or(1);
             let search = payload["search"].as_str().unwrap_or_default();
-            let pagination = util::render_pagination(page, total_pages, search, "/");
+            let pagination = util::render_pagination(page, total_pages, search, "/", "s");
 
             let body = format!(
                 r#"<!doctype html>
@@ -887,7 +887,7 @@ fn render_term_list(payload: &serde_json::Value) -> String {
     let page = payload["page"].as_i64().unwrap_or(1);
     let total_pages = payload["total_pages"].as_i64().unwrap_or(1);
     let base_path = payload["base_path"].as_str().unwrap_or("/");
-    let pagination = util::render_pagination(page, total_pages, "", base_path);
+    let pagination = util::render_pagination(page, total_pages, "", base_path, "s");
 
     let mut rows = String::new();
     for post in posts {

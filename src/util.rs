@@ -24,15 +24,21 @@ pub fn url_encode(input: &str) -> String {
     out
 }
 
-/// 列表分页导航；仅一页时返回空串。`base_path` 为分页链接前缀（不含查询串）。
-pub fn render_pagination(page: i64, total_pages: i64, search: &str, base_path: &str) -> String {
+/// 列表分页导航；仅一页时返回空串。`base_path` 为分页链接前缀（不含查询串），`query_key` 为筛选关键词参数名。
+pub fn render_pagination(
+    page: i64,
+    total_pages: i64,
+    search: &str,
+    base_path: &str,
+    query_key: &str,
+) -> String {
     if total_pages <= 1 {
         return String::new();
     }
     let search_part = if search.trim().is_empty() {
         String::new()
     } else {
-        format!("&s={}", url_encode(search))
+        format!("&{query_key}={}", url_encode(search))
     };
     let mut links: Vec<String> = Vec::new();
     if page > 1 {

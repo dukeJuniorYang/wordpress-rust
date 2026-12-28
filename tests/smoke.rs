@@ -49,13 +49,13 @@ fn repo_error_maps_to_expected_status() {
 
 #[test]
 fn pagination_renders_nothing_for_single_page() {
-    assert_eq!(render_pagination(1, 1, "", "/"), "");
-    assert_eq!(render_pagination(1, 0, "", "/"), "");
+    assert_eq!(render_pagination(1, 1, "", "/", "s"), "");
+    assert_eq!(render_pagination(1, 0, "", "/", "s"), "");
 }
 
 #[test]
 fn pagination_renders_prev_and_next_at_middle_page() {
-    let html = render_pagination(2, 3, "", "/");
+    let html = render_pagination(2, 3, "", "/", "s");
     assert!(html.contains("?page=1\">上一页"));
     assert!(html.contains("?page=3\">下一页"));
     assert!(!html.contains("&s="));
@@ -63,18 +63,18 @@ fn pagination_renders_prev_and_next_at_middle_page() {
 
 #[test]
 fn pagination_hides_prev_on_first_page_and_next_on_last_page() {
-    let first = render_pagination(1, 3, "", "/");
+    let first = render_pagination(1, 3, "", "/", "s");
     assert!(!first.contains("上一页"));
     assert!(first.contains("?page=2\">下一页"));
 
-    let last = render_pagination(3, 3, "", "/");
+    let last = render_pagination(3, 3, "", "/", "s");
     assert!(last.contains("?page=2\">上一页"));
     assert!(!last.contains("下一页"));
 }
 
 #[test]
 fn pagination_preserves_and_encodes_search_term() {
-    let html = render_pagination(1, 2, "前端 博客", "/");
+    let html = render_pagination(1, 2, "前端 博客", "/", "s");
     assert!(html.contains("&s="));
     assert!(html.contains(&format!("&s={}", url_encode("前端 博客"))));
 }
