@@ -468,10 +468,12 @@ async fn build_author_list(
     let per_page = options.posts_per_page.max(1);
     let page = query.page.unwrap_or(1).max(1);
     let offset = (page - 1) * per_page;
+    let total = state.repo.count_posts_by_author(author.id).await?;
     let posts = state
         .repo
         .list_posts_by_author(author.id, per_page, offset)
         .await?;
+    let total_pages = (total + per_page - 1) / per_page.max(1);
     let mut items = Vec::with_capacity(posts.len());
 
     for post in posts {
@@ -489,8 +491,11 @@ async fn build_author_list(
     Ok(Some(serde_json::json!({
         "author": { "id": author.id, "display_name": author.display_name },
         "count": items.len(),
+        "total": total,
         "page": page,
         "per_page": per_page,
+        "total_pages": total_pages,
+        "base_path": format!("/author/{}", nicename),
         "date_format": options.date_format,
         "time_format": options.time_format,
         "posts": items
@@ -510,10 +515,12 @@ async fn build_term_list(
     let per_page = options.posts_per_page.max(1);
     let page = query.page.unwrap_or(1).max(1);
     let offset = (page - 1) * per_page;
+    let total = state.repo.count_posts_by_term(term.id).await?;
     let posts = state
         .repo
         .list_posts_by_term(term.id, per_page, offset)
         .await?;
+    let total_pages = (total + per_page - 1) / per_page.max(1);
     let mut items = Vec::with_capacity(posts.len());
 
     for post in posts {
@@ -529,11 +536,20 @@ async fn build_term_list(
         ))?);
     }
 
+    let base = match taxonomy {
+        "category" => &options.category_base,
+        "post_tag" => &options.tag_base,
+        _ => "term",
+    };
+
     Ok(Some(serde_json::json!({
         "term": serde_json::to_value(&term)?,
         "count": items.len(),
+        "total": total,
         "page": page,
         "per_page": per_page,
+        "total_pages": total_pages,
+        "base_path": format!("/{}/{}", base, slug),
         "date_format": options.date_format,
         "time_format": options.time_format,
         "posts": items
@@ -613,7 +629,7 @@ fn to_list_item(
     PostListItem {
         id: post.id,
         title: post.title.clone(),
-        excerpt: post.excerpt.clone(),
+        excerpt: util::excerpt_text(&post.excerpt, &post.content, util::EXCERPT_MAX_CHARS),
         author,
         date: post.date.clone(),
         slug: post.slug.clone(),
@@ -793,6 +809,10 @@ fn render_term_list(payload: &serde_json::Value) -> String {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let page = payload["page"].as_i64().unwrap_or(1);
+    let total_pages = payload["total_pages"].as_i64().unwrap_or(1);
+    let base_path = payload["base_path"].as_str().unwrap_or("/");
+    let pagination = util::render_pagination(page, total_pages, "", base_path);
 
     let mut rows = String::new();
     for post in posts {
@@ -817,10 +837,11 @@ fn render_term_list(payload: &serde_json::Value) -> String {
     }
 
     format!(
-        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>{title}</title><body><h1>{title}</h1><p>{description}</p><main>{rows}</main><p><a href="/">返回文章列表</a></p></body></html>"#,
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>{title}</title><body><h1>{title}</h1><p>{description}</p><main>{rows}</main>{pagination}<p><a href="/">返回文章列表</a></p></body></html>"#,
         title = html_escape(name),
         description = html_escape(description),
-        rows = rows
+        rows = rows,
+        pagination = pagination
     )
 }
 

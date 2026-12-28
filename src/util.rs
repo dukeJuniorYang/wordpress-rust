@@ -62,3 +62,37 @@ pub fn render_pagination(page: i64, total_pages: i64, search: &str, base_path: &
 pub fn is_published_page(post_type: &str, status: &str) -> bool {
     post_type == "page" && status == "publish"
 }
+
+/// 列表摘要默认最大字符数（手写摘要不截断；仅正文回退时使用）。
+pub const EXCERPT_MAX_CHARS: usize = 120;
+
+/// 剥除 HTML 标签并折叠连续空白。
+fn strip_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 取列表摘要：手写摘要非空时原样返回；为空则从正文剥标签后按字符截断，超长补省略号。
+pub fn excerpt_text(excerpt: &str, content: &str, max_chars: usize) -> String {
+    let trimmed = excerpt.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let plain = strip_html(content);
+    let plain = plain.trim();
+    if plain.chars().count() <= max_chars {
+        return plain.to_string();
+    }
+    let mut out: String = plain.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}

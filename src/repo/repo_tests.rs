@@ -163,6 +163,11 @@ async fn author_term_and_comment_readers_follow_contract() {
         .await
         .expect("作者归档读取失败");
     assert_eq!(author_posts.len(), 3);
+    let author_total = repo
+        .count_posts_by_author(author.id)
+        .await
+        .expect("作者文章计数失败");
+    assert_eq!(author_total, 3);
 
     let category = repo
         .term_by_slug("category", "uncategorized")
@@ -174,6 +179,11 @@ async fn author_term_and_comment_readers_follow_contract() {
         .await
         .expect("分类归档读取失败");
     assert_eq!(category_posts.len(), 3);
+    let category_total = repo
+        .count_posts_by_term(category.id)
+        .await
+        .expect("分类文章计数失败");
+    assert_eq!(category_total, 3);
 
     let tag = repo
         .term_by_slug("post_tag", "rust")
@@ -185,6 +195,11 @@ async fn author_term_and_comment_readers_follow_contract() {
         .await
         .expect("标签归档读取失败");
     assert_eq!(tag_posts.len(), 2);
+    let tag_total = repo
+        .count_posts_by_term(tag.id)
+        .await
+        .expect("标签文章计数失败");
+    assert_eq!(tag_total, 2);
 
     let search = repo
         .search_posts("WordPress", 10, 0)

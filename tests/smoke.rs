@@ -7,7 +7,9 @@
 use axum::http::StatusCode;
 use wordpress_rust::error::RepoError;
 use wordpress_rust::models::{AdminCredential, AdminUser};
-use wordpress_rust::util::{html_escape, is_published_page, render_pagination, url_encode};
+use wordpress_rust::util::{
+    EXCERPT_MAX_CHARS, excerpt_text, html_escape, is_published_page, render_pagination, url_encode,
+};
 
 #[test]
 fn html_escape_escapes_special_characters() {
@@ -83,4 +85,24 @@ fn published_page_gate_only_accepts_published_page_type() {
     assert!(!is_published_page("post", "publish"));
     assert!(!is_published_page("page", "draft"));
     assert!(!is_published_page("attachment", "publish"));
+}
+
+#[test]
+fn excerpt_keeps_handwritten_summary() {
+    let out = excerpt_text("  手写摘要  ", "<p>正文内容</p>", 20);
+    assert_eq!(out, "手写摘要");
+}
+
+#[test]
+fn excerpt_falls_back_to_stripped_content_when_empty() {
+    let out = excerpt_text("", "<p>你好 <code>世界</code> 正文</p>", 20);
+    assert_eq!(out, "你好 世界 正文");
+}
+
+#[test]
+fn excerpt_truncates_long_content_with_ellipsis() {
+    let content = "一".repeat(EXCERPT_MAX_CHARS + 30);
+    let out = excerpt_text("", &content, EXCERPT_MAX_CHARS);
+    assert!(out.ends_with('…'));
+    assert_eq!(out.chars().count(), EXCERPT_MAX_CHARS + 1);
 }

@@ -203,6 +203,7 @@ pub trait Repo: Send + Sync {
         limit: i64,
         offset: i64,
     ) -> RepoResult<Vec<PostRow>>;
+    async fn count_posts_by_author(&self, author_id: i64) -> RepoResult<i64>;
     async fn search_posts(
         &self,
         keyword: &str,
@@ -231,6 +232,7 @@ pub trait Repo: Send + Sync {
         limit: i64,
         offset: i64,
     ) -> RepoResult<Vec<PostRow>>;
+    async fn count_posts_by_term(&self, term_id: i64) -> RepoResult<i64>;
     async fn comments_for_post(
         &self,
         post_id: i64,
@@ -853,6 +855,18 @@ impl Repo for MysqlRepo {
         Ok(posts)
     }
 
+    async fn count_posts_by_author(&self, author_id: i64) -> RepoResult<i64> {
+        let row = sqlx::query(&format!(
+            "SELECT COUNT(*) AS total FROM {posts} WHERE post_author = ? AND post_type = 'post' AND post_status = 'publish'",
+            posts = self.posts,
+        ))
+        .bind(author_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total)
+    }
+
     async fn search_posts(
         &self,
         keyword: &str,
@@ -1310,6 +1324,25 @@ impl Repo for MysqlRepo {
         Ok(posts)
     }
 
+    async fn count_posts_by_term(&self, term_id: i64) -> RepoResult<i64> {
+        let row = sqlx::query(&format!(
+            r#"
+            SELECT COUNT(*) AS total
+            FROM {posts} p
+            JOIN {term_relationships} tr ON tr.object_id = p.ID
+            WHERE tr.term_taxonomy_id = ?
+              AND p.post_type = 'post' AND p.post_status = 'publish'
+            "#,
+            posts = self.posts,
+            term_relationships = self.term_relationships,
+        ))
+        .bind(term_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total)
+    }
+
     async fn comments_for_post(
         &self,
         post_id: i64,
@@ -1749,6 +1782,18 @@ impl Repo for SqliteRepo {
         .fetch_all(&self.pool)
         .await?;
         Ok(posts)
+    }
+
+    async fn count_posts_by_author(&self, author_id: i64) -> RepoResult<i64> {
+        let row = sqlx::query(&format!(
+            "SELECT COUNT(*) AS total FROM {posts} WHERE post_author = ? AND post_type = 'post' AND post_status = 'publish'",
+            posts = self.posts,
+        ))
+        .bind(author_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total)
     }
 
     async fn search_posts(
@@ -2201,6 +2246,25 @@ impl Repo for SqliteRepo {
         .fetch_all(&self.pool)
         .await?;
         Ok(posts)
+    }
+
+    async fn count_posts_by_term(&self, term_id: i64) -> RepoResult<i64> {
+        let row = sqlx::query(&format!(
+            r#"
+            SELECT COUNT(*) AS total
+            FROM {posts} p
+            JOIN {term_relationships} tr ON tr.object_id = p.ID
+            WHERE tr.term_taxonomy_id = ?
+              AND p.post_type = 'post' AND p.post_status = 'publish'
+            "#,
+            posts = self.posts,
+            term_relationships = self.term_relationships,
+        ))
+        .bind(term_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total)
     }
 
     async fn attachment_by_id(&self, attachment_id: i64) -> RepoResult<Option<AttachmentSummary>> {
