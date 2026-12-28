@@ -1,5 +1,5 @@
 use wordpress_rust::{
-    auth, config,
+    auth, config, date_fmt,
     error::{RepoError, RepoResult},
     media, models, repo, state, util,
 };
@@ -76,7 +76,7 @@ async fn main() -> anyhow::Result<()> {
         .layer(from_fn_with_state(state.clone(), auth::require_admin));
 
     let app = Router::new()
-        .route("/", get(article_list_page))
+        .route("/", get(front_page))
         .route("/health", get(health))
         .route("/api/posts", get(api_post_list))
         .route("/api/posts/{slug}", get(api_post_detail))
@@ -314,6 +314,24 @@ async fn api_post_list(State(state): State<AppState>, Query(page): Query<ListQue
     }
 }
 
+/// 首页分发：`show_on_front=page` 且配置了可公开页面时渲染静态首页，否则回退文章列表。
+async fn front_page(State(state): State<AppState>, Query(search): Query<ListQuery>) -> Response {
+    let options = match state.repo.site_options().await {
+        Ok(options) => options,
+        Err(err) => return repo_error_response(err),
+    };
+    if options.show_on_front == "page" && options.page_on_front > 0 {
+        match state.repo.get_post_by_id(options.page_on_front).await {
+            Ok(Some(page)) if util::is_published_page(&page.post_type, &page.status) => {
+                return Html(render_page(&page)).into_response();
+            }
+            Ok(_) => {}
+            Err(err) => return repo_error_response(err),
+        }
+    }
+    article_list_page(State(state), Query(search)).await
+}
+
 async fn article_list_page(
     State(state): State<AppState>,
     Query(search): Query<ListQuery>,
@@ -329,6 +347,14 @@ async fn article_list_page(
                 .get("tagline")
                 .and_then(|v| v.as_str())
                 .unwrap_or_default();
+            let date_format = site
+                .get("date_format")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Y-m-d");
+            let time_format = site
+                .get("time_format")
+                .and_then(|v| v.as_str())
+                .unwrap_or("H:i");
             let posts = payload["posts"].as_array().cloned().unwrap_or_default();
 
             let mut rows = String::new();
@@ -337,6 +363,7 @@ async fn article_list_page(
                 let excerpt = post["excerpt"].as_str().unwrap_or_default();
                 let author = post["author"].as_str().unwrap_or_default();
                 let date = post["date"].as_str().unwrap_or_default();
+                let formatted_date = date_fmt::format_datetime(date, date_format, time_format);
                 let url = post["url"].as_str().unwrap_or_default();
                 let comment_count = post["comment_count"].as_i64().unwrap_or_default();
                 rows.push_str(&format!(
@@ -348,11 +375,16 @@ async fn article_list_page(
                     html_escape(url),
                     html_escape(title),
                     html_escape(author),
-                    html_escape(date),
+                    html_escape(&formatted_date),
                     comment_count,
                     html_escape(excerpt)
                 ));
             }
+
+            let page = payload["page"].as_i64().unwrap_or(1);
+            let total_pages = payload["total_pages"].as_i64().unwrap_or(1);
+            let search = payload["search"].as_str().unwrap_or_default();
+            let pagination = util::render_pagination(page, total_pages, search, "/");
 
             let body = format!(
                 r#"<!doctype html>
@@ -365,6 +397,7 @@ async fn article_list_page(
     .meta {{ color: #666; font-size: 14px; }}
     article {{ border-bottom: 1px solid #eee; padding: 20px 0; }}
     a {{ color: #111; text-decoration: none; }}
+    .pagination {{ margin-top: 24px; display: flex; gap: 16px; }}
   </style>
 </head>
 <body>
@@ -373,11 +406,13 @@ async fn article_list_page(
     <p>{tagline}</p>
   </header>
   <main>{rows}</main>
+  {pagination}
 </body>
 </html>"#,
                 title = html_escape(title),
                 tagline = html_escape(tagline),
-                rows = rows
+                rows = rows,
+                pagination = pagination
             );
             (StatusCode::OK, Html(body)).into_response()
         }
@@ -456,6 +491,8 @@ async fn build_author_list(
         "count": items.len(),
         "page": page,
         "per_page": per_page,
+        "date_format": options.date_format,
+        "time_format": options.time_format,
         "posts": items
     })))
 }
@@ -497,6 +534,8 @@ async fn build_term_list(
         "count": items.len(),
         "page": page,
         "per_page": per_page,
+        "date_format": options.date_format,
+        "time_format": options.time_format,
         "posts": items
     })))
 }
@@ -741,6 +780,14 @@ fn render_term_list(payload: &serde_json::Value) -> String {
         .get("description")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
+    let date_format = payload
+        .get("date_format")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Y-m-d");
+    let time_format = payload
+        .get("time_format")
+        .and_then(|v| v.as_str())
+        .unwrap_or("H:i");
     let posts = payload
         .get("posts")
         .and_then(|v| v.as_array())
@@ -753,13 +800,14 @@ fn render_term_list(payload: &serde_json::Value) -> String {
         let excerpt = post["excerpt"].as_str().unwrap_or_default();
         let author = post["author"].as_str().unwrap_or_default();
         let date = post["date"].as_str().unwrap_or_default();
+        let formatted_date = date_fmt::format_datetime(date, date_format, time_format);
         let url = post["url"].as_str().unwrap_or_default();
         rows.push_str(&format!(
             r#"<article class="post"><h2><a href="{}">{}</a></h2><p class="meta">{} · {}</p><p>{}</p></article>"#,
             html_escape(url),
             html_escape(title),
             html_escape(author),
-            html_escape(date),
+            html_escape(&formatted_date),
             html_escape(excerpt)
         ));
     }
@@ -777,6 +825,10 @@ fn render_term_list(payload: &serde_json::Value) -> String {
 }
 
 fn render_detail(options: &SiteOptions, detail: &PostDetail) -> String {
+    let formatted_date =
+        date_fmt::format_datetime(&detail.date, &options.date_format, &options.time_format);
+    let formatted_modified =
+        date_fmt::format_datetime(&detail.modified, &options.date_format, &options.time_format);
     let thumbnail_block = match &detail.thumbnail {
         Some(thumbnail) => format!(
             r#"<figure class="thumbnail"><img src="/wp-content/uploads/{}" alt="{}"><figcaption>{}</figcaption></figure>"#,
@@ -849,8 +901,8 @@ fn render_detail(options: &SiteOptions, detail: &PostDetail) -> String {
 </html>"#,
         title = html_escape(&detail.title),
         author = html_escape(&detail.author),
-        date = html_escape(&detail.date),
-        modified = html_escape(&detail.modified),
+        date = html_escape(&formatted_date),
+        modified = html_escape(&formatted_modified),
         content = detail.content,
         terms = term_links.join(" "),
         comments_block = comments_block,
