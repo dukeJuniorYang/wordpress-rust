@@ -219,6 +219,8 @@ pub trait Repo: Send + Sync {
     async fn get_post_by_id(&self, post_id: i64) -> RepoResult<Option<PostRow>>;
     async fn upsert_post(&self, request: &PostWriteRequest) -> RepoResult<i64>;
     async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> RepoResult<()>;
+    async fn trash_post(&self, post_id: i64) -> RepoResult<()>;
+    async fn delete_post_permanently(&self, post_id: i64) -> RepoResult<()>;
     async fn list_admin_terms(&self, taxonomy: Option<&str>) -> RepoResult<Vec<TermSummary>>;
     async fn get_term_by_id(&self, term_id: i64) -> RepoResult<Option<TermSummary>>;
     async fn upsert_term(&self, request: &TermWriteRequest) -> RepoResult<i64>;
@@ -1258,6 +1260,54 @@ impl Repo for MysqlRepo {
         Ok(())
     }
 
+    async fn trash_post(&self, post_id: i64) -> RepoResult<()> {
+        if self.get_post_by_id(post_id).await?.is_none() {
+            return Err(RepoError::NotFound("未找到文章".to_string()));
+        }
+        let now = chrono_now_string();
+        sqlx::query(&format!(
+            "UPDATE {posts} SET post_status = 'trash', post_modified = ?, post_modified_gmt = ? WHERE ID = ?",
+            posts = self.posts,
+        ))
+        .bind(&now)
+        .bind(&now)
+        .bind(post_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_post_permanently(&self, post_id: i64) -> RepoResult<()> {
+        if self.get_post_by_id(post_id).await?.is_none() {
+            return Err(RepoError::NotFound("未找到文章".to_string()));
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&format!(
+            "DELETE FROM {term_relationships} WHERE object_id = ?",
+            term_relationships = self.term_relationships,
+        ))
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(&format!(
+            "DELETE FROM {postmeta} WHERE post_id = ?",
+            postmeta = self.postmeta,
+        ))
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(&format!(
+            "DELETE FROM {posts} WHERE ID = ?",
+            posts = self.posts,
+        ))
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.recompute_term_counts().await?;
+        Ok(())
+    }
+
     async fn terms_for_post(&self, post_id: i64) -> RepoResult<Vec<TermSummary>> {
         let terms = sqlx::query_as::<_, TermSummary>(&format!(
             r#"
@@ -2015,6 +2065,54 @@ impl Repo for SqliteRepo {
             .await?;
         }
 
+        tx.commit().await?;
+        self.recompute_term_counts().await?;
+        Ok(())
+    }
+
+    async fn trash_post(&self, post_id: i64) -> RepoResult<()> {
+        if self.get_post_by_id(post_id).await?.is_none() {
+            return Err(RepoError::NotFound("未找到文章".to_string()));
+        }
+        let now = chrono_now_string();
+        sqlx::query(&format!(
+            "UPDATE {posts} SET post_status = 'trash', post_modified = ?, post_modified_gmt = ? WHERE ID = ?",
+            posts = self.posts,
+        ))
+        .bind(&now)
+        .bind(&now)
+        .bind(post_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_post_permanently(&self, post_id: i64) -> RepoResult<()> {
+        if self.get_post_by_id(post_id).await?.is_none() {
+            return Err(RepoError::NotFound("未找到文章".to_string()));
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&format!(
+            "DELETE FROM {term_relationships} WHERE object_id = ?",
+            term_relationships = self.term_relationships,
+        ))
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(&format!(
+            "DELETE FROM {postmeta} WHERE post_id = ?",
+            postmeta = self.postmeta,
+        ))
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(&format!(
+            "DELETE FROM {posts} WHERE ID = ?",
+            posts = self.posts,
+        ))
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         self.recompute_term_counts().await?;
         Ok(())

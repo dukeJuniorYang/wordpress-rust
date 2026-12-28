@@ -50,6 +50,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/admin/api/posts", get(api_admin_post_list))
         .route("/admin/api/posts/new", post(api_admin_post_create))
         .route("/admin/api/posts/{id}/edit", post(api_admin_post_update))
+        .route("/admin/api/posts/{id}/trash", post(api_admin_post_trash))
+        .route("/admin/api/posts/{id}/delete", post(api_admin_post_delete))
         .route("/admin/terms", get(admin_term_list_page))
         .route("/admin/terms/new", get(admin_term_new_page))
         .route("/admin/terms/{id}/edit", get(admin_term_edit_page))
@@ -201,6 +203,20 @@ async fn api_admin_post_update(
             Err(err) => repo_error_response(err),
         },
         Ok(None) => not_found_json("未找到文章"),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+async fn api_admin_post_trash(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.repo.trash_post(id).await {
+        Ok(()) => Json(serde_json::json!({ "id": id, "status": "trashed" })).into_response(),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+async fn api_admin_post_delete(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.repo.delete_post_permanently(id).await {
+        Ok(()) => Json(serde_json::json!({ "id": id, "status": "deleted" })).into_response(),
         Err(err) => repo_error_response(err),
     }
 }
@@ -1147,19 +1163,36 @@ fn render_admin_post_list(post_type: &str, status: Option<&str>, posts: &[PostRo
     let status_label = status.unwrap_or("all");
     let mut rows = String::new();
     for post in posts {
+        let actions = if post.status == "trash" {
+            format!(
+                r#"<form method="post" action="/admin/api/posts/{id}/delete" style="display:inline" onsubmit="return confirm('确认永久删除？此操作不可恢复！')">
+    <button type="submit">永久删除</button>
+  </form>"#,
+                id = post.id,
+            )
+        } else {
+            format!(
+                r#"<form method="post" action="/admin/api/posts/{id}/trash" style="display:inline" onsubmit="return confirm('确认移入回收站？')">
+    <button type="submit">移入回收站</button>
+  </form>"#,
+                id = post.id,
+            )
+        };
         rows.push_str(&format!(
             r#"<tr>
   <td><a href="/admin/posts/{id}/edit">{title}</a></td>
   <td>{status}</td>
   <td>{type_}</td>
   <td>{date}</td>
-  <td><a href="/admin/posts/{id}/edit">编辑</a></td>
+  <td><a href="/admin/posts/{id}/edit">编辑</a>
+  {actions}</td>
 </tr>"#,
             id = post.id,
             title = html_escape(&post.title),
             status = html_escape(&post.status),
             type_ = html_escape(&post.post_type),
             date = html_escape(&post.modified),
+            actions = actions,
         ));
     }
     if rows.is_empty() {

@@ -427,6 +427,64 @@ async fn admin_password_hash_can_be_upgraded_after_login() {
     assert_eq!(after.user_pass, upgraded);
 }
 
+#[tokio::test]
+async fn post_can_be_trashed_and_deleted_permanently() {
+    let repo = sqlite_repo().await;
+    let before = repo
+        .list_admin_posts("post", None)
+        .await
+        .expect("后台文章列表读取失败");
+    let initial = before.len();
+
+    let req = PostWriteRequest {
+        title: "回收站临时文章".to_string(),
+        content: "临时正文".to_string(),
+        excerpt: String::new(),
+        slug: "reg-trash-post".to_string(),
+        status: "draft".to_string(),
+        post_type: "post".to_string(),
+        author_id: Some(1),
+        comment_status: "open".to_string(),
+        terms: vec![],
+    };
+    let id = repo.upsert_post(&req).await.expect("临时文章新建失败");
+
+    repo.trash_post(id).await.expect("移入回收站失败");
+    let trashed = repo
+        .get_post_by_id(id)
+        .await
+        .expect("回收站文章回读失败")
+        .expect("回收站文章应仍可按 ID 读取");
+    assert_eq!(trashed.status, "trash");
+
+    let trash_list = repo
+        .list_admin_posts("post", Some("trash"))
+        .await
+        .expect("回收站列表读取失败");
+    assert!(trash_list.iter().any(|p| p.id == id), "回收站应列出该文章");
+
+    repo.delete_post_permanently(id)
+        .await
+        .expect("永久删除失败");
+    assert!(
+        repo.get_post_by_id(id)
+            .await
+            .expect("删除后回读失败")
+            .is_none(),
+        "永久删除后不应再按 ID 读到"
+    );
+    let after = repo
+        .list_admin_posts("post", None)
+        .await
+        .expect("删除后后台列表读取失败");
+    assert_eq!(after.len(), initial, "永久删除后后台文章数量应回到基线");
+    assert!(after.iter().all(|p| p.id != id));
+
+    // 不存在的文章返回 404 口径。
+    assert!(repo.trash_post(999_999).await.is_err());
+    assert!(repo.delete_post_permanently(999_999).await.is_err());
+}
+
 trait SettingsWriteTestExt {
     fn into_write_request(self) -> SettingsWriteRequest;
 }
