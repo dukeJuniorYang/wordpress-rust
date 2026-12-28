@@ -194,8 +194,15 @@ pub trait Repo: Send + Sync {
     async fn get_page_by_slug(&self, slug: &str) -> anyhow::Result<Option<PostRow>>;
     async fn author(&self, author_id: i64) -> anyhow::Result<Author>;
     async fn author_by_nicename(&self, nicename: &str) -> anyhow::Result<Option<Author>>;
-    async fn admin_credentials_by_login(&self, login: &str) -> anyhow::Result<Option<AdminCredential>>;
-    async fn update_user_password_hash(&self, user_id: i64, password_hash: &str) -> anyhow::Result<()>;
+    async fn admin_credentials_by_login(
+        &self,
+        login: &str,
+    ) -> anyhow::Result<Option<AdminCredential>>;
+    async fn update_user_password_hash(
+        &self,
+        user_id: i64,
+        password_hash: &str,
+    ) -> anyhow::Result<()>;
     async fn list_posts_by_author(
         &self,
         author_id: i64,
@@ -449,6 +456,14 @@ impl SqliteRepo {
                 comment_parent INTEGER NOT NULL DEFAULT 0,
                 user_id INTEGER NOT NULL DEFAULT 0
             );
+
+            CREATE INDEX IF NOT EXISTS {posts}_type_status_date ON {posts} (post_type, post_status, post_date, ID);
+            CREATE INDEX IF NOT EXISTS {posts}_post_author ON {posts} (post_author);
+            CREATE INDEX IF NOT EXISTS {users}_user_login ON {users} (user_login);
+            CREATE INDEX IF NOT EXISTS {users}_user_nicename ON {users} (user_nicename);
+            CREATE INDEX IF NOT EXISTS {term_taxonomy}_taxonomy ON {term_taxonomy} (taxonomy);
+            CREATE INDEX IF NOT EXISTS {term_relationships}_tt ON {term_relationships} (term_taxonomy_id, object_id);
+            CREATE INDEX IF NOT EXISTS {postmeta}_post_key ON {postmeta} (post_id, meta_key);
             "#,
             options = self.options,
             users = self.users,
@@ -800,7 +815,10 @@ impl Repo for MysqlRepo {
         Ok(row)
     }
 
-    async fn admin_credentials_by_login(&self, login: &str) -> anyhow::Result<Option<AdminCredential>> {
+    async fn admin_credentials_by_login(
+        &self,
+        login: &str,
+    ) -> anyhow::Result<Option<AdminCredential>> {
         let row = sqlx::query_as::<_, AdminCredential>(&format!(
             "SELECT CAST(ID AS SIGNED) AS id, user_login, display_name, user_pass FROM {users} WHERE user_login = ? LIMIT 1",
             users = self.users,
@@ -811,7 +829,11 @@ impl Repo for MysqlRepo {
         Ok(row)
     }
 
-    async fn update_user_password_hash(&self, user_id: i64, password_hash: &str) -> anyhow::Result<()> {
+    async fn update_user_password_hash(
+        &self,
+        user_id: i64,
+        password_hash: &str,
+    ) -> anyhow::Result<()> {
         sqlx::query(&format!(
             "UPDATE {users} SET user_pass = ? WHERE ID = ?",
             users = self.users,
@@ -1705,7 +1727,10 @@ impl Repo for SqliteRepo {
         Ok(row)
     }
 
-    async fn admin_credentials_by_login(&self, login: &str) -> anyhow::Result<Option<AdminCredential>> {
+    async fn admin_credentials_by_login(
+        &self,
+        login: &str,
+    ) -> anyhow::Result<Option<AdminCredential>> {
         let row = sqlx::query_as::<_, AdminCredential>(&format!(
             "SELECT CAST(ID AS SIGNED) AS id, user_login, display_name, user_pass FROM {users} WHERE user_login = ? LIMIT 1",
             users = self.users,
@@ -1716,7 +1741,11 @@ impl Repo for SqliteRepo {
         Ok(row)
     }
 
-    async fn update_user_password_hash(&self, user_id: i64, password_hash: &str) -> anyhow::Result<()> {
+    async fn update_user_password_hash(
+        &self,
+        user_id: i64,
+        password_hash: &str,
+    ) -> anyhow::Result<()> {
         sqlx::query(&format!(
             "UPDATE {users} SET user_pass = ? WHERE ID = ?",
             users = self.users,

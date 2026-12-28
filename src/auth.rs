@@ -25,7 +25,7 @@ use serde_json::json;
 
 use crate::models::AdminUser;
 use crate::password_hash::{hash_wp_password, password_needs_rehash, verify_wp_password};
-use crate::AppState;
+use crate::state::AppState;
 
 pub const SESSION_COOKIE: &str = "wp_rust_session";
 const SESSION_TTL: Duration = Duration::from_secs(2 * 60 * 60);
@@ -101,11 +101,11 @@ impl AdminAuth {
     }
 
     fn prune_window(throttle: &mut Throttle, now: Instant) {
-        if let Some(start) = throttle.window_start {
-            if now.duration_since(start) > FAILURE_WINDOW {
-                throttle.failures = 0;
-                throttle.window_start = None;
-            }
+        if let Some(start) = throttle.window_start
+            && now.duration_since(start) > FAILURE_WINDOW
+        {
+            throttle.failures = 0;
+            throttle.window_start = None;
         }
     }
 
@@ -160,7 +160,10 @@ impl AdminAuth {
         let now = Instant::now();
         let mut inner = self.inner.lock().expect("auth mutex poisoned");
         inner.sessions.retain(|_, session| session.expires_at > now);
-        inner.sessions.get(token).map(|session| session.user.clone())
+        inner
+            .sessions
+            .get(token)
+            .map(|session| session.user.clone())
     }
 
     pub fn logout(&self, token: &str) {
@@ -215,7 +218,10 @@ pub async fn require_admin(State(state): State<AppState>, req: Request, next: Ne
 
 pub fn admin_public_routes() -> Router<AppState> {
     Router::new()
-        .route("/admin/login", get(admin_login_page).post(admin_login_submit))
+        .route(
+            "/admin/login",
+            get(admin_login_page).post(admin_login_submit),
+        )
         .route("/admin/logout", get(admin_logout).post(admin_logout))
 }
 
@@ -244,10 +250,10 @@ pub async fn admin_login_page(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    if let Some(token) = bearer_token(&headers) {
-        if state.auth.current(&token).is_some() {
-            return Redirect::to("/admin/posts").into_response();
-        }
+    if let Some(token) = bearer_token(&headers)
+        && state.auth.current(&token).is_some()
+    {
+        return Redirect::to("/admin/posts").into_response();
     }
     Html(render_login_page(None)).into_response()
 }
@@ -329,7 +335,10 @@ pub async fn admin_login_submit(
     response
 }
 
-pub async fn admin_logout(State(state): State<AppState>, headers: axum::http::HeaderMap) -> Response {
+pub async fn admin_logout(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
     if let Some(token) = bearer_token(&headers) {
         state.auth.logout(&token);
     }
@@ -383,7 +392,8 @@ mod tests {
         }
         {
             let mut inner = auth.inner.lock().expect("auth mutex poisoned");
-            inner.throttle.window_start = Some(Instant::now() - FAILURE_WINDOW - Duration::from_secs(1));
+            inner.throttle.window_start =
+                Some(Instant::now() - FAILURE_WINDOW - Duration::from_secs(1));
         }
         assert_eq!(auth.check_throttle(), Ok(()), "失败窗口过期后恢复可登录");
     }

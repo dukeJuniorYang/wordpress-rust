@@ -1,11 +1,6 @@
-mod auth;
-mod config;
-mod media;
-mod models;
-mod password_hash;
-mod repo;
-mod seed;
+use wordpress_rust::{auth, config, media, models, repo, state, util};
 
+use auth::AdminAuth;
 use axum::{
     Router,
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -14,22 +9,16 @@ use axum::{
     response::{Html, IntoResponse, Json, Redirect, Response},
     routing::{get, post},
 };
-use auth::AdminAuth;
 use config::{AppConfig, DatabaseBackend};
 use models::{
     PostDetail, PostListItem, PostRow, PostWriteRequest, SettingsWriteRequest, SiteOptions,
     TermSummary, TermWriteRequest,
 };
 use repo::{MysqlRepo, Repo, SqliteRepo};
-use std::path::PathBuf;
 use std::sync::Arc;
 
-#[derive(Clone)]
-struct AppState {
-    repo: Arc<dyn Repo>,
-    auth: Arc<AdminAuth>,
-    upload_dir: PathBuf,
-}
+use state::AppState;
+use util::html_escape;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -279,10 +268,7 @@ async fn api_admin_term_update(
     }
 }
 
-async fn api_admin_term_delete(
-    State(state): State<AppState>,
-    Path(id): Path<i64>,
-) -> Response {
+async fn api_admin_term_delete(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     match state.repo.get_term_by_id(id).await {
         Ok(Some(_)) => match state.repo.delete_term(id).await {
             Ok(()) => Json(serde_json::json!({ "id": id, "status": "deleted" })).into_response(),
@@ -1146,13 +1132,4 @@ fn internal_error(err: anyhow::Error) -> Response {
         Json(serde_json::json!({ "error": "服务器读取数据失败" })),
     )
         .into_response()
-}
-
-fn html_escape(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
 }

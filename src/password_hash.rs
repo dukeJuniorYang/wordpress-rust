@@ -14,7 +14,8 @@ use base64::Engine;
 use hmac::{Hmac, Mac};
 use sha2::Sha384;
 
-const PHPASS_ITOA64: &[u8; 64] = b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const PHPASS_ITOA64: &[u8; 64] =
+    b"./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const MAX_PASSWORD_LEN: usize = 4096;
 const MIN_PHPASS_LOG2: u32 = 7;
 const MAX_PHPASS_LOG2: u32 = 18;
@@ -84,10 +85,7 @@ fn wp_prehash(password: &str) -> String {
 }
 
 fn bcrypt_verify(password: &str, hash: &str) -> bool {
-    match bcrypt::verify(password, hash) {
-        Ok(matched) => matched,
-        Err(_) => false,
-    }
+    bcrypt::verify(password, hash).unwrap_or_default()
 }
 
 fn verify_phpass(password: &str, stored: &str) -> bool {
@@ -168,7 +166,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
 }
 
 #[cfg(test)]
@@ -266,6 +267,9 @@ mod tests {
         assert!(password_needs_rehash("$wp$2y$10$abc"), "cost 10 应升级");
         assert!(password_needs_rehash("$wp$2b$12$abc"), "非 2y 前缀应升级");
         assert!(password_needs_rehash("$wp$2y$xx$abc"), "非法 cost 应升级");
-        assert!(!password_needs_rehash("$wp$2y$12$abc"), "已是当前默认不升级");
+        assert!(
+            !password_needs_rehash("$wp$2y$12$abc"),
+            "已是当前默认不升级"
+        );
     }
 }

@@ -1,0 +1,15 @@
+//! HTTP 装配共享状态，被路由处理器与鉴权/媒体模块共同引用。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::auth::AdminAuth;
+use crate::repo::Repo;
+
+/// Axum 全局状态。字段对装配层与处理器可见，构造在 `main.rs` 完成。
+#[derive(Clone)]
+pub struct AppState {
+    pub repo: Arc<dyn Repo>,
+    pub auth: Arc<AdminAuth>,
+    pub upload_dir: PathBuf,
+}

@@ -63,8 +63,10 @@
 │   └── init/                   # 初始化 SQL 与 README（SQL 已忽略，勿提交样例数据）
 ├── docs/                        # 数据字典、后台清单、行为对照表、未确定项、任务清单、Docker 方案
 ├── scripts/                     # 真实库可复跑回归脚本（PowerShell）
+├── tests/                      # 集成测试（从外部 crate 视角调用公开 API）
 └── src/
-    ├── main.rs                  # Axum 路由与页面渲染
+    ├── lib.rs                   # 库出口：模块声明，供 main.rs 装配与 tests/ 引用
+    ├── main.rs                  # Axum 路由装配与服务启动
     ├── config.rs                # 环境变量配置与真实库 / SQLite 回退
     ├── models.rs                # 领域模型与请求 / 响应结构
     ├── repo.rs                  # Repo trait 与 SQLite / MySQL 双侧实现
@@ -72,7 +74,9 @@
     ├── password_hash.rs         # WordPress 口令哈希校验与生成
     ├── media.rs                 # 媒体上传、缩略图与静态访问
     ├── seed.rs                  # 样例数据结构
-    └── repo/repo_tests.rs       # 仓库层回归测试
+    ├── state.rs                 # Axum 全局共享状态
+    ├── util.rs                  # 跨模块通用小工具
+    └── repo/repo_tests.rs       # 仓库层回归测试（单元测试）
 ```
 
 ## 本地运行
@@ -122,7 +126,7 @@ cargo run
 cargo test
 ```
 
-仓库层、鉴权哈希、媒体存储等单测共 34 项，默认在 SQLite 样例库上运行。
+仓库层、鉴权哈希、媒体存储等单元测试共 34 项，默认在 SQLite 样例库上运行；`tests/` 为跨模块集成测试骨架（纯函数与模型映射），不依赖真实库。
 
 真实库 HTTP 回归脚本位于 `scripts/`，需先启动数据库容器并带真实库环境变量启动服务：
 
@@ -137,3 +141,4 @@ cargo test
 - `docs/04-未确定项确认表.md`：未固定的产品 / 数据 / URL / 状态口径
 - `docs/05-合并任务清单与执行顺序.md`：任务拆解与推荐执行顺序
 - `docs/06-Docker本地数据库方案.md`：本机数据库环境准备与排障口径
+- `docs/07-阶段任务清单.md`：按开发流程阶段拆解的缺口、垂直切片与优先级

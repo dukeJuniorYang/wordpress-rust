@@ -1,0 +1,13 @@
+//! wordpress-rust 复刻核心库。
+//!
+//! 模块从原 binary crate 抽出，供 `src/main.rs` 装配 HTTP 服务，也供 `tests/` 集成测试直接引用。
+
+pub mod auth;
+pub mod config;
+pub mod media;
+pub mod models;
+pub mod password_hash;
+pub mod repo;
+pub mod seed;
+pub mod state;
+pub mod util;

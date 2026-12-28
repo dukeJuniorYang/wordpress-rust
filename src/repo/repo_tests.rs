@@ -281,7 +281,10 @@ async fn term_write_reuses_match_deletes_and_counts_published_posts() {
     assert_eq!(after_dup.len(), initial + 1);
 
     // count 口径：种子 Rust 标签仅关联 2 篇已发布文章。
-    let rust = after_dup.iter().find(|t| t.name == "Rust").expect("种子 Rust 标签存在");
+    let rust = after_dup
+        .iter()
+        .find(|t| t.name == "Rust")
+        .expect("种子 Rust 标签存在");
     assert_eq!(rust.count, 2);
 
     // 删除后从列表与读取层移除。

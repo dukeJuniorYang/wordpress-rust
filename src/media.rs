@@ -8,12 +8,12 @@ use image::{DynamicImage, ImageFormat};
 use std::collections::BTreeMap;
 use std::path::{Path as FsPath, PathBuf};
 
-use crate::html_escape;
 use crate::models::{
     AdminUser, AttachmentImageSize, AttachmentMetadata, AttachmentRecord, AttachmentWriteRequest,
     MediaItem,
 };
-use crate::AppState;
+use crate::state::AppState;
+use crate::util::html_escape;
 
 pub const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 const THUMBNAIL_MAX: u32 = 150;
@@ -102,7 +102,11 @@ fn media_item_from_record(record: &AttachmentRecord) -> MediaItem {
     }
 }
 
-fn media_item_from_stored(id: i64, request: &AttachmentWriteRequest, stored: &StoredMedia) -> MediaItem {
+fn media_item_from_stored(
+    id: i64,
+    request: &AttachmentWriteRequest,
+    stored: &StoredMedia,
+) -> MediaItem {
     let dir = stored
         .file_path
         .rsplit_once('/')
@@ -474,10 +478,7 @@ pub async fn api_admin_media_upload(
     }
 }
 
-pub async fn serve_upload(
-    State(state): State<AppState>,
-    Path(path): Path<String>,
-) -> Response {
+pub async fn serve_upload(State(state): State<AppState>, Path(path): Path<String>) -> Response {
     let Some(relative) = sanitize_relative_path(&path) else {
         return (StatusCode::NOT_FOUND, "Not Found").into_response();
     };
@@ -523,7 +524,10 @@ fn format_file_size(size: Option<u64>) -> String {
 
 fn render_media_page(items: &[MediaItem], error: Option<&str>) -> String {
     let error_html = match error {
-        Some(message) => format!("<p class=\"error\" style=\"color:#b00\">{}</p>", html_escape(message)),
+        Some(message) => format!(
+            "<p class=\"error\" style=\"color:#b00\">{}</p>",
+            html_escape(message)
+        ),
         None => String::new(),
     };
 
@@ -636,7 +640,9 @@ mod tests {
             "wp-rust-media-test-{}-{}-{}",
             name,
             std::process::id(),
-            chrono::Local::now().timestamp_nanos_opt().unwrap_or_default()
+            chrono::Local::now()
+                .timestamp_nanos_opt()
+                .unwrap_or_default()
         ));
         std::fs::create_dir_all(&dir).expect("应能创建测试目录");
         dir
@@ -691,10 +697,15 @@ mod tests {
         let dir = test_upload_dir("reject");
         let err = store_media(&dir, "fake.png", b"not an image")
             .await
-            .err()
-            .expect("伪造图片应被拒绝");
+            .expect_err("伪造图片应被拒绝");
         assert!(err.contains("无法识别"));
-        assert!(!dir.join("2026").exists() || std::fs::read_dir(dir.join("2026")).unwrap().next().is_none());
+        assert!(
+            !dir.join("2026").exists()
+                || std::fs::read_dir(dir.join("2026"))
+                    .unwrap()
+                    .next()
+                    .is_none()
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }
