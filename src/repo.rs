@@ -1,0 +1,2377 @@
+use async_trait::async_trait;
+use sqlx::Row;
+use sqlx::mysql::MySqlPool;
+use sqlx::sqlite::SqlitePool;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use crate::config::AppConfig;
+use crate::models::{
+    AdminCredential, AttachmentRecord, AttachmentSummary, AttachmentWriteRequest, Author,
+    CommentRow, PostRow, PostWriteRequest, SettingsWriteRequest, SiteOptions, TermSummary,
+    TermWriteRequest,
+};
+use crate::seed::load_seed;
+
+fn normalize_post_status(status: &str) -> String {
+    match status {
+        "publish" | "draft" | "pending" | "private" | "future" | "trash" => status.to_string(),
+        _ => "draft".to_string(),
+    }
+}
+
+fn normalize_post_type(post_type: &str) -> String {
+    match post_type {
+        "post" | "page" => post_type.to_string(),
+        _ => "post".to_string(),
+    }
+}
+
+fn chrono_now_string() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs();
+    let naive = chrono::DateTime::from_timestamp(secs as i64, 0).unwrap_or_default();
+    naive.format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+fn normalize_comment_order(value: &str) -> String {
+    match value {
+        "asc" | "desc" => value.to_string(),
+        _ => "asc".to_string(),
+    }
+}
+
+fn normalize_show_on_front(value: &str) -> String {
+    match value {
+        "posts" | "page" => value.to_string(),
+        _ => "posts".to_string(),
+    }
+}
+
+fn normalize_taxonomy(value: &str) -> String {
+    match value {
+        "category" | "post_tag" => value.to_string(),
+        _ => "post_tag".to_string(),
+    }
+}
+
+fn slugify(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let mut result = String::new();
+    let mut prev_dash = false;
+    for ch in cleaned.chars() {
+        if ch == '-' {
+            if !prev_dash {
+                result.push('-');
+            }
+            prev_dash = true;
+        } else {
+            result.push(ch);
+            prev_dash = false;
+        }
+    }
+    result.trim_matches('-').to_string()
+}
+
+fn normalize_base(value: &str, default: &str) -> String {
+    let trimmed = value.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        default.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn options_from_map(map: &HashMap<String, String>) -> SiteOptions {
+    let get = |key: &str| map.get(key).cloned().unwrap_or_default();
+    let posts_per_page = get("posts_per_page").parse::<i64>().unwrap_or(10);
+
+    let home = get("home");
+    let site_url = get("siteurl");
+    let home = if home.is_empty() {
+        site_url.clone()
+    } else {
+        home
+    };
+    let site_url = if site_url.is_empty() {
+        home.clone()
+    } else {
+        site_url
+    };
+    let gmt_offset = get("gmt_offset").parse::<f64>().unwrap_or(0.0);
+    let comments_per_page = get("comments_per_page").parse::<i64>().unwrap_or(50).max(1);
+    let comment_order = get("comment_order");
+    let thread_comments = get("thread_comments") == "1";
+    let thread_comments_depth = get("thread_comments_depth")
+        .parse::<i64>()
+        .unwrap_or(5)
+        .max(1);
+    let show_on_front = get("show_on_front");
+    let page_on_front = get("page_on_front").parse::<i64>().unwrap_or(0);
+    let page_for_posts = get("page_for_posts").parse::<i64>().unwrap_or(0);
+
+    SiteOptions {
+        title: get("blogname"),
+        tagline: get("blogdescription"),
+        home,
+        site_url,
+        posts_per_page,
+        permalink_structure: get("permalink_structure"),
+        category_base: normalize_base(&get("category_base"), "category"),
+        tag_base: normalize_base(&get("tag_base"), "tag"),
+        timezone_string: get("timezone_string"),
+        gmt_offset,
+        date_format: if get("date_format").is_empty() {
+            "F j, Y".to_string()
+        } else {
+            get("date_format")
+        },
+        time_format: if get("time_format").is_empty() {
+            "g:i a".to_string()
+        } else {
+            get("time_format")
+        },
+        comments_per_page,
+        comment_order: if comment_order.is_empty() {
+            "asc".to_string()
+        } else {
+            comment_order
+        },
+        thread_comments,
+        thread_comments_depth,
+        show_on_front: if show_on_front.is_empty() {
+            "posts".to_string()
+        } else {
+            show_on_front
+        },
+        page_on_front,
+        page_for_posts,
+    }
+}
+
+fn post_select_columns() -> &'static str {
+    r#"
+    ID AS id, post_author AS author_id, post_date AS date, post_title AS title,
+    post_excerpt AS excerpt, post_name AS slug, post_status AS status, post_type,
+    comment_count, post_modified AS modified, post_content AS content, comment_status,
+    post_parent AS parent_id, menu_order, post_mime_type AS mime_type
+    "#
+}
+
+/// MySQL/MariaDB 读取层专用列片段：主键与外键在真实 WP 库里为 `BIGINT UNSIGNED`，
+/// sqlx 的 MySQL 驱动对 UNSIGNED 列不能解码成 `i64`，这里在 SQL 层 CAST 成有符号整数。
+fn post_select_columns_mysql() -> &'static str {
+    r#"
+    CAST(ID AS SIGNED) AS id, CAST(post_author AS SIGNED) AS author_id,
+    CAST(post_date AS CHAR) AS date, post_title AS title,
+    post_excerpt AS excerpt, post_name AS slug, post_status AS status, post_type,
+    comment_count, CAST(post_modified AS CHAR) AS modified, post_content AS content, comment_status,
+    CAST(post_parent AS SIGNED) AS parent_id, menu_order, post_mime_type AS mime_type
+    "#
+}
+
+#[cfg(test)]
+pub mod repo_tests;
+
+#[async_trait]
+pub trait Repo: Send + Sync {
+    async fn site_options(&self) -> anyhow::Result<SiteOptions>;
+    async fn save_site_settings(&self, request: &SettingsWriteRequest) -> anyhow::Result<()>;
+    async fn list_posts(&self, limit: i64, offset: i64) -> anyhow::Result<Vec<PostRow>>;
+    async fn count_published_posts(&self) -> anyhow::Result<i64>;
+    async fn get_post_by_slug(&self, slug: &str) -> anyhow::Result<Option<PostRow>>;
+    async fn get_page_by_slug(&self, slug: &str) -> anyhow::Result<Option<PostRow>>;
+    async fn author(&self, author_id: i64) -> anyhow::Result<Author>;
+    async fn author_by_nicename(&self, nicename: &str) -> anyhow::Result<Option<Author>>;
+    async fn admin_credentials_by_login(&self, login: &str) -> anyhow::Result<Option<AdminCredential>>;
+    async fn update_user_password_hash(&self, user_id: i64, password_hash: &str) -> anyhow::Result<()>;
+    async fn list_posts_by_author(
+        &self,
+        author_id: i64,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<Vec<PostRow>>;
+    async fn search_posts(
+        &self,
+        keyword: &str,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<Vec<PostRow>>;
+    async fn post_distribution(&self) -> anyhow::Result<Vec<(String, i64)>>;
+    async fn list_admin_posts(
+        &self,
+        post_type: &str,
+        status: Option<&str>,
+    ) -> anyhow::Result<Vec<PostRow>>;
+    async fn get_post_by_id(&self, post_id: i64) -> anyhow::Result<Option<PostRow>>;
+    async fn upsert_post(&self, request: &PostWriteRequest) -> anyhow::Result<i64>;
+    async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> anyhow::Result<()>;
+    async fn list_admin_terms(&self, taxonomy: Option<&str>) -> anyhow::Result<Vec<TermSummary>>;
+    async fn get_term_by_id(&self, term_id: i64) -> anyhow::Result<Option<TermSummary>>;
+    async fn upsert_term(&self, request: &TermWriteRequest) -> anyhow::Result<i64>;
+    async fn update_term(&self, term_id: i64, request: &TermWriteRequest) -> anyhow::Result<()>;
+    async fn delete_term(&self, term_id: i64) -> anyhow::Result<()>;
+    async fn terms_for_post(&self, post_id: i64) -> anyhow::Result<Vec<TermSummary>>;
+    async fn term_by_slug(&self, taxonomy: &str, slug: &str)
+    -> anyhow::Result<Option<TermSummary>>;
+    async fn list_posts_by_term(
+        &self,
+        term_id: i64,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<Vec<PostRow>>;
+    async fn comments_for_post(
+        &self,
+        post_id: i64,
+        order: &str,
+        limit: i64,
+    ) -> anyhow::Result<Vec<CommentRow>>;
+    async fn attachment_by_id(
+        &self,
+        attachment_id: i64,
+    ) -> anyhow::Result<Option<AttachmentSummary>>;
+    async fn thumbnail_for_post(&self, post_id: i64) -> anyhow::Result<Option<AttachmentSummary>>;
+    async fn list_attachments(&self) -> anyhow::Result<Vec<AttachmentRecord>>;
+    async fn create_attachment(&self, request: &AttachmentWriteRequest) -> anyhow::Result<i64>;
+}
+
+#[allow(dead_code)]
+pub struct MysqlRepo {
+    pool: MySqlPool,
+    options: String,
+    users: String,
+    posts: String,
+    terms: String,
+    term_taxonomy: String,
+    term_relationships: String,
+    comments: String,
+    postmeta: String,
+}
+
+#[allow(dead_code)]
+impl MysqlRepo {
+    pub async fn new(config: &AppConfig) -> anyhow::Result<Self> {
+        let url = config.mysql_url().ok_or_else(|| {
+            anyhow::anyhow!(
+                "MySQL/MariaDB 分片配置不完整；需要 DB_HOST、DB_NAME、DB_USER、DB_PASSWORD 同时存在"
+            )
+        })?;
+        let pool = MySqlPool::connect(&url).await?;
+        Ok(Self {
+            pool,
+            options: config.table("options"),
+            users: config.table("users"),
+            posts: config.table("posts"),
+            terms: config.table("terms"),
+            term_taxonomy: config.table("term_taxonomy"),
+            term_relationships: config.table("term_relationships"),
+            comments: config.table("comments"),
+            postmeta: config.table("postmeta"),
+        })
+    }
+
+    async fn recompute_term_counts(&self) -> anyhow::Result<()> {
+        sqlx::query(&format!(
+            r#"
+            UPDATE {term_taxonomy} tt SET count = (
+                SELECT COUNT(*) FROM {term_relationships} tr
+                JOIN {posts} p ON p.ID = tr.object_id
+                WHERE tr.term_taxonomy_id = tt.term_taxonomy_id
+                  AND p.post_type = 'post' AND p.post_status = 'publish'
+            )
+            "#,
+            term_taxonomy = self.term_taxonomy,
+            term_relationships = self.term_relationships,
+            posts = self.posts,
+        ))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+}
+
+pub struct SqliteRepo {
+    pool: SqlitePool,
+    options: String,
+    users: String,
+    posts: String,
+    terms: String,
+    term_taxonomy: String,
+    term_relationships: String,
+    comments: String,
+    postmeta: String,
+}
+
+impl SqliteRepo {
+    pub async fn new(config: &AppConfig) -> anyhow::Result<Self> {
+        let db_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/sample.sqlite");
+        let db_url = db_path.to_string_lossy().replace('\\', "/");
+        let url = format!("sqlite://{db_url}?mode=rwc");
+        let pool = SqlitePool::connect(&url).await?;
+
+        let repo = Self {
+            pool,
+            options: config.table("options"),
+            users: config.table("users"),
+            posts: config.table("posts"),
+            terms: config.table("terms"),
+            term_taxonomy: config.table("term_taxonomy"),
+            term_relationships: config.table("term_relationships"),
+            comments: config.table("comments"),
+            postmeta: config.table("postmeta"),
+        };
+        repo.init_schema().await?;
+        repo.seed_from_json().await?;
+        Ok(repo)
+    }
+
+    async fn recompute_term_counts(&self) -> anyhow::Result<()> {
+        sqlx::query(&format!(
+            r#"
+            UPDATE {term_taxonomy} SET count = (
+                SELECT COUNT(*) FROM {term_relationships} tr
+                JOIN {posts} p ON p.ID = tr.object_id
+                WHERE tr.term_taxonomy_id = {term_taxonomy}.term_taxonomy_id
+                  AND p.post_type = 'post' AND p.post_status = 'publish'
+            )
+            "#,
+            term_taxonomy = self.term_taxonomy,
+            term_relationships = self.term_relationships,
+            posts = self.posts,
+        ))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn init_schema(&self) -> anyhow::Result<()> {
+        sqlx::query(&format!(
+            r#"
+            CREATE TABLE IF NOT EXISTS {options} (
+                option_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                option_name TEXT NOT NULL UNIQUE,
+                option_value TEXT NOT NULL,
+                autoload TEXT NOT NULL DEFAULT 'yes'
+            );
+
+            CREATE TABLE IF NOT EXISTS {users} (
+                ID INTEGER PRIMARY KEY,
+                user_login TEXT NOT NULL DEFAULT '',
+                user_pass TEXT NOT NULL DEFAULT '',
+                user_nicename TEXT NOT NULL DEFAULT '',
+                user_email TEXT NOT NULL DEFAULT '',
+                user_url TEXT NOT NULL DEFAULT '',
+                user_registered TEXT NOT NULL DEFAULT '',
+                display_name TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS {posts} (
+                ID INTEGER PRIMARY KEY,
+                post_author INTEGER NOT NULL DEFAULT 0,
+                post_date TEXT NOT NULL,
+                post_date_gmt TEXT NOT NULL DEFAULT '',
+                post_content TEXT NOT NULL,
+                post_title TEXT NOT NULL,
+                post_excerpt TEXT NOT NULL,
+                post_status TEXT NOT NULL DEFAULT 'publish',
+                comment_status TEXT NOT NULL DEFAULT 'open',
+                ping_status TEXT NOT NULL DEFAULT 'open',
+                post_password TEXT NOT NULL DEFAULT '',
+                post_name TEXT NOT NULL,
+                to_ping TEXT NOT NULL DEFAULT '',
+                pinged TEXT NOT NULL DEFAULT '',
+                post_modified TEXT NOT NULL,
+                post_modified_gmt TEXT NOT NULL DEFAULT '',
+                post_content_filtered TEXT NOT NULL DEFAULT '',
+                post_parent INTEGER NOT NULL DEFAULT 0,
+                guid TEXT NOT NULL DEFAULT '',
+                menu_order INTEGER NOT NULL DEFAULT 0,
+                post_type TEXT NOT NULL DEFAULT 'post',
+                post_mime_type TEXT NOT NULL DEFAULT '',
+                comment_count INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS {terms} (
+                term_id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                slug TEXT NOT NULL DEFAULT '',
+                term_group INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS {term_taxonomy} (
+                term_taxonomy_id INTEGER PRIMARY KEY,
+                term_id INTEGER NOT NULL DEFAULT 0,
+                taxonomy TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                parent INTEGER NOT NULL DEFAULT 0,
+                count INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS {term_relationships} (
+                object_id INTEGER NOT NULL DEFAULT 0,
+                term_taxonomy_id INTEGER NOT NULL DEFAULT 0,
+                term_order INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (object_id, term_taxonomy_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS {postmeta} (
+                meta_id INTEGER PRIMARY KEY,
+                post_id INTEGER NOT NULL DEFAULT 0,
+                meta_key TEXT NOT NULL DEFAULT '',
+                meta_value TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS {comments} (
+                comment_ID INTEGER PRIMARY KEY,
+                comment_post_ID INTEGER NOT NULL DEFAULT 0,
+                comment_author TEXT NOT NULL DEFAULT '',
+                comment_author_email TEXT NOT NULL DEFAULT '',
+                comment_author_url TEXT NOT NULL DEFAULT '',
+                comment_author_IP TEXT NOT NULL DEFAULT '',
+                comment_date TEXT NOT NULL,
+                comment_date_gmt TEXT NOT NULL DEFAULT '',
+                comment_content TEXT NOT NULL,
+                comment_karma INTEGER NOT NULL DEFAULT 0,
+                comment_approved TEXT NOT NULL DEFAULT '1',
+                comment_agent TEXT NOT NULL DEFAULT '',
+                comment_type TEXT NOT NULL DEFAULT 'comment',
+                comment_parent INTEGER NOT NULL DEFAULT 0,
+                user_id INTEGER NOT NULL DEFAULT 0
+            );
+            "#,
+            options = self.options,
+            users = self.users,
+            posts = self.posts,
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+            term_relationships = self.term_relationships,
+            comments = self.comments,
+            postmeta = self.postmeta,
+        ))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn seed_from_json(&self) -> anyhow::Result<()> {
+        let seed = load_seed()?;
+        let mut tx = self.pool.begin().await?;
+
+        for table in [
+            self.comments.as_str(),
+            self.postmeta.as_str(),
+            self.term_relationships.as_str(),
+            self.term_taxonomy.as_str(),
+            self.terms.as_str(),
+            self.posts.as_str(),
+            self.users.as_str(),
+            self.options.as_str(),
+        ] {
+            sqlx::query(&format!("DELETE FROM {table}"))
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        let s = &seed.site;
+        let options = [
+            ("blogname", s.title.clone()),
+            ("blogdescription", s.tagline.clone()),
+            ("home", s.home.clone()),
+            ("posts_per_page", s.posts_per_page.to_string()),
+            ("permalink_structure", s.permalink_structure.clone()),
+            ("timezone_string", s.timezone_string.clone()),
+            ("gmt_offset", s.gmt_offset.to_string()),
+            ("date_format", s.date_format.clone()),
+            ("time_format", s.time_format.clone()),
+            ("comments_per_page", s.comments_per_page.to_string()),
+            ("comment_order", s.comment_order.clone()),
+            ("thread_comments", s.thread_comments.to_string()),
+            ("thread_comments_depth", s.thread_comments_depth.to_string()),
+            ("show_on_front", s.show_on_front.clone()),
+            ("page_on_front", s.page_on_front.to_string()),
+            ("page_for_posts", s.page_for_posts.to_string()),
+        ];
+        for (name, value) in options {
+            sqlx::query(&format!(
+                "INSERT INTO {options} (option_name, option_value, autoload) VALUES (?, ?, 'yes')",
+                options = self.options,
+            ))
+            .bind(name)
+            .bind(value)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        for user in &seed.users {
+            sqlx::query(&format!(
+                "INSERT INTO {users} (ID, user_login, user_pass, user_nicename, user_email, user_url, user_registered, display_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                users = self.users,
+            ))
+            .bind(user.id)
+            .bind(&user.user_login)
+            .bind(&user.user_pass)
+            .bind(&user.user_nicename)
+            .bind(&user.user_email)
+            .bind(&user.user_url)
+            .bind(&user.user_registered)
+            .bind(&user.display_name)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        for term in &seed.terms {
+            sqlx::query(&format!(
+                "INSERT INTO {terms} (term_id, name, slug, term_group) VALUES (?, ?, ?, 0)",
+                terms = self.terms,
+            ))
+            .bind(term.term_id)
+            .bind(&term.name)
+            .bind(&term.slug)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(&format!(
+                "INSERT INTO {term_taxonomy} (term_taxonomy_id, term_id, taxonomy, description, parent, count) VALUES (?, ?, ?, ?, ?, ?)",
+                term_taxonomy = self.term_taxonomy,
+            ))
+            .bind(term.term_id)
+            .bind(term.term_id)
+            .bind(&term.taxonomy)
+            .bind(&term.description)
+            .bind(term.parent)
+            .bind(term.count)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        for post in &seed.posts {
+            sqlx::query(&format!(
+                r#"
+                INSERT INTO {posts} (
+                    ID, post_author, post_date, post_content, post_title, post_excerpt,
+                    post_status, comment_status, post_name, post_modified, post_type, comment_count,
+                    post_parent, menu_order, post_mime_type
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
+                posts = self.posts,
+            ))
+            .bind(post.id)
+            .bind(post.post_author)
+            .bind(&post.post_date)
+            .bind(&post.post_content)
+            .bind(&post.post_title)
+            .bind(&post.post_excerpt)
+            .bind(&post.post_status)
+            .bind(&post.comment_status)
+            .bind(&post.post_name)
+            .bind(&post.post_modified)
+            .bind(&post.post_type)
+            .bind(post.comment_count)
+            .bind(post.post_parent)
+            .bind(post.menu_order)
+            .bind(&post.post_mime_type)
+            .execute(&mut *tx)
+            .await?;
+
+            for term_id in &post.terms {
+                sqlx::query(&format!(
+                    "INSERT INTO {term_relationships} (object_id, term_taxonomy_id, term_order) VALUES (?, ?, 0)",
+                    term_relationships = self.term_relationships,
+                ))
+                .bind(post.id)
+                .bind(term_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        for meta in &seed.postmeta {
+            sqlx::query(&format!(
+                "INSERT INTO {postmeta} (meta_id, post_id, meta_key, meta_value) VALUES (?, ?, ?, ?)",
+                postmeta = self.postmeta,
+            ))
+            .bind(meta.meta_id)
+            .bind(meta.post_id)
+            .bind(&meta.meta_key)
+            .bind(&meta.meta_value)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        for comment in &seed.comments {
+            sqlx::query(&format!(
+                r#"
+                INSERT INTO {comments} (
+                    comment_ID, comment_post_ID, comment_author, comment_date,
+                    comment_content, comment_approved, comment_type
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                "#,
+                comments = self.comments,
+            ))
+            .bind(comment.id)
+            .bind(comment.post_id)
+            .bind(&comment.author)
+            .bind(&comment.date)
+            .bind(&comment.content)
+            .bind(&comment.approved)
+            .bind(&comment.comment_type)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Repo for MysqlRepo {
+    async fn site_options(&self) -> anyhow::Result<SiteOptions> {
+        let rows = sqlx::query(&format!(
+            "SELECT option_name, option_value FROM {options}",
+            options = self.options,
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut map = HashMap::new();
+        for row in rows {
+            let name: String = row.try_get("option_name")?;
+            let value: String = row.try_get("option_value")?;
+            map.insert(name, value);
+        }
+
+        Ok(options_from_map(&map))
+    }
+
+    async fn save_site_settings(&self, request: &SettingsWriteRequest) -> anyhow::Result<()> {
+        let posts_per_page = request.posts_per_page.max(1);
+        let comments_per_page = request.comments_per_page.max(1);
+        let thread_comments_depth = request.thread_comments_depth.max(1);
+        let comment_order = normalize_comment_order(&request.comment_order);
+        let show_on_front = normalize_show_on_front(&request.show_on_front);
+        let category_base = normalize_base(&request.category_base, "category");
+        let tag_base = normalize_base(&request.tag_base, "tag");
+        let timezone_string = request.timezone_string.trim().to_string();
+        let gmt_offset = request.gmt_offset;
+
+        let mut tx = self.pool.begin().await?;
+        let settings = [
+            ("blogname", request.title.clone()),
+            ("blogdescription", request.tagline.clone()),
+            ("home", request.home.trim_matches('/').to_string()),
+            ("siteurl", request.site_url.trim_matches('/').to_string()),
+            ("posts_per_page", posts_per_page.to_string()),
+            ("permalink_structure", request.permalink_structure.clone()),
+            ("category_base", category_base),
+            ("tag_base", tag_base),
+            ("timezone_string", timezone_string),
+            ("gmt_offset", gmt_offset.to_string()),
+            ("date_format", request.date_format.clone()),
+            ("time_format", request.time_format.clone()),
+            ("comments_per_page", comments_per_page.to_string()),
+            ("comment_order", comment_order),
+            (
+                "thread_comments",
+                if request.thread_comments {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                },
+            ),
+            ("thread_comments_depth", thread_comments_depth.to_string()),
+            ("show_on_front", show_on_front),
+            ("page_on_front", request.page_on_front.max(0).to_string()),
+            ("page_for_posts", request.page_for_posts.max(0).to_string()),
+        ];
+
+        for (name, value) in settings {
+            sqlx::query(&format!(
+                r#"
+                INSERT INTO {options} (option_name, option_value, autoload) VALUES (?, ?, 'yes')
+                ON DUPLICATE KEY UPDATE option_value = VALUES(option_value)
+                "#,
+                options = self.options,
+            ))
+            .bind(name)
+            .bind(value)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn list_posts(&self, limit: i64, offset: i64) -> anyhow::Result<Vec<PostRow>> {
+        let posts = sqlx::query_as::<_, PostRow>(&format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE post_type = 'post' AND post_status = 'publish'
+            ORDER BY post_date DESC, ID DESC
+            LIMIT ? OFFSET ?
+            "#,
+            columns = post_select_columns_mysql(),
+            posts = self.posts,
+        ))
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(posts)
+    }
+
+    async fn count_published_posts(&self) -> anyhow::Result<i64> {
+        let row = sqlx::query(&format!(
+            "SELECT COUNT(*) AS total FROM {posts} WHERE post_type = 'post' AND post_status = 'publish'",
+            posts = self.posts,
+        ))
+        .fetch_one(&self.pool)
+        .await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total)
+    }
+
+    async fn get_post_by_slug(&self, slug: &str) -> anyhow::Result<Option<PostRow>> {
+        let post = sqlx::query_as::<_, PostRow>(&format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE post_name = ? AND post_type = 'post' AND post_status = 'publish'
+            "#,
+            columns = post_select_columns_mysql(),
+            posts = self.posts,
+        ))
+        .bind(slug)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(post)
+    }
+
+    async fn get_page_by_slug(&self, slug: &str) -> anyhow::Result<Option<PostRow>> {
+        let post = sqlx::query_as::<_, PostRow>(&format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE post_name = ? AND post_type = 'page' AND post_status = 'publish'
+            "#,
+            columns = post_select_columns_mysql(),
+            posts = self.posts,
+        ))
+        .bind(slug)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(post)
+    }
+
+    async fn author(&self, author_id: i64) -> anyhow::Result<Author> {
+        let row = sqlx::query_as::<_, Author>(&format!(
+            "SELECT CAST(ID AS SIGNED) AS id, display_name FROM {users} WHERE ID = ?",
+            users = self.users,
+        ))
+        .bind(author_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.unwrap_or(Author {
+            id: author_id,
+            display_name: "未命名作者".to_string(),
+        }))
+    }
+
+    async fn author_by_nicename(&self, nicename: &str) -> anyhow::Result<Option<Author>> {
+        let row = sqlx::query_as::<_, Author>(&format!(
+            "SELECT CAST(ID AS SIGNED) AS id, display_name FROM {users} WHERE user_nicename = ? LIMIT 1",
+            users = self.users,
+        ))
+        .bind(nicename)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    async fn admin_credentials_by_login(&self, login: &str) -> anyhow::Result<Option<AdminCredential>> {
+        let row = sqlx::query_as::<_, AdminCredential>(&format!(
+            "SELECT CAST(ID AS SIGNED) AS id, user_login, display_name, user_pass FROM {users} WHERE user_login = ? LIMIT 1",
+            users = self.users,
+        ))
+        .bind(login)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    async fn update_user_password_hash(&self, user_id: i64, password_hash: &str) -> anyhow::Result<()> {
+        sqlx::query(&format!(
+            "UPDATE {users} SET user_pass = ? WHERE ID = ?",
+            users = self.users,
+        ))
+        .bind(password_hash)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_posts_by_author(
+        &self,
+        author_id: i64,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<Vec<PostRow>> {
+        let posts = sqlx::query_as::<_, PostRow>(&format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE post_author = ? AND post_type = 'post' AND post_status = 'publish'
+            ORDER BY post_date DESC, ID DESC
+            LIMIT ? OFFSET ?
+            "#,
+            columns = post_select_columns_mysql(),
+            posts = self.posts,
+        ))
+        .bind(author_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(posts)
+    }
+
+    async fn search_posts(
+        &self,
+        keyword: &str,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<Vec<PostRow>> {
+        let like = format!("%{keyword}%");
+        let posts = sqlx::query_as::<_, PostRow>(&format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE post_type = 'post' AND post_status = 'publish'
+              AND (post_title LIKE ? OR post_excerpt LIKE ? OR post_content LIKE ?)
+            ORDER BY post_date DESC, ID DESC
+            LIMIT ? OFFSET ?
+            "#,
+            columns = post_select_columns_mysql(),
+            posts = self.posts,
+        ))
+        .bind(&like)
+        .bind(&like)
+        .bind(&like)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(posts)
+    }
+
+    async fn post_distribution(&self) -> anyhow::Result<Vec<(String, i64)>> {
+        let rows = sqlx::query(&format!(
+            r#"
+            SELECT post_type, post_status, COUNT(*) AS total
+            FROM {posts}
+            GROUP BY post_type, post_status
+            "#,
+            posts = self.posts,
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut distribution = Vec::new();
+        for row in rows {
+            let post_type: String = row.try_get("post_type")?;
+            let status: String = row.try_get("post_status")?;
+            let total: i64 = row.try_get("total")?;
+            distribution.push((format!("{post_type}:{status}"), total));
+        }
+        Ok(distribution)
+    }
+
+    async fn list_admin_posts(
+        &self,
+        post_type: &str,
+        status: Option<&str>,
+    ) -> anyhow::Result<Vec<PostRow>> {
+        let posts = sqlx::query_as::<_, PostRow>(&format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE post_type = ?
+            ORDER BY post_modified DESC, ID DESC
+            "#,
+            columns = post_select_columns_mysql(),
+            posts = self.posts,
+        ))
+        .bind(post_type)
+        .fetch_all(&self.pool)
+        .await?;
+        let filtered = match status {
+            Some(status) => posts
+                .into_iter()
+                .filter(|post| post.status == status)
+                .collect(),
+            None => posts,
+        };
+        Ok(filtered)
+    }
+
+    async fn get_post_by_id(&self, post_id: i64) -> anyhow::Result<Option<PostRow>> {
+        let post = sqlx::query_as::<_, PostRow>(&format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE ID = ?
+            "#,
+            columns = post_select_columns_mysql(),
+            posts = self.posts,
+        ))
+        .bind(post_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(post)
+    }
+
+    async fn list_admin_terms(&self, taxonomy: Option<&str>) -> anyhow::Result<Vec<TermSummary>> {
+        let terms = sqlx::query_as::<_, TermSummary>(&format!(
+            r#"
+            SELECT CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy,
+                   tt.description, CAST(tt.parent AS SIGNED) AS parent_id, tt.count
+            FROM {terms} t
+            JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
+            WHERE (? IS NULL OR tt.taxonomy = ?)
+            ORDER BY tt.taxonomy, t.name
+            "#,
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+        ))
+        .bind(taxonomy)
+        .bind(taxonomy)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(terms)
+    }
+
+    async fn get_term_by_id(&self, term_id: i64) -> anyhow::Result<Option<TermSummary>> {
+        let term = sqlx::query_as::<_, TermSummary>(&format!(
+            r#"
+            SELECT CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy,
+                   tt.description, CAST(tt.parent AS SIGNED) AS parent_id, tt.count
+            FROM {terms} t
+            JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
+            WHERE t.term_id = ?
+            LIMIT 1
+            "#,
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+        ))
+        .bind(term_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(term)
+    }
+
+    async fn upsert_term(&self, request: &TermWriteRequest) -> anyhow::Result<i64> {
+        let taxonomy = normalize_taxonomy(&request.taxonomy);
+        let slug = if request.slug.trim().is_empty() {
+            slugify(&request.name)
+        } else {
+            slugify(&request.slug)
+        };
+        let parent = request.parent_id.max(0);
+
+        // 对齐 WP：同 taxonomy 下 slug 或 name 已存在时复用已有术语，不重复建。
+        if let Some(row) = sqlx::query(&format!(
+            r#"
+            SELECT CAST(t.term_id AS SIGNED) AS id FROM {terms} t
+            JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
+            WHERE tt.taxonomy = ? AND (t.slug = ? OR t.name = ?)
+            LIMIT 1
+            "#,
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+        ))
+        .bind(&taxonomy)
+        .bind(&slug)
+        .bind(&request.name)
+        .fetch_optional(&self.pool)
+        .await?
+        {
+            let existing: i64 = row.try_get("id")?;
+            return Ok(existing);
+        }
+
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&format!(
+            "INSERT INTO {terms} (name, slug, term_group) VALUES (?, ?, 0)",
+            terms = self.terms,
+        ))
+        .bind(&request.name)
+        .bind(&slug)
+        .execute(&mut *tx)
+        .await?;
+
+        let id_row = sqlx::query("SELECT CAST(LAST_INSERT_ID() AS SIGNED) AS id")
+            .fetch_one(&mut *tx)
+            .await?;
+        let term_id: i64 = id_row.try_get("id")?;
+
+        sqlx::query(&format!(
+            "INSERT INTO {term_taxonomy} (term_id, taxonomy, description, parent, count) VALUES (?, ?, ?, ?, 0)",
+            term_taxonomy = self.term_taxonomy,
+        ))
+        .bind(term_id)
+        .bind(&taxonomy)
+        .bind(&request.description)
+        .bind(parent)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        self.recompute_term_counts().await?;
+        Ok(term_id)
+    }
+
+    async fn update_term(&self, term_id: i64, request: &TermWriteRequest) -> anyhow::Result<()> {
+        if self.get_term_by_id(term_id).await?.is_none() {
+            return Err(anyhow::anyhow!("未找到分类或标签"));
+        }
+        let taxonomy = normalize_taxonomy(&request.taxonomy);
+        let slug = if request.slug.trim().is_empty() {
+            slugify(&request.name)
+        } else {
+            slugify(&request.slug)
+        };
+        let parent = request.parent_id.max(0);
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query(&format!(
+            "UPDATE {terms} SET name = ?, slug = ? WHERE term_id = ?",
+            terms = self.terms,
+        ))
+        .bind(&request.name)
+        .bind(&slug)
+        .bind(term_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(&format!(
+            "UPDATE {term_taxonomy} SET taxonomy = ?, description = ?, parent = ? WHERE term_id = ?",
+            term_taxonomy = self.term_taxonomy,
+        ))
+        .bind(&taxonomy)
+        .bind(&request.description)
+        .bind(parent)
+        .bind(term_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        self.recompute_term_counts().await?;
+        Ok(())
+    }
+
+    async fn delete_term(&self, term_id: i64) -> anyhow::Result<()> {
+        if self.get_term_by_id(term_id).await?.is_none() {
+            return Err(anyhow::anyhow!("未找到分类或标签"));
+        }
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query(&format!(
+            "DELETE FROM {term_relationships} WHERE term_taxonomy_id IN (SELECT term_taxonomy_id FROM {term_taxonomy} WHERE term_id = ?)",
+            term_relationships = self.term_relationships,
+            term_taxonomy = self.term_taxonomy,
+        ))
+        .bind(term_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(&format!(
+            "DELETE FROM {term_taxonomy} WHERE term_id = ?",
+            term_taxonomy = self.term_taxonomy,
+        ))
+        .bind(term_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(&format!(
+            "DELETE FROM {terms} WHERE term_id = ? AND NOT EXISTS (SELECT 1 FROM {term_taxonomy} tt WHERE tt.term_id = ?)",
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+        ))
+        .bind(term_id)
+        .bind(term_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        self.recompute_term_counts().await?;
+        Ok(())
+    }
+
+    async fn upsert_post(&self, request: &PostWriteRequest) -> anyhow::Result<i64> {
+        let now = chrono_now_string();
+        let author_id = request.author_id.unwrap_or(1);
+        let comment_status = if request.comment_status.is_empty() {
+            "open".to_string()
+        } else {
+            request.comment_status.clone()
+        };
+        let slug = request.slug.trim().to_string();
+        let status = normalize_post_status(&request.status);
+        let post_type = normalize_post_type(&request.post_type);
+
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&format!(
+            r#"
+            INSERT INTO {posts} (
+                post_author, post_date, post_date_gmt, post_content, post_title,
+                post_excerpt, post_status, comment_status, post_name,
+                post_modified, post_modified_gmt, post_type,
+                to_ping, pinged, post_content_filtered,
+                comment_count, post_parent, menu_order, post_mime_type
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 0, 0, 0, '')
+            "#,
+            posts = self.posts,
+        ))
+        .bind(author_id)
+        .bind(&now)
+        .bind(&now)
+        .bind(&request.content)
+        .bind(&request.title)
+        .bind(&request.excerpt)
+        .bind(&status)
+        .bind(&comment_status)
+        .bind(&slug)
+        .bind(&now)
+        .bind(&now)
+        .bind(&post_type)
+        .execute(&mut *tx)
+        .await?;
+
+        let id_row = sqlx::query("SELECT CAST(LAST_INSERT_ID() AS SIGNED) AS id")
+            .fetch_one(&mut *tx)
+            .await?;
+        let post_id: i64 = id_row.try_get("id")?;
+
+        for term_id in &request.terms {
+            sqlx::query(&format!(
+                "INSERT INTO {term_relationships} (object_id, term_taxonomy_id, term_order) VALUES (?, ?, 0)",
+                term_relationships = self.term_relationships,
+            ))
+            .bind(post_id)
+            .bind(term_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        self.recompute_term_counts().await?;
+        Ok(post_id)
+    }
+
+    async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> anyhow::Result<()> {
+        let now = chrono_now_string();
+        let status = normalize_post_status(&request.status);
+        let post_type = normalize_post_type(&request.post_type);
+        let comment_status = if request.comment_status.is_empty() {
+            "open".to_string()
+        } else {
+            request.comment_status.clone()
+        };
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query(&format!(
+            r#"
+            UPDATE {posts}
+            SET post_title = ?, post_content = ?, post_excerpt = ?, post_name = ?,
+                post_status = ?, post_type = ?, comment_status = ?,
+                post_modified = ?, post_modified_gmt = ?
+            WHERE ID = ?
+            "#,
+            posts = self.posts,
+        ))
+        .bind(&request.title)
+        .bind(&request.content)
+        .bind(&request.excerpt)
+        .bind(&request.slug)
+        .bind(&status)
+        .bind(&post_type)
+        .bind(&comment_status)
+        .bind(&now)
+        .bind(&now)
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(&format!(
+            "DELETE FROM {term_relationships} WHERE object_id = ?",
+            term_relationships = self.term_relationships,
+        ))
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await?;
+
+        for term_id in &request.terms {
+            sqlx::query(&format!(
+                "INSERT INTO {term_relationships} (object_id, term_taxonomy_id, term_order) VALUES (?, ?, 0)",
+                term_relationships = self.term_relationships,
+            ))
+            .bind(post_id)
+            .bind(term_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        self.recompute_term_counts().await?;
+        Ok(())
+    }
+
+    async fn terms_for_post(&self, post_id: i64) -> anyhow::Result<Vec<TermSummary>> {
+        let terms = sqlx::query_as::<_, TermSummary>(&format!(
+            r#"
+            SELECT CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy, tt.description, CAST(tt.parent AS SIGNED) AS parent_id, tt.count
+            FROM {terms} t
+            JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
+            JOIN {term_relationships} tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+            WHERE tr.object_id = ?
+            ORDER BY tt.taxonomy, t.name
+            "#,
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+            term_relationships = self.term_relationships,
+        ))
+        .bind(post_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(terms)
+    }
+
+    async fn term_by_slug(
+        &self,
+        taxonomy: &str,
+        slug: &str,
+    ) -> anyhow::Result<Option<TermSummary>> {
+        let term = sqlx::query_as::<_, TermSummary>(&format!(
+            r#"
+            SELECT CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy, tt.description, CAST(tt.parent AS SIGNED) AS parent_id, tt.count
+            FROM {terms} t
+            JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
+            WHERE tt.taxonomy = ? AND t.slug = ?
+            LIMIT 1
+            "#,
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+        ))
+        .bind(taxonomy)
+        .bind(slug)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(term)
+    }
+
+    async fn list_posts_by_term(
+        &self,
+        term_id: i64,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<Vec<PostRow>> {
+        let posts = sqlx::query_as::<_, PostRow>(&format!(
+            r#"
+            SELECT {columns}
+            FROM {posts} p
+            JOIN {term_relationships} tr ON tr.object_id = p.ID
+            WHERE tr.term_taxonomy_id = ?
+              AND p.post_type = 'post' AND p.post_status = 'publish'
+            ORDER BY p.post_date DESC, p.ID DESC
+            LIMIT ? OFFSET ?
+            "#,
+            columns = post_select_columns_mysql(),
+            posts = self.posts,
+            term_relationships = self.term_relationships,
+        ))
+        .bind(term_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(posts)
+    }
+
+    async fn comments_for_post(
+        &self,
+        post_id: i64,
+        order: &str,
+        limit: i64,
+    ) -> anyhow::Result<Vec<CommentRow>> {
+        let order_by = if order.eq_ignore_ascii_case("desc") {
+            "ORDER BY comment_date DESC, comment_ID DESC"
+        } else {
+            "ORDER BY comment_date ASC, comment_ID ASC"
+        };
+        let comments = sqlx::query_as::<_, CommentRow>(&format!(
+            r#"
+            SELECT CAST(comment_ID AS SIGNED) AS id, CAST(comment_post_ID AS SIGNED) AS post_id, comment_author AS author,
+                   CAST(comment_date AS CHAR) AS date, comment_content AS content, comment_approved AS approved,
+                   comment_type
+            FROM {comments}
+            WHERE comment_post_ID = ? AND comment_approved = '1' AND comment_type = 'comment'
+            {order_by}
+            LIMIT ?
+            "#,
+            comments = self.comments,
+            order_by = order_by,
+        ))
+        .bind(post_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(comments)
+    }
+
+    async fn attachment_by_id(
+        &self,
+        attachment_id: i64,
+    ) -> anyhow::Result<Option<AttachmentSummary>> {
+        let row = sqlx::query(&format!(
+            r#"
+            SELECT CAST(p.ID AS SIGNED) AS id, p.post_title AS title, p.post_name AS slug,
+                   p.post_mime_type AS mime_type, CAST(p.post_parent AS SIGNED) AS parent_id,
+                   COALESCE(att.meta_value, '') AS file_path,
+                   COALESCE(alt.meta_value, '') AS alt
+            FROM {posts} p
+            LEFT JOIN {postmeta} att ON att.post_id = p.ID AND att.meta_key = '_wp_attached_file'
+            LEFT JOIN {postmeta} alt ON alt.post_id = p.ID AND alt.meta_key = '_wp_attachment_image_alt'
+            WHERE p.ID = ? AND p.post_type = 'attachment'
+            LIMIT 1
+            "#,
+            posts = self.posts,
+            postmeta = self.postmeta,
+        ))
+        .bind(attachment_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        match row {
+            Some(row) => Ok(Some(AttachmentSummary {
+                id: row.try_get("id")?,
+                title: row.try_get("title")?,
+                slug: row.try_get("slug")?,
+                mime_type: row.try_get("mime_type")?,
+                parent_id: row.try_get("parent_id")?,
+                file_path: row.try_get("file_path")?,
+                alt: row.try_get("alt")?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    async fn thumbnail_for_post(&self, post_id: i64) -> anyhow::Result<Option<AttachmentSummary>> {
+        let row = sqlx::query(&format!(
+            r#"
+            SELECT meta_value FROM {postmeta}
+            WHERE post_id = ? AND meta_key = '_thumbnail_id'
+            LIMIT 1
+            "#,
+            postmeta = self.postmeta,
+        ))
+        .bind(post_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(row) = row else { return Ok(None) };
+        let thumbnail_id: i64 = row.try_get::<String, _>("meta_value")?.parse().unwrap_or(0);
+        if thumbnail_id <= 0 {
+            return Ok(None);
+        }
+        self.attachment_by_id(thumbnail_id).await
+    }
+
+    async fn list_attachments(&self) -> anyhow::Result<Vec<AttachmentRecord>> {
+        let rows = sqlx::query_as::<_, AttachmentRecord>(&format!(
+            r#"
+            SELECT CAST(p.ID AS SIGNED) AS id, p.post_title AS title, p.post_name AS slug,
+                   p.post_mime_type AS mime_type, CAST(p.post_parent AS SIGNED) AS parent_id,
+                   COALESCE(att.meta_value, '') AS file_path,
+                   COALESCE(alt.meta_value, '') AS alt,
+                   CAST(p.post_date AS CHAR) AS date,
+                   COALESCE(meta.meta_value, '') AS metadata
+            FROM {posts} p
+            LEFT JOIN {postmeta} att ON att.post_id = p.ID AND att.meta_key = '_wp_attached_file'
+            LEFT JOIN {postmeta} alt ON alt.post_id = p.ID AND alt.meta_key = '_wp_attachment_image_alt'
+            LEFT JOIN {postmeta} meta ON meta.post_id = p.ID AND meta.meta_key = '_wp_attachment_metadata'
+            WHERE p.post_type = 'attachment'
+            ORDER BY p.post_date DESC, p.ID DESC
+            "#,
+            posts = self.posts,
+            postmeta = self.postmeta,
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    async fn create_attachment(&self, request: &AttachmentWriteRequest) -> anyhow::Result<i64> {
+        let now = chrono_now_string();
+        let guid = format!("/wp-content/uploads/{}", request.file_path);
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&format!(
+            r#"
+            INSERT INTO {posts} (
+                post_author, post_date, post_date_gmt, post_content, post_title, post_excerpt,
+                post_status, comment_status, ping_status, post_password, post_name, to_ping, pinged,
+                post_modified, post_modified_gmt, post_content_filtered, post_parent, guid, menu_order,
+                post_type, post_mime_type, comment_count
+            ) VALUES (?, ?, ?, '', ?, '', 'inherit', 'closed', 'closed', '', ?, '', '', ?, ?, '', ?, ?, 0, 'attachment', ?, 0)
+            "#,
+            posts = self.posts,
+        ))
+        .bind(request.author_id)
+        .bind(&now)
+        .bind(&now)
+        .bind(&request.title)
+        .bind(&request.slug)
+        .bind(&now)
+        .bind(&now)
+        .bind(request.parent_id)
+        .bind(&guid)
+        .bind(&request.mime_type)
+        .execute(&mut *tx)
+        .await?;
+
+        let id_row = sqlx::query("SELECT CAST(LAST_INSERT_ID() AS SIGNED) AS id")
+            .fetch_one(&mut *tx)
+            .await?;
+        let attachment_id: i64 = id_row.try_get("id")?;
+        let metas = [
+            ("_wp_attached_file", request.file_path.as_str()),
+            ("_wp_attachment_image_alt", request.alt.as_str()),
+            ("_wp_attachment_metadata", request.metadata_json.as_str()),
+        ];
+        for (key, value) in metas {
+            sqlx::query(&format!(
+                "INSERT INTO {postmeta} (post_id, meta_key, meta_value) VALUES (?, ?, ?)",
+                postmeta = self.postmeta,
+            ))
+            .bind(attachment_id)
+            .bind(key)
+            .bind(value)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(attachment_id)
+    }
+}
+
+#[async_trait]
+impl Repo for SqliteRepo {
+    async fn site_options(&self) -> anyhow::Result<SiteOptions> {
+        let rows = sqlx::query(&format!(
+            "SELECT option_name, option_value FROM {options}",
+            options = self.options,
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            let name: String = row.try_get("option_name")?;
+            let value: String = row.try_get("option_value")?;
+            map.insert(name, value);
+        }
+
+        let get = |key: &str| map.get(key).cloned().unwrap_or_default();
+        let posts_per_page = get("posts_per_page").parse::<i64>().unwrap_or(10);
+
+        let home = get("home");
+        let site_url = get("siteurl");
+        let home = if home.is_empty() {
+            site_url.clone()
+        } else {
+            home
+        };
+        let site_url = if site_url.is_empty() {
+            home.clone()
+        } else {
+            site_url
+        };
+        let gmt_offset = get("gmt_offset").parse::<f64>().unwrap_or(0.0);
+        let comments_per_page = get("comments_per_page").parse::<i64>().unwrap_or(50).max(1);
+        let comment_order = get("comment_order");
+        let thread_comments = get("thread_comments") == "1";
+        let thread_comments_depth = get("thread_comments_depth")
+            .parse::<i64>()
+            .unwrap_or(5)
+            .max(1);
+        let show_on_front = get("show_on_front");
+        let page_on_front = get("page_on_front").parse::<i64>().unwrap_or(0);
+        let page_for_posts = get("page_for_posts").parse::<i64>().unwrap_or(0);
+
+        Ok(SiteOptions {
+            title: get("blogname"),
+            tagline: get("blogdescription"),
+            home,
+            site_url,
+            posts_per_page,
+            permalink_structure: get("permalink_structure"),
+            category_base: normalize_base(&get("category_base"), "category"),
+            tag_base: normalize_base(&get("tag_base"), "tag"),
+            timezone_string: get("timezone_string"),
+            gmt_offset,
+            date_format: if get("date_format").is_empty() {
+                "F j, Y".to_string()
+            } else {
+                get("date_format")
+            },
+            time_format: if get("time_format").is_empty() {
+                "g:i a".to_string()
+            } else {
+                get("time_format")
+            },
+            comments_per_page,
+            comment_order: if comment_order.is_empty() {
+                "asc".to_string()
+            } else {
+                comment_order
+            },
+            thread_comments,
+            thread_comments_depth,
+            show_on_front: if show_on_front.is_empty() {
+                "posts".to_string()
+            } else {
+                show_on_front
+            },
+            page_on_front,
+            page_for_posts,
+        })
+    }
+
+    async fn save_site_settings(&self, request: &SettingsWriteRequest) -> anyhow::Result<()> {
+        let posts_per_page = request.posts_per_page.max(1);
+        let comments_per_page = request.comments_per_page.max(1);
+        let thread_comments_depth = request.thread_comments_depth.max(1);
+        let comment_order = normalize_comment_order(&request.comment_order);
+        let show_on_front = normalize_show_on_front(&request.show_on_front);
+        let category_base = normalize_base(&request.category_base, "category");
+        let tag_base = normalize_base(&request.tag_base, "tag");
+        let timezone_string = request.timezone_string.trim().to_string();
+        let gmt_offset = request.gmt_offset;
+
+        let mut tx = self.pool.begin().await?;
+        let settings = [
+            ("blogname", request.title.clone()),
+            ("blogdescription", request.tagline.clone()),
+            ("home", request.home.trim_matches('/').to_string()),
+            ("siteurl", request.site_url.trim_matches('/').to_string()),
+            ("posts_per_page", posts_per_page.to_string()),
+            ("permalink_structure", request.permalink_structure.clone()),
+            ("category_base", category_base),
+            ("tag_base", tag_base),
+            ("timezone_string", timezone_string),
+            ("gmt_offset", gmt_offset.to_string()),
+            ("date_format", request.date_format.clone()),
+            ("time_format", request.time_format.clone()),
+            ("comments_per_page", comments_per_page.to_string()),
+            ("comment_order", comment_order),
+            (
+                "thread_comments",
+                if request.thread_comments {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                },
+            ),
+            ("thread_comments_depth", thread_comments_depth.to_string()),
+            ("show_on_front", show_on_front),
+            ("page_on_front", request.page_on_front.max(0).to_string()),
+            ("page_for_posts", request.page_for_posts.max(0).to_string()),
+        ];
+
+        for (name, value) in settings {
+            sqlx::query(&format!(
+                r#"
+                INSERT INTO {options} (option_name, option_value, autoload) VALUES (?, ?, 'yes')
+                ON CONFLICT(option_name) DO UPDATE SET option_value = excluded.option_value
+                "#,
+                options = self.options,
+            ))
+            .bind(name)
+            .bind(value)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn list_posts(&self, limit: i64, offset: i64) -> anyhow::Result<Vec<PostRow>> {
+        let posts = sqlx::query_as::<_, PostRow>(&format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE post_type = 'post' AND post_status = 'publish'
+            ORDER BY post_date DESC, ID DESC
+            LIMIT ? OFFSET ?
+            "#,
+            columns = post_select_columns(),
+            posts = self.posts,
+        ))
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(posts)
+    }
+
+    async fn count_published_posts(&self) -> anyhow::Result<i64> {
+        let row = sqlx::query(&format!(
+            "SELECT COUNT(*) AS total FROM {posts} WHERE post_type = 'post' AND post_status = 'publish'",
+            posts = self.posts,
+        ))
+        .fetch_one(&self.pool)
+        .await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total)
+    }
+
+    async fn get_post_by_slug(&self, slug: &str) -> anyhow::Result<Option<PostRow>> {
+        let post = sqlx::query_as::<_, PostRow>(&format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE post_name = ? AND post_type = 'post' AND post_status = 'publish'
+            "#,
+            columns = post_select_columns(),
+            posts = self.posts,
+        ))
+        .bind(slug)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(post)
+    }
+
+    async fn get_page_by_slug(&self, slug: &str) -> anyhow::Result<Option<PostRow>> {
+        let post = sqlx::query_as::<_, PostRow>(&format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE post_name = ? AND post_type = 'page' AND post_status = 'publish'
+            "#,
+            columns = post_select_columns(),
+            posts = self.posts,
+        ))
+        .bind(slug)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(post)
+    }
+
+    async fn author(&self, author_id: i64) -> anyhow::Result<Author> {
+        let row = sqlx::query_as::<_, Author>(&format!(
+            "SELECT CAST(ID AS SIGNED) AS id, display_name FROM {users} WHERE ID = ?",
+            users = self.users,
+        ))
+        .bind(author_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.unwrap_or(Author {
+            id: author_id,
+            display_name: "未命名作者".to_string(),
+        }))
+    }
+
+    async fn author_by_nicename(&self, nicename: &str) -> anyhow::Result<Option<Author>> {
+        let row = sqlx::query_as::<_, Author>(&format!(
+            "SELECT CAST(ID AS SIGNED) AS id, display_name FROM {users} WHERE user_nicename = ? LIMIT 1",
+            users = self.users,
+        ))
+        .bind(nicename)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    async fn admin_credentials_by_login(&self, login: &str) -> anyhow::Result<Option<AdminCredential>> {
+        let row = sqlx::query_as::<_, AdminCredential>(&format!(
+            "SELECT CAST(ID AS SIGNED) AS id, user_login, display_name, user_pass FROM {users} WHERE user_login = ? LIMIT 1",
+            users = self.users,
+        ))
+        .bind(login)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    async fn update_user_password_hash(&self, user_id: i64, password_hash: &str) -> anyhow::Result<()> {
+        sqlx::query(&format!(
+            "UPDATE {users} SET user_pass = ? WHERE ID = ?",
+            users = self.users,
+        ))
+        .bind(password_hash)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn list_posts_by_author(
+        &self,
+        author_id: i64,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<Vec<PostRow>> {
+        let posts = sqlx::query_as::<_, PostRow>(&format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE post_author = ? AND post_type = 'post' AND post_status = 'publish'
+            ORDER BY post_date DESC, ID DESC
+            LIMIT ? OFFSET ?
+            "#,
+            columns = post_select_columns(),
+            posts = self.posts,
+        ))
+        .bind(author_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(posts)
+    }
+
+    async fn search_posts(
+        &self,
+        keyword: &str,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<Vec<PostRow>> {
+        let pattern = format!("%{keyword}%");
+        let posts = sqlx::query_as::<_, PostRow>(&format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE post_type = 'post' AND post_status = 'publish'
+              AND (post_title LIKE ? OR post_excerpt LIKE ? OR post_content LIKE ?)
+            ORDER BY post_date DESC, ID DESC
+            LIMIT ? OFFSET ?
+            "#,
+            columns = post_select_columns(),
+            posts = self.posts,
+        ))
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(posts)
+    }
+
+    async fn list_admin_posts(
+        &self,
+        post_type: &str,
+        status: Option<&str>,
+    ) -> anyhow::Result<Vec<PostRow>> {
+        let posts = sqlx::query_as::<_, PostRow>(&format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE post_type = ?
+            ORDER BY post_modified DESC, ID DESC
+            "#,
+            columns = post_select_columns(),
+            posts = self.posts,
+        ))
+        .bind(post_type)
+        .fetch_all(&self.pool)
+        .await?;
+        let filtered = match status {
+            Some(status) => posts
+                .into_iter()
+                .filter(|post| post.status == status)
+                .collect(),
+            None => posts,
+        };
+        Ok(filtered)
+    }
+
+    async fn get_post_by_id(&self, post_id: i64) -> anyhow::Result<Option<PostRow>> {
+        let post = sqlx::query_as::<_, PostRow>(&format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE ID = ?
+            "#,
+            columns = post_select_columns(),
+            posts = self.posts,
+        ))
+        .bind(post_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(post)
+    }
+
+    async fn upsert_post(&self, request: &PostWriteRequest) -> anyhow::Result<i64> {
+        let now = chrono_now_string();
+        let author_id = request.author_id.unwrap_or(1);
+        let comment_status = if request.comment_status.is_empty() {
+            "open".to_string()
+        } else {
+            request.comment_status.clone()
+        };
+        let slug = request.slug.trim().to_string();
+        let status = normalize_post_status(&request.status);
+        let post_type = normalize_post_type(&request.post_type);
+
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&format!(
+            r#"
+            INSERT INTO {posts} (
+                post_author, post_date, post_content, post_title, post_excerpt,
+                post_status, comment_status, post_name, post_modified, post_type, comment_count,
+                post_parent, menu_order, post_mime_type
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, '')
+            "#,
+            posts = self.posts,
+        ))
+        .bind(author_id)
+        .bind(&now)
+        .bind(&request.content)
+        .bind(&request.title)
+        .bind(&request.excerpt)
+        .bind(&status)
+        .bind(&comment_status)
+        .bind(&slug)
+        .bind(&now)
+        .bind(&post_type)
+        .execute(&mut *tx)
+        .await?;
+
+        let id = sqlx::query("SELECT last_insert_rowid() AS id")
+            .fetch_one(&mut *tx)
+            .await?;
+        let post_id: i64 = id.try_get("id")?;
+
+        for term_id in &request.terms {
+            sqlx::query(&format!(
+                "INSERT INTO {term_relationships} (object_id, term_taxonomy_id, term_order) VALUES (?, ?, 0)",
+                term_relationships = self.term_relationships,
+            ))
+            .bind(post_id)
+            .bind(term_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        self.recompute_term_counts().await?;
+        Ok(post_id)
+    }
+
+    async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> anyhow::Result<()> {
+        let now = chrono_now_string();
+        let status = normalize_post_status(&request.status);
+        let post_type = normalize_post_type(&request.post_type);
+        let comment_status = if request.comment_status.is_empty() {
+            "open".to_string()
+        } else {
+            request.comment_status.clone()
+        };
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query(&format!(
+            r#"
+            UPDATE {posts}
+            SET post_title = ?, post_content = ?, post_excerpt = ?, post_name = ?,
+                post_status = ?, post_type = ?, comment_status = ?, post_modified = ?
+            WHERE ID = ?
+            "#,
+            posts = self.posts,
+        ))
+        .bind(&request.title)
+        .bind(&request.content)
+        .bind(&request.excerpt)
+        .bind(&request.slug)
+        .bind(&status)
+        .bind(&post_type)
+        .bind(&comment_status)
+        .bind(&now)
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(&format!(
+            "DELETE FROM {term_relationships} WHERE object_id = ?",
+            term_relationships = self.term_relationships,
+        ))
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await?;
+
+        for term_id in &request.terms {
+            sqlx::query(&format!(
+                "INSERT INTO {term_relationships} (object_id, term_taxonomy_id, term_order) VALUES (?, ?, 0)",
+                term_relationships = self.term_relationships,
+            ))
+            .bind(post_id)
+            .bind(term_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        self.recompute_term_counts().await?;
+        Ok(())
+    }
+
+    async fn post_distribution(&self) -> anyhow::Result<Vec<(String, i64)>> {
+        let rows = sqlx::query(&format!(
+            r#"
+            SELECT post_type || ':' || post_status AS bucket, COUNT(*) AS total
+            FROM {posts}
+            GROUP BY post_type, post_status
+            ORDER BY post_type, post_status
+            "#,
+            posts = self.posts,
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut result = Vec::with_capacity(rows.len());
+        for row in rows {
+            let bucket: String = row.try_get("bucket")?;
+            let total: i64 = row.try_get("total")?;
+            result.push((bucket, total));
+        }
+        Ok(result)
+    }
+
+    async fn list_admin_terms(&self, taxonomy: Option<&str>) -> anyhow::Result<Vec<TermSummary>> {
+        let terms = sqlx::query_as::<_, TermSummary>(&format!(
+            r#"
+            SELECT t.term_id AS id, t.name, t.slug, tt.taxonomy, tt.description, tt.parent AS parent_id, tt.count
+            FROM {terms} t
+            JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
+            WHERE (? IS NULL OR tt.taxonomy = ?)
+            ORDER BY tt.taxonomy, t.name
+            "#,
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+        ))
+        .bind(taxonomy)
+        .bind(taxonomy)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(terms)
+    }
+
+    async fn get_term_by_id(&self, term_id: i64) -> anyhow::Result<Option<TermSummary>> {
+        let term = sqlx::query_as::<_, TermSummary>(&format!(
+            r#"
+            SELECT t.term_id AS id, t.name, t.slug, tt.taxonomy, tt.description, tt.parent AS parent_id, tt.count
+            FROM {terms} t
+            JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
+            WHERE t.term_id = ?
+            LIMIT 1
+            "#,
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+        ))
+        .bind(term_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(term)
+    }
+
+    async fn upsert_term(&self, request: &TermWriteRequest) -> anyhow::Result<i64> {
+        let taxonomy = normalize_taxonomy(&request.taxonomy);
+        let slug = if request.slug.trim().is_empty() {
+            slugify(&request.name)
+        } else {
+            slugify(&request.slug)
+        };
+        let parent = request.parent_id.max(0);
+
+        // 对齐 WP：同 taxonomy 下 slug 或 name 已存在时复用已有术语，不重复建。
+        if let Some(row) = sqlx::query(&format!(
+            r#"
+            SELECT t.term_id AS id FROM {terms} t
+            JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
+            WHERE tt.taxonomy = ? AND (t.slug = ? OR t.name = ?)
+            LIMIT 1
+            "#,
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+        ))
+        .bind(&taxonomy)
+        .bind(&slug)
+        .bind(&request.name)
+        .fetch_optional(&self.pool)
+        .await?
+        {
+            let existing: i64 = row.try_get("id")?;
+            return Ok(existing);
+        }
+
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&format!(
+            "INSERT INTO {terms} (term_id, name, slug, term_group) VALUES (NULL, ?, ?, 0)",
+            terms = self.terms,
+        ))
+        .bind(&request.name)
+        .bind(&slug)
+        .execute(&mut *tx)
+        .await?;
+
+        let id_row = sqlx::query("SELECT last_insert_rowid() AS id")
+            .fetch_one(&mut *tx)
+            .await?;
+        let term_id: i64 = id_row.try_get("id")?;
+
+        sqlx::query(&format!(
+            "INSERT INTO {term_taxonomy} (term_taxonomy_id, term_id, taxonomy, description, parent, count) VALUES (?, ?, ?, ?, ?, 0)",
+            term_taxonomy = self.term_taxonomy,
+        ))
+        .bind(term_id)
+        .bind(term_id)
+        .bind(&taxonomy)
+        .bind(&request.description)
+        .bind(parent)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        self.recompute_term_counts().await?;
+        Ok(term_id)
+    }
+
+    async fn update_term(&self, term_id: i64, request: &TermWriteRequest) -> anyhow::Result<()> {
+        if self.get_term_by_id(term_id).await?.is_none() {
+            return Err(anyhow::anyhow!("未找到分类或标签"));
+        }
+        let taxonomy = normalize_taxonomy(&request.taxonomy);
+        let slug = if request.slug.trim().is_empty() {
+            slugify(&request.name)
+        } else {
+            slugify(&request.slug)
+        };
+        let parent = request.parent_id.max(0);
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query(&format!(
+            "UPDATE {terms} SET name = ?, slug = ? WHERE term_id = ?",
+            terms = self.terms,
+        ))
+        .bind(&request.name)
+        .bind(&slug)
+        .bind(term_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(&format!(
+            "UPDATE {term_taxonomy} SET taxonomy = ?, description = ?, parent = ? WHERE term_id = ?",
+            term_taxonomy = self.term_taxonomy,
+        ))
+        .bind(&taxonomy)
+        .bind(&request.description)
+        .bind(parent)
+        .bind(term_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        self.recompute_term_counts().await?;
+        Ok(())
+    }
+
+    async fn delete_term(&self, term_id: i64) -> anyhow::Result<()> {
+        if self.get_term_by_id(term_id).await?.is_none() {
+            return Err(anyhow::anyhow!("未找到分类或标签"));
+        }
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query(&format!(
+            "DELETE FROM {term_relationships} WHERE term_taxonomy_id IN (SELECT term_taxonomy_id FROM {term_taxonomy} WHERE term_id = ?)",
+            term_relationships = self.term_relationships,
+            term_taxonomy = self.term_taxonomy,
+        ))
+        .bind(term_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(&format!(
+            "DELETE FROM {term_taxonomy} WHERE term_id = ?",
+            term_taxonomy = self.term_taxonomy,
+        ))
+        .bind(term_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(&format!(
+            "DELETE FROM {terms} WHERE term_id = ? AND NOT EXISTS (SELECT 1 FROM {term_taxonomy} tt WHERE tt.term_id = ?)",
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+        ))
+        .bind(term_id)
+        .bind(term_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        self.recompute_term_counts().await?;
+        Ok(())
+    }
+
+    async fn terms_for_post(&self, post_id: i64) -> anyhow::Result<Vec<TermSummary>> {
+        let terms = sqlx::query_as::<_, TermSummary>(&format!(
+            r#"
+            SELECT CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy, tt.description, CAST(tt.parent AS SIGNED) AS parent_id, tt.count
+            FROM {terms} t
+            JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
+            JOIN {term_relationships} tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+            WHERE tr.object_id = ?
+            ORDER BY tt.taxonomy, t.name
+            "#,
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+            term_relationships = self.term_relationships,
+        ))
+        .bind(post_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(terms)
+    }
+
+    async fn term_by_slug(
+        &self,
+        taxonomy: &str,
+        slug: &str,
+    ) -> anyhow::Result<Option<TermSummary>> {
+        let term = sqlx::query_as::<_, TermSummary>(&format!(
+            r#"
+            SELECT CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy, tt.description, CAST(tt.parent AS SIGNED) AS parent_id, tt.count
+            FROM {terms} t
+            JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
+            WHERE tt.taxonomy = ? AND t.slug = ?
+            LIMIT 1
+            "#,
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+        ))
+        .bind(taxonomy)
+        .bind(slug)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(term)
+    }
+
+    async fn list_posts_by_term(
+        &self,
+        term_id: i64,
+        limit: i64,
+        offset: i64,
+    ) -> anyhow::Result<Vec<PostRow>> {
+        let posts = sqlx::query_as::<_, PostRow>(&format!(
+            r#"
+            SELECT p.ID AS id, p.post_author AS author_id, p.post_date AS date, p.post_title AS title,
+                   p.post_excerpt AS excerpt, p.post_name AS slug, p.post_status AS status, p.post_type,
+                   p.comment_count, p.post_modified AS modified, p.post_content AS content, p.comment_status,
+                   p.post_parent AS parent_id, p.menu_order, p.post_mime_type AS mime_type
+            FROM {posts} p
+            JOIN {term_relationships} tr ON tr.object_id = p.ID
+            WHERE tr.term_taxonomy_id = ?
+              AND p.post_type = 'post' AND p.post_status = 'publish'
+            ORDER BY p.post_date DESC, p.ID DESC
+            LIMIT ? OFFSET ?
+            "#,
+            posts = self.posts,
+            term_relationships = self.term_relationships,
+        ))
+        .bind(term_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(posts)
+    }
+
+    async fn attachment_by_id(
+        &self,
+        attachment_id: i64,
+    ) -> anyhow::Result<Option<AttachmentSummary>> {
+        let row = sqlx::query(&format!(
+            r#"
+            SELECT CAST(p.ID AS SIGNED) AS id, p.post_title AS title, p.post_name AS slug,
+                   p.post_mime_type AS mime_type, CAST(p.post_parent AS SIGNED) AS parent_id,
+                   COALESCE(att.meta_value, '') AS file_path,
+                   COALESCE(alt.meta_value, '') AS alt
+            FROM {posts} p
+            LEFT JOIN {postmeta} att ON att.post_id = p.ID AND att.meta_key = '_wp_attached_file'
+            LEFT JOIN {postmeta} alt ON alt.post_id = p.ID AND alt.meta_key = '_wp_attachment_image_alt'
+            WHERE p.ID = ? AND p.post_type = 'attachment'
+            LIMIT 1
+            "#,
+            posts = self.posts,
+            postmeta = self.postmeta,
+        ))
+        .bind(attachment_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        match row {
+            Some(row) => Ok(Some(AttachmentSummary {
+                id: row.try_get("id")?,
+                title: row.try_get("title")?,
+                slug: row.try_get("slug")?,
+                mime_type: row.try_get("mime_type")?,
+                parent_id: row.try_get("parent_id")?,
+                file_path: row.try_get("file_path")?,
+                alt: row.try_get("alt")?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    async fn thumbnail_for_post(&self, post_id: i64) -> anyhow::Result<Option<AttachmentSummary>> {
+        let row = sqlx::query(&format!(
+            r#"
+            SELECT meta_value FROM {postmeta}
+            WHERE post_id = ? AND meta_key = '_thumbnail_id'
+            LIMIT 1
+            "#,
+            postmeta = self.postmeta,
+        ))
+        .bind(post_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some(row) = row else { return Ok(None) };
+        let thumbnail_id: i64 = row.try_get::<String, _>("meta_value")?.parse().unwrap_or(0);
+        if thumbnail_id <= 0 {
+            return Ok(None);
+        }
+        self.attachment_by_id(thumbnail_id).await
+    }
+
+    async fn comments_for_post(
+        &self,
+        post_id: i64,
+        order: &str,
+        limit: i64,
+    ) -> anyhow::Result<Vec<CommentRow>> {
+        let order_by = if order.eq_ignore_ascii_case("desc") {
+            "ORDER BY comment_date DESC, comment_ID DESC"
+        } else {
+            "ORDER BY comment_date ASC, comment_ID ASC"
+        };
+        let comments = sqlx::query_as::<_, CommentRow>(&format!(
+            r#"
+            SELECT CAST(comment_ID AS SIGNED) AS id, CAST(comment_post_ID AS SIGNED) AS post_id, comment_author AS author,
+                   CAST(comment_date AS CHAR) AS date, comment_content AS content, comment_approved AS approved,
+                   comment_type
+            FROM {comments}
+            WHERE comment_post_ID = ? AND comment_approved = '1' AND comment_type = 'comment'
+            {order_by}
+            LIMIT ?
+            "#,
+            comments = self.comments,
+            order_by = order_by,
+        ))
+        .bind(post_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(comments)
+    }
+
+    async fn list_attachments(&self) -> anyhow::Result<Vec<AttachmentRecord>> {
+        let rows = sqlx::query_as::<_, AttachmentRecord>(&format!(
+            r#"
+            SELECT CAST(p.ID AS SIGNED) AS id, p.post_title AS title, p.post_name AS slug,
+                   p.post_mime_type AS mime_type, CAST(p.post_parent AS SIGNED) AS parent_id,
+                   COALESCE(att.meta_value, '') AS file_path,
+                   COALESCE(alt.meta_value, '') AS alt,
+                   CAST(p.post_date AS CHAR) AS date,
+                   COALESCE(meta.meta_value, '') AS metadata
+            FROM {posts} p
+            LEFT JOIN {postmeta} att ON att.post_id = p.ID AND att.meta_key = '_wp_attached_file'
+            LEFT JOIN {postmeta} alt ON alt.post_id = p.ID AND alt.meta_key = '_wp_attachment_image_alt'
+            LEFT JOIN {postmeta} meta ON meta.post_id = p.ID AND meta.meta_key = '_wp_attachment_metadata'
+            WHERE p.post_type = 'attachment'
+            ORDER BY p.post_date DESC, p.ID DESC
+            "#,
+            posts = self.posts,
+            postmeta = self.postmeta,
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    async fn create_attachment(&self, request: &AttachmentWriteRequest) -> anyhow::Result<i64> {
+        let now = chrono_now_string();
+        let guid = format!("/wp-content/uploads/{}", request.file_path);
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&format!(
+            r#"
+            INSERT INTO {posts} (
+                post_author, post_date, post_date_gmt, post_content, post_title, post_excerpt,
+                post_status, comment_status, ping_status, post_password, post_name, to_ping, pinged,
+                post_modified, post_modified_gmt, post_content_filtered, post_parent, guid, menu_order,
+                post_type, post_mime_type, comment_count
+            ) VALUES (?, ?, ?, '', ?, '', 'inherit', 'closed', 'closed', '', ?, '', '', ?, ?, '', ?, ?, 0, 'attachment', ?, 0)
+            "#,
+            posts = self.posts,
+        ))
+        .bind(request.author_id)
+        .bind(&now)
+        .bind(&now)
+        .bind(&request.title)
+        .bind(&request.slug)
+        .bind(&now)
+        .bind(&now)
+        .bind(request.parent_id)
+        .bind(&guid)
+        .bind(&request.mime_type)
+        .execute(&mut *tx)
+        .await?;
+
+        let id_row = sqlx::query("SELECT last_insert_rowid() AS id")
+            .fetch_one(&mut *tx)
+            .await?;
+        let attachment_id: i64 = id_row.try_get("id")?;
+        let metas = [
+            ("_wp_attached_file", request.file_path.as_str()),
+            ("_wp_attachment_image_alt", request.alt.as_str()),
+            ("_wp_attachment_metadata", request.metadata_json.as_str()),
+        ];
+        for (key, value) in metas {
+            sqlx::query(&format!(
+                "INSERT INTO {postmeta} (post_id, meta_key, meta_value) VALUES (?, ?, ?)",
+                postmeta = self.postmeta,
+            ))
+            .bind(attachment_id)
+            .bind(key)
+            .bind(value)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(attachment_id)
+    }
+}

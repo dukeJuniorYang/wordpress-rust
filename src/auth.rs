@@ -1,0 +1,428 @@
+//! 最小后台鉴权：登录、内存会话、退出与路由保护中间件。
+//!
+//! 口径：
+//! - 登录名从 `wp_users` 查询，口令按 `wp_users.user_pass` 的 WordPress 哈希格式校验
+//!   （phpass / `$wp$` 预哈希 bcrypt / 原生 bcrypt / 旧版 MD5，详见 `password_hash` 模块）；
+//!   不再读取环境变量口令。用户不存在时用固定假哈希做一次等价校验，避免按响应耗时枚举登录名。
+//! - 会话保存在进程内存，重启即失效；Cookie 使用 `HttpOnly` + `SameSite=Lax`。
+//! - 连续失败达阈值后在时间窗内拒绝登录，降低暴力猜测风险。
+
+use std::collections::{HashMap, hash_map::RandomState};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use axum::{
+    Router,
+    extract::{Form, Request, State},
+    http::{HeaderValue, StatusCode, header},
+    middleware::Next,
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::get,
+};
+use serde_json::json;
+
+use crate::models::AdminUser;
+use crate::password_hash::{hash_wp_password, password_needs_rehash, verify_wp_password};
+use crate::AppState;
+
+pub const SESSION_COOKIE: &str = "wp_rust_session";
+const SESSION_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+const MAX_FAILURES: u32 = 5;
+const FAILURE_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// 登录名不存在时用于等时校验的固定 phpass 哈希（口令未知，恒不匹配）。
+const DUMMY_PASSWORD_HASH: &str = "$P$BL3.D7YbVkiv1TpUhQyyXtDGn.25O.0";
+
+struct AdminSession {
+    user: AdminUser,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct Throttle {
+    failures: u32,
+    window_start: Option<Instant>,
+}
+
+#[derive(Default)]
+struct AuthInner {
+    sessions: HashMap<String, AdminSession>,
+    throttle: Throttle,
+}
+
+pub struct AdminAuth {
+    inner: Mutex<AuthInner>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoginError {
+    Locked,
+    Invalid,
+}
+
+impl LoginError {
+    fn message(&self) -> &'static str {
+        match self {
+            LoginError::Locked => "登录失败次数过多，请稍后再试",
+            LoginError::Invalid => "登录名或密码错误",
+        }
+    }
+}
+
+static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// 生成会话令牌。使用带随机种子的 SipHash 混合计数器与单调时钟，输出 32 位十六进制。
+fn new_token() -> String {
+    let counter = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = Instant::now().elapsed().as_nanos() as u64;
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(counter);
+    hasher.write_u64(nanos);
+    let high = hasher.finish();
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(high);
+    hasher.write_u64(counter.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let low = hasher.finish();
+    format!("{high:016x}{low:016x}")
+}
+
+impl Default for AdminAuth {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AdminAuth {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(AuthInner::default()),
+        }
+    }
+
+    fn prune_window(throttle: &mut Throttle, now: Instant) {
+        if let Some(start) = throttle.window_start {
+            if now.duration_since(start) > FAILURE_WINDOW {
+                throttle.failures = 0;
+                throttle.window_start = None;
+            }
+        }
+    }
+
+    /// 登录尝试前调用：时间窗内失败次数达阈值则拒绝。
+    pub fn check_throttle(&self) -> Result<(), LoginError> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().expect("auth mutex poisoned");
+        Self::prune_window(&mut inner.throttle, now);
+        if inner.throttle.failures >= MAX_FAILURES {
+            return Err(LoginError::Locked);
+        }
+        Ok(())
+    }
+
+    /// 记录一次口令校验失败。
+    pub fn record_failure(&self) {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().expect("auth mutex poisoned");
+        let throttle = &mut inner.throttle;
+        Self::prune_window(throttle, now);
+        if throttle.window_start.is_none() {
+            throttle.window_start = Some(now);
+        }
+        throttle.failures = throttle.failures.saturating_add(1);
+    }
+
+    /// 口令校验成功后清零失败计数。
+    pub fn record_success(&self) {
+        let mut inner = self.inner.lock().expect("auth mutex poisoned");
+        inner.throttle.failures = 0;
+        inner.throttle.window_start = None;
+    }
+
+    /// 为已验证用户创建会话并返回令牌。
+    pub fn login(&self, user: AdminUser) -> String {
+        let token = new_token();
+        let now = Instant::now();
+        let mut inner = self.inner.lock().expect("auth mutex poisoned");
+        inner.sessions.retain(|_, session| session.expires_at > now);
+        inner.sessions.insert(
+            token.clone(),
+            AdminSession {
+                user,
+                expires_at: now + SESSION_TTL,
+            },
+        );
+        token
+    }
+
+    /// 按令牌取当前登录用户；过期会话会被清理并视为未登录。
+    pub fn current(&self, token: &str) -> Option<AdminUser> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().expect("auth mutex poisoned");
+        inner.sessions.retain(|_, session| session.expires_at > now);
+        inner.sessions.get(token).map(|session| session.user.clone())
+    }
+
+    pub fn logout(&self, token: &str) {
+        let mut inner = self.inner.lock().expect("auth mutex poisoned");
+        inner.sessions.remove(token);
+    }
+}
+
+fn cookie_value(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|header_value| header_value.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.to_string())
+}
+
+fn session_cookie(token: &str, max_age: i64) -> Option<HeaderValue> {
+    HeaderValue::from_str(&format!(
+        "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}"
+    ))
+    .ok()
+}
+
+/// 从请求头中读取当前有效的会话令牌。
+fn bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
+    let token = cookie_value(headers, SESSION_COOKIE)?;
+    // 同步校验由调用方完成；这里仅确保非空。
+    (!token.is_empty()).then_some(token)
+}
+
+/// 后台保护中间件：未登录时 API 返回 401 JSON，页面跳转登录页。
+pub async fn require_admin(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let token = bearer_token(req.headers());
+    if let Some(user) = token.as_deref().and_then(|token| state.auth.current(token)) {
+        let mut req = req;
+        req.extensions_mut().insert(user);
+        return next.run(req).await;
+    }
+
+    if req.uri().path().starts_with("/admin/api/") {
+        return (
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({ "error": "需要登录后台" })),
+        )
+            .into_response();
+    }
+    Redirect::to("/admin/login").into_response()
+}
+
+pub fn admin_public_routes() -> Router<AppState> {
+    Router::new()
+        .route("/admin/login", get(admin_login_page).post(admin_login_submit))
+        .route("/admin/logout", get(admin_logout).post(admin_logout))
+}
+
+fn render_login_page(error: Option<&str>) -> String {
+    let error_html = match error {
+        Some(message) => format!("<p class=\"error\" style=\"color:#b00\">{message}</p>"),
+        None => String::new(),
+    };
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>登录后台</title>
+<style>body{{max-width:360px;margin:64px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0 4px}}input{{width:100%;box-sizing:border-box}}button{{margin-top:16px;width:100%}}.error{{margin:8px 0}}</style>
+<body>
+<h1>登录后台</h1>
+{error_html}
+<form method="post" action="/admin/login">
+<label for="username">登录名</label><input id="username" name="username" autocomplete="username" required>
+<label for="password">密码</label><input id="password" name="password" type="password" autocomplete="current-password" required>
+<button type="submit">登录</button>
+</form>
+<p><a href="/">返回前台</a></p>
+</body></html>"#,
+    )
+}
+
+pub async fn admin_login_page(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if let Some(token) = bearer_token(&headers) {
+        if state.auth.current(&token).is_some() {
+            return Redirect::to("/admin/posts").into_response();
+        }
+    }
+    Html(render_login_page(None)).into_response()
+}
+
+pub async fn admin_login_submit(
+    State(state): State<AppState>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    if let Err(err) = state.auth.check_throttle() {
+        eprintln!("admin login rejected: {err:?}");
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Html(render_login_page(Some(err.message()))),
+        )
+            .into_response();
+    }
+
+    let username = form
+        .get("username")
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default();
+    let password = form.get("password").cloned().unwrap_or_default();
+
+    let credential = match state.repo.admin_credentials_by_login(&username).await {
+        Ok(found) => found,
+        Err(err) => {
+            eprintln!("admin login lookup failed: {err:#}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html(render_login_page(Some("服务器读取数据失败"))),
+            )
+                .into_response();
+        }
+    };
+
+    let matched = match credential.as_ref() {
+        Some(cred) => verify_wp_password(&password, &cred.user_pass),
+        None => {
+            // 登录名不存在时也执行一次等价开销的哈希校验，避免按耗时枚举账号。
+            let _ = verify_wp_password(&password, DUMMY_PASSWORD_HASH);
+            false
+        }
+    };
+
+    let Some(mut credential) = credential.filter(|_| matched) else {
+        state.auth.record_failure();
+        eprintln!("admin login rejected: Invalid");
+        return (
+            StatusCode::UNAUTHORIZED,
+            Html(render_login_page(Some(LoginError::Invalid.message()))),
+        )
+            .into_response();
+    };
+
+    // 对齐 WP 6.8+：登录成功后若旧哈希需要升级，重算为当前默认 $wp$2y$12$ 并回写；
+    // 回写失败只记录日志，不阻断本次登录。
+    if password_needs_rehash(&credential.user_pass) {
+        match hash_wp_password(&password) {
+            Some(new_hash) => {
+                match state
+                    .repo
+                    .update_user_password_hash(credential.id, &new_hash)
+                    .await
+                {
+                    Ok(()) => credential.user_pass = new_hash,
+                    Err(err) => eprintln!("admin password rehash failed: {err:#}"),
+                }
+            }
+            None => eprintln!("admin password rehash skipped: password exceeds supported length"),
+        }
+    }
+
+    state.auth.record_success();
+    let token = state.auth.login(credential.into_user());
+    let mut response = Redirect::to("/admin/posts").into_response();
+    if let Some(cookie) = session_cookie(&token, SESSION_TTL.as_secs() as i64) {
+        response.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    response
+}
+
+pub async fn admin_logout(State(state): State<AppState>, headers: axum::http::HeaderMap) -> Response {
+    if let Some(token) = bearer_token(&headers) {
+        state.auth.logout(&token);
+    }
+    let mut response = Redirect::to("/admin/login").into_response();
+    if let Some(cookie) = session_cookie("", 0) {
+        response.headers_mut().insert(header::SET_COOKIE, cookie);
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user() -> AdminUser {
+        AdminUser {
+            id: 1,
+            user_login: "admin".to_string(),
+            display_name: "站点管理员".to_string(),
+        }
+    }
+
+    #[test]
+    fn throttle_locks_after_repeated_failures_and_resets_on_success() {
+        let auth = AdminAuth::new();
+        assert_eq!(auth.check_throttle(), Ok(()));
+
+        auth.record_failure();
+        auth.record_failure();
+        auth.record_success();
+        assert_eq!(auth.check_throttle(), Ok(()), "成功后失败计数清零");
+
+        for _ in 0..MAX_FAILURES {
+            auth.record_failure();
+        }
+        assert_eq!(
+            auth.check_throttle(),
+            Err(LoginError::Locked),
+            "连续失败达到阈值后锁定"
+        );
+
+        auth.record_success();
+        assert_eq!(auth.check_throttle(), Ok(()), "成功登录解除锁定");
+    }
+
+    #[test]
+    fn throttle_window_expires() {
+        let auth = AdminAuth::new();
+        for _ in 0..MAX_FAILURES {
+            auth.record_failure();
+        }
+        {
+            let mut inner = auth.inner.lock().expect("auth mutex poisoned");
+            inner.throttle.window_start = Some(Instant::now() - FAILURE_WINDOW - Duration::from_secs(1));
+        }
+        assert_eq!(auth.check_throttle(), Ok(()), "失败窗口过期后恢复可登录");
+    }
+
+    #[test]
+    fn session_lifecycle_login_current_logout() {
+        let auth = AdminAuth::new();
+        assert!(auth.current("missing").is_none());
+
+        let token = auth.login(user());
+        let current = auth.current(&token).expect("登录后应可读取会话");
+        assert_eq!(current.user_login, "admin");
+        assert_eq!(current.display_name, "站点管理员");
+
+        auth.logout(&token);
+        assert!(auth.current(&token).is_none(), "退出后会话失效");
+    }
+
+    #[test]
+    fn expired_session_is_dropped() {
+        let auth = AdminAuth::new();
+        {
+            let mut inner = auth.inner.lock().expect("auth mutex poisoned");
+            inner.sessions.insert(
+                "stale".to_string(),
+                AdminSession {
+                    user: user(),
+                    expires_at: Instant::now() - Duration::from_secs(1),
+                },
+            );
+        }
+        assert!(auth.current("stale").is_none());
+    }
+
+    #[test]
+    fn tokens_are_unique_and_long_enough() {
+        let a = new_token();
+        let b = new_token();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 32);
+    }
+}

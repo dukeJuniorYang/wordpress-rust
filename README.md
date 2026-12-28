@@ -1,0 +1,139 @@
+# wordpress-rust
+
+用 Rust / Axum 复刻一个最小 WordPress 7.2 站点。已在本机 Docker MySQL 8.4 真实库上完成前台读取层、后台写层、最小鉴权与媒体上传链路的在线验收；无完整真实库配置时自动回退 SQLite 样例库供本地开发。
+
+> 本项目只复刻最小样本范围的信息结构与行为，不移植 WP 主题样式、不接入第三方插件。
+
+## 技术栈
+
+- 语言：Rust（edition 2024）
+- Web 框架：Axum 0.8（含 multipart）
+- 数据库：sqlx 0.8，同时支持 MySQL / MariaDB 与 SQLite（同一 `Repo` trait 双侧实现）
+- 其他：serde / serde_json、tokio、anyhow、chrono、bcrypt / hmac / sha2 / base64 / md5（WordPress 口令哈希）、image（图片解码与缩略图）
+
+## 已实现链路
+
+### 前台读取（真实 MySQL 已验收）
+
+- 文章列表、文章详情、独立页面、分类归档、标签归档、作者归档、搜索
+- 已批准普通评论读取；草稿 / 页面 / 附件 / 修订不混入文章列表；404 处理
+- 站点选项全集读取：标题、标语、home/siteurl、每页文章数、固定链接、分类/标签基数、时区与日期时间格式、评论配置、首页方式与页面 ID
+- 封面图（`_thumbnail_id`）与附件元数据读取；数据分布统计接口
+
+### 后台写层（真实 MySQL 已验收）
+
+- 文章：后台列表、新建、更新（标题、正文、摘要、slug、状态、类型、评论开关、分类标签关联）；不存在文章返回 404
+- 分类 / 标签：后台列表、新建、复用（同 taxonomy 下名称或 slug 命中复用已有 term）、更新、删除；计数只统计已发布文章并在写入后全量重算
+- 站点设置：19 项 option 事务内 upsert，不产生重复行；枚举值归一化
+
+### 鉴权
+
+- 登录名取自 `wp_users`；口令按 WordPress 哈希校验：phpass `$P$`、`$wp$` 预哈希 bcrypt、原生 bcrypt、旧版 MD5
+- 登录成功后按 WP 口径自动 rehash 升级为 `$wp$2y$12$` 并回写；已是当前哈希则不改写
+- 内存会话（HttpOnly + SameSite=Lax，2 小时过期）；连续失败 5 次锁定 10 分钟
+- 未登录：后台页面 303 跳登录页，后台 API 返回 401 JSON；前台路由不受鉴权影响
+
+### 媒体
+
+- 媒体库列表、上传（HTML 表单与 JSON API）、静态文件访问
+- 支持 PNG / JPEG / GIF / WebP，单文件 ≤10 MB，单边像素 ≤12000；按实际内容识别 MIME；按 `YYYY/MM` 存储，同名自动加后缀
+- 大于 150px 生成 thumbnail 缩略图；写 `attachment` 记录与 `_wp_attached_file` / `_wp_attachment_image_alt` / `_wp_attachment_metadata`
+- 静态路径拒绝 `..`、绝对路径、盘符与反斜杠等路径穿越
+
+## 暂缓边界（明确未实现）
+
+- 评论：提交入口与持久化、审核 / 嵌套回复、评论分页、邮件通知、pingback / trackback
+- 文章：回收站 / 永久删除、快速编辑、历史版本、封面选择器、slug 唯一性编号追加、私密 / 定时 / 密码保护文章放行
+- 分类标签：层级树展示、默认分类删除保护、`term_group` 别名、批量编辑
+- 媒体：附件删除 / 编辑 / 搜索筛选 / 分页、medium / large 多尺寸、裁剪、EXIF 旋转、非图片文档、`post_parent` 挂文章、媒体设置页
+- 用户与权限：新增 / 编辑用户、角色能力矩阵、记住我、找回密码、验证码、Secure Cookie、注册
+- 其他：页面层级与 `menu_order` 排序、静态首页分发、日期结构 / 自定义固定链接、HTML 分页链接、日期时间本地化渲染、页面后台编辑、菜单管理、多站点表、第三方插件表
+
+完整口径与逐项验收记录见 `docs/03-行为对照表.md`。
+
+## 目录结构
+
+```text
+.
+├── Cargo.toml / Cargo.lock
+├── data/
+│   └── sample-data.json        # SQLite 样例数据源（sample.sqlite 为生成产物，已忽略）
+├── docker/
+│   ├── docker-compose.yml       # MySQL 8.4 容器（凭据来自 .env，已忽略）
+│   └── init/                   # 初始化 SQL 与 README（SQL 已忽略，勿提交样例数据）
+├── docs/                        # 数据字典、后台清单、行为对照表、未确定项、任务清单、Docker 方案
+├── scripts/                     # 真实库可复跑回归脚本（PowerShell）
+└── src/
+    ├── main.rs                  # Axum 路由与页面渲染
+    ├── config.rs                # 环境变量配置与真实库 / SQLite 回退
+    ├── models.rs                # 领域模型与请求 / 响应结构
+    ├── repo.rs                  # Repo trait 与 SQLite / MySQL 双侧实现
+    ├── auth.rs                  # 登录、会话、鉴权中间件
+    ├── password_hash.rs         # WordPress 口令哈希校验与生成
+    ├── media.rs                 # 媒体上传、缩略图与静态访问
+    ├── seed.rs                  # 样例数据结构
+    └── repo/repo_tests.rs       # 仓库层回归测试
+```
+
+## 本地运行
+
+### 1. 启动数据库容器
+
+```powershell
+docker compose -f docker/docker-compose.yml up -d
+```
+
+数据库凭据从 `docker/.env` 读取（该文件已被 `.gitignore` 忽略，不提交）。
+
+### 2. 配置真实库环境变量（缺任一即回退 SQLite）
+
+```powershell
+$env:DB_HOST = "127.0.0.1"
+$env:DB_NAME = "wordpress_rust"
+$env:DB_USER = "wp_rust"
+$env:DB_PASSWORD = "<本地数据库密码>"
+$env:WP_TABLE_PREFIX = "wp_"
+$env:BIND_ADDR = "127.0.0.1:8080"
+# 可选：上传目录，默认相对工作目录的 uploads/
+$env:WP_UPLOAD_DIR = "<项目根>/uploads"
+```
+
+也可用完整连接串 `DATABASE_URL` / `MYSQL_URL`（形如 `mysql://<用户>:<密码>@<主机>:3306/<库名>`）。
+
+### 3. 编译并启动
+
+```powershell
+cargo build
+cargo run
+```
+
+启动后访问：
+
+- 文章列表：<http://127.0.0.1:8080/>
+- 文章 JSON：<http://127.0.0.1:8080/api/posts>
+- 健康检查：<http://127.0.0.1:8080/health>
+- 后台登录：<http://127.0.0.1:8080/admin/login>
+
+样例库 `user_pass` 为占位符，默认无法登录；需写入真实 WordPress 导出的哈希后再登录。
+
+## 测试与回归
+
+```powershell
+cargo test
+```
+
+仓库层、鉴权哈希、媒体存储等单测共 34 项，默认在 SQLite 样例库上运行。
+
+真实库 HTTP 回归脚本位于 `scripts/`，需先启动数据库容器并带真实库环境变量启动服务：
+
+- `scripts/Invoke-MediaAuthAcceptance.ps1`：未登录拦截、登录会话、媒体上传、列表回读、缩略图、静态访问，验收后自动清理附件与会话基线。
+- `scripts/Invoke-BackendWriteAcceptance.ps1`：文章 / 术语 / 设置写链路与 404、计数回退，验收后清理回退基线。
+
+## 文档索引
+
+- `docs/01-数据库字典.md`：表结构与字段口径
+- `docs/02-后台操作清单.md`：后台操作项与一期范围
+- `docs/03-行为对照表.md`：WP ↔ Rust 逐项行为对照与真实库验收记录
+- `docs/04-未确定项确认表.md`：未固定的产品 / 数据 / URL / 状态口径
+- `docs/05-合并任务清单与执行顺序.md`：任务拆解与推荐执行顺序
+- `docs/06-Docker本地数据库方案.md`：本机数据库环境准备与排障口径

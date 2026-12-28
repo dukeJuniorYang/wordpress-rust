@@ -1,0 +1,700 @@
+use axum::{
+    Extension, Json,
+    extract::{Multipart, Path, State},
+    http::{StatusCode, header},
+    response::{Html, IntoResponse, Redirect, Response},
+};
+use image::{DynamicImage, ImageFormat};
+use std::collections::BTreeMap;
+use std::path::{Path as FsPath, PathBuf};
+
+use crate::html_escape;
+use crate::models::{
+    AdminUser, AttachmentImageSize, AttachmentMetadata, AttachmentRecord, AttachmentWriteRequest,
+    MediaItem,
+};
+use crate::AppState;
+
+pub const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+const THUMBNAIL_MAX: u32 = 150;
+const MAX_IMAGE_DIMENSION: u32 = 12_000;
+const UPLOAD_URL_PREFIX: &str = "/wp-content/uploads";
+
+#[derive(Clone, Debug)]
+struct StoredMedia {
+    base: String,
+    file_path: String,
+    mime_type: &'static str,
+    metadata: AttachmentMetadata,
+    file_abs: PathBuf,
+    thumbnail_abs: Option<PathBuf>,
+}
+
+struct UploadFailure {
+    status: StatusCode,
+    message: String,
+}
+
+impl UploadFailure {
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+        }
+    }
+
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: message.into(),
+        }
+    }
+}
+
+fn upload_url(file_path: &str) -> String {
+    format!(
+        "{}/{}",
+        UPLOAD_URL_PREFIX,
+        file_path.trim_start_matches('/')
+    )
+}
+
+fn join_relative(dir: &str, file_name: &str) -> String {
+    if dir.is_empty() {
+        file_name.to_string()
+    } else {
+        format!("{dir}/{file_name}")
+    }
+}
+
+fn media_item_from_record(record: &AttachmentRecord) -> MediaItem {
+    let metadata: AttachmentMetadata = serde_json::from_str(&record.metadata).unwrap_or_default();
+    let dir = record
+        .file_path
+        .rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .unwrap_or("");
+    let thumbnail = metadata.sizes.get("thumbnail");
+    let thumbnail_file = thumbnail.map(|size| join_relative(dir, &size.file));
+    let url = if record.file_path.is_empty() {
+        String::new()
+    } else {
+        upload_url(&record.file_path)
+    };
+
+    MediaItem {
+        id: record.id,
+        title: record.title.clone(),
+        slug: record.slug.clone(),
+        mime_type: record.mime_type.clone(),
+        parent_id: record.parent_id,
+        file_path: record.file_path.clone(),
+        url,
+        alt: record.alt.clone(),
+        date: record.date.clone(),
+        width: (metadata.width > 0).then_some(metadata.width),
+        height: (metadata.height > 0).then_some(metadata.height),
+        filesize: (metadata.filesize > 0).then_some(metadata.filesize),
+        thumbnail_url: thumbnail_file.as_deref().map(upload_url),
+        thumbnail_file,
+        thumbnail_width: thumbnail.map(|size| size.width),
+        thumbnail_height: thumbnail.map(|size| size.height),
+    }
+}
+
+fn media_item_from_stored(id: i64, request: &AttachmentWriteRequest, stored: &StoredMedia) -> MediaItem {
+    let dir = stored
+        .file_path
+        .rsplit_once('/')
+        .map(|(dir, _)| dir)
+        .unwrap_or("");
+    let thumbnail = stored.metadata.sizes.get("thumbnail");
+    let thumbnail_file = thumbnail.map(|size| join_relative(dir, &size.file));
+    MediaItem {
+        id,
+        title: request.title.clone(),
+        slug: request.slug.clone(),
+        mime_type: request.mime_type.clone(),
+        parent_id: request.parent_id,
+        file_path: stored.file_path.clone(),
+        url: upload_url(&stored.file_path),
+        alt: request.alt.clone(),
+        date: chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        width: Some(stored.metadata.width),
+        height: Some(stored.metadata.height),
+        filesize: Some(stored.metadata.filesize),
+        thumbnail_url: thumbnail_file.as_deref().map(upload_url),
+        thumbnail_file,
+        thumbnail_width: thumbnail.map(|size| size.width),
+        thumbnail_height: thumbnail.map(|size| size.height),
+    }
+}
+
+fn detect_image_type(bytes: &[u8]) -> Result<(ImageFormat, &'static str, &'static str), String> {
+    match image::guess_format(bytes) {
+        Ok(ImageFormat::Png) => Ok((ImageFormat::Png, "image/png", "png")),
+        Ok(ImageFormat::Jpeg) => Ok((ImageFormat::Jpeg, "image/jpeg", "jpg")),
+        Ok(ImageFormat::Gif) => Ok((ImageFormat::Gif, "image/gif", "gif")),
+        Ok(ImageFormat::WebP) => Ok((ImageFormat::WebP, "image/webp", "webp")),
+        Ok(_) => Err("仅支持 PNG、JPEG、GIF、WebP 图片".to_string()),
+        Err(_) => Err("无法识别的图片格式，仅支持 PNG、JPEG、GIF、WebP".to_string()),
+    }
+}
+
+fn sanitize_stem(input: &str) -> String {
+    let mut out = String::new();
+    let mut pending_dash = false;
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if pending_dash && !out.is_empty() && out.len() < 60 {
+                out.push('-');
+            }
+            pending_dash = false;
+            if out.len() < 60 {
+                out.push(ch.to_ascii_lowercase());
+            }
+        } else {
+            pending_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "image".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn sanitize_relative_path(input: &str) -> Option<PathBuf> {
+    if input.is_empty() || input.starts_with('/') || input.contains('\\') {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for segment in input.split('/') {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.contains(':')
+            || segment.contains('\\')
+        {
+            return None;
+        }
+        out.push(segment);
+    }
+    Some(out)
+}
+
+fn mime_for_extension(path: &str) -> &'static str {
+    let ext = path
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => "application/octet-stream",
+    }
+}
+
+fn save_image(img: &DynamicImage, path: &FsPath, mime: &str) -> Result<(), String> {
+    let result = match mime {
+        "image/png" => img.save_with_format(path, ImageFormat::Png),
+        "image/jpeg" => {
+            DynamicImage::ImageRgb8(img.to_rgb8()).save_with_format(path, ImageFormat::Jpeg)
+        }
+        "image/gif" => img.save_with_format(path, ImageFormat::Gif),
+        _ => return Err(format!("不支持的缩略图输出格式：{mime}")),
+    };
+    result.map_err(|err| format!("生成缩略图失败：{err}"))
+}
+
+async fn store_media(
+    upload_dir: &FsPath,
+    original_filename: &str,
+    bytes: &[u8],
+) -> Result<StoredMedia, String> {
+    if bytes.is_empty() {
+        return Err("上传文件为空".to_string());
+    }
+    if bytes.len() > MAX_UPLOAD_BYTES {
+        return Err(format!(
+            "图片超过大小上限（最大 {} MB）",
+            MAX_UPLOAD_BYTES / 1024 / 1024
+        ));
+    }
+
+    let (format, mime_type, ext) = detect_image_type(bytes)?;
+    let img = image::load_from_memory_with_format(bytes, format)
+        .map_err(|err| format!("图片解码失败：{err}"))?;
+    let width = img.width();
+    let height = img.height();
+    if width == 0 || height == 0 {
+        return Err("图片尺寸无效".to_string());
+    }
+    if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+        return Err(format!(
+            "图片尺寸过大（单边最大 {} 像素）",
+            MAX_IMAGE_DIMENSION
+        ));
+    }
+
+    let original_stem = FsPath::new(original_filename)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    let stem = sanitize_stem(original_stem);
+    let year_month = chrono::Local::now().format("%Y/%m").to_string();
+    let target_dir = upload_dir.join(&year_month);
+    tokio::fs::create_dir_all(&target_dir)
+        .await
+        .map_err(|err| format!("创建上传目录失败：{err}"))?;
+
+    let mut base = stem.clone();
+    let mut suffix = 1u32;
+    let mut file_abs = target_dir.join(format!("{base}.{ext}"));
+    while file_abs.exists() {
+        suffix += 1;
+        base = format!("{stem}-{suffix}");
+        file_abs = target_dir.join(format!("{base}.{ext}"));
+    }
+
+    let relative_file = format!("{year_month}/{base}.{ext}");
+    if let Err(err) = tokio::fs::write(&file_abs, bytes).await {
+        return Err(format!("写入上传文件失败：{err}"));
+    }
+
+    let mut sizes = BTreeMap::new();
+    let mut thumbnail_abs = None;
+    if width > THUMBNAIL_MAX || height > THUMBNAIL_MAX {
+        let resized = img.thumbnail(THUMBNAIL_MAX, THUMBNAIL_MAX);
+        let thumb_width = resized.width();
+        let thumb_height = resized.height();
+        let (thumb_ext, thumb_mime) = if mime_type == "image/webp" {
+            ("jpg", "image/jpeg")
+        } else {
+            (ext, mime_type)
+        };
+        let thumb_name = format!("{base}-{thumb_width}x{thumb_height}.{thumb_ext}");
+        let thumb_path = target_dir.join(&thumb_name);
+        if let Err(err) = save_image(&resized, &thumb_path, thumb_mime) {
+            let _ = tokio::fs::remove_file(&file_abs).await;
+            return Err(err);
+        }
+        sizes.insert(
+            "thumbnail".to_string(),
+            AttachmentImageSize {
+                file: thumb_name,
+                width: thumb_width,
+                height: thumb_height,
+                mime_type: thumb_mime.to_string(),
+            },
+        );
+        thumbnail_abs = Some(thumb_path);
+    }
+
+    let metadata = AttachmentMetadata {
+        file: relative_file.clone(),
+        width,
+        height,
+        filesize: bytes.len() as u64,
+        sizes,
+    };
+
+    Ok(StoredMedia {
+        base,
+        file_path: relative_file,
+        mime_type,
+        metadata,
+        file_abs,
+        thumbnail_abs,
+    })
+}
+
+async fn process_upload(
+    state: &AppState,
+    user_id: i64,
+    mut multipart: Multipart,
+) -> Result<(i64, MediaItem), UploadFailure> {
+    let mut original_filename = String::new();
+    let mut file_bytes: Option<Vec<u8>> = None;
+    let mut title_input = String::new();
+    let mut alt = String::new();
+
+    loop {
+        match multipart.next_field().await {
+            Ok(Some(field)) => {
+                let field_name = field.name().unwrap_or("").to_string();
+                match field_name.as_str() {
+                    "file" => {
+                        if let Some(file_name) = field.file_name() {
+                            original_filename = file_name.to_string();
+                        }
+                        match field.bytes().await {
+                            Ok(data) => file_bytes = Some(data.to_vec()),
+                            Err(err) => {
+                                return Err(UploadFailure::bad_request(format!(
+                                    "读取上传文件失败：{err}"
+                                )));
+                            }
+                        }
+                    }
+                    "title" => {
+                        title_input = field.text().await.unwrap_or_default();
+                    }
+                    "alt" => {
+                        alt = field.text().await.unwrap_or_default();
+                    }
+                    _ => {}
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                return Err(UploadFailure::bad_request(format!(
+                    "上传表单解析失败：{err}"
+                )));
+            }
+        }
+    }
+
+    let Some(bytes) = file_bytes else {
+        return Err(UploadFailure::bad_request("请选择要上传的图片文件"));
+    };
+
+    let original_stem = FsPath::new(&original_filename)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let stored = store_media(&state.upload_dir, &original_filename, &bytes)
+        .await
+        .map_err(UploadFailure::bad_request)?;
+
+    let title = if title_input.trim().is_empty() {
+        if original_stem.is_empty() {
+            stored.base.clone()
+        } else {
+            original_stem
+        }
+    } else {
+        title_input.trim().to_string()
+    };
+    let metadata_json = serde_json::to_string(&stored.metadata)
+        .map_err(|err| UploadFailure::internal(format!("序列化附件元数据失败：{err}")))?;
+    let request = AttachmentWriteRequest {
+        author_id: user_id,
+        title,
+        slug: stored.base.clone(),
+        mime_type: stored.mime_type.to_string(),
+        parent_id: 0,
+        file_path: stored.file_path.clone(),
+        alt: alt.trim().to_string(),
+        metadata_json,
+    };
+
+    match state.repo.create_attachment(&request).await {
+        Ok(id) => {
+            let item = media_item_from_stored(id, &request, &stored);
+            Ok((id, item))
+        }
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&stored.file_abs).await;
+            if let Some(thumbnail_abs) = &stored.thumbnail_abs {
+                let _ = tokio::fs::remove_file(thumbnail_abs).await;
+            }
+            eprintln!("保存附件记录失败：{err:#}");
+            Err(UploadFailure::internal("保存附件记录失败"))
+        }
+    }
+}
+
+pub async fn admin_media_page(State(state): State<AppState>) -> Response {
+    match state.repo.list_attachments().await {
+        Ok(records) => {
+            let items: Vec<MediaItem> = records.iter().map(media_item_from_record).collect();
+            Html(render_media_page(&items, None)).into_response()
+        }
+        Err(err) => {
+            eprintln!("读取媒体库失败：{err:#}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html(render_media_page(&[], Some("读取媒体库失败"))),
+            )
+                .into_response()
+        }
+    }
+}
+
+pub async fn admin_media_upload(
+    State(state): State<AppState>,
+    Extension(user): Extension<AdminUser>,
+    multipart: Multipart,
+) -> Response {
+    match process_upload(&state, user.id, multipart).await {
+        Ok(_) => Redirect::to("/admin/media").into_response(),
+        Err(failure) => render_upload_error(failure.status, &failure.message),
+    }
+}
+
+pub async fn api_admin_media_list(State(state): State<AppState>) -> Response {
+    match state.repo.list_attachments().await {
+        Ok(records) => {
+            let items: Vec<MediaItem> = records.iter().map(media_item_from_record).collect();
+            Json(serde_json::json!({ "count": items.len(), "items": items })).into_response()
+        }
+        Err(err) => {
+            eprintln!("读取媒体列表失败：{err:#}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "服务器读取媒体数据失败" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+pub async fn api_admin_media_upload(
+    State(state): State<AppState>,
+    Extension(user): Extension<AdminUser>,
+    multipart: Multipart,
+) -> Response {
+    match process_upload(&state, user.id, multipart).await {
+        Ok((id, item)) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "id": id, "item": item })),
+        )
+            .into_response(),
+        Err(failure) => (
+            failure.status,
+            Json(serde_json::json!({ "error": failure.message })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn serve_upload(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+) -> Response {
+    let Some(relative) = sanitize_relative_path(&path) else {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    };
+    let full_path = state.upload_dir.join(&relative);
+    match tokio::fs::read(&full_path).await {
+        Ok(bytes) => {
+            let content_type = mime_for_extension(&path);
+            (
+                [
+                    (header::CONTENT_TYPE, content_type),
+                    (header::CACHE_CONTROL, "public, max-age=31536000"),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "Not Found").into_response(),
+    }
+}
+
+fn render_upload_error(status: StatusCode, message: &str) -> Response {
+    let html = format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>上传失败</title>
+<style>body{{max-width:720px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}.error{{color:#b00}}</style>
+<body>
+<h1>上传失败</h1>
+<p class="error">{message}</p>
+<p><a href="/admin/media">返回媒体库</a></p>
+</body></html>"#,
+        message = html_escape(message)
+    );
+    (status, Html(html)).into_response()
+}
+
+fn format_file_size(size: Option<u64>) -> String {
+    match size {
+        Some(bytes) if bytes >= 1024 * 1024 => format!("{:.1} MB", bytes as f64 / 1024.0 / 1024.0),
+        Some(bytes) if bytes >= 1024 => format!("{:.1} KB", bytes as f64 / 1024.0),
+        Some(bytes) => format!("{bytes} B"),
+        None => "—".to_string(),
+    }
+}
+
+fn render_media_page(items: &[MediaItem], error: Option<&str>) -> String {
+    let error_html = match error {
+        Some(message) => format!("<p class=\"error\" style=\"color:#b00\">{}</p>", html_escape(message)),
+        None => String::new(),
+    };
+
+    let rows: Vec<String> = items
+        .iter()
+        .map(|item| {
+            let preview_src = item.thumbnail_url.as_deref().unwrap_or(&item.url);
+            let preview = if preview_src.is_empty() {
+                "—".to_string()
+            } else {
+                format!(
+                    r#"<a href="{url}" target="_blank" rel="noopener"><img src="{src}" alt="{alt}" style="max-width:120px;max-height:120px"></a>"#,
+                    url = html_escape(&item.url),
+                    src = html_escape(preview_src),
+                    alt = html_escape(&item.alt),
+                )
+            };
+            let dimensions = match (item.width, item.height) {
+                (Some(width), Some(height)) => format!("{width} × {height}"),
+                _ => "—".to_string(),
+            };
+            let thumbnail_note = match (&item.thumbnail_file, item.thumbnail_width, item.thumbnail_height) {
+                (Some(file), Some(w), Some(h)) => format!(
+                    "<br><small>缩略图：{} ({}×{})</small>",
+                    html_escape(file),
+                    w,
+                    h
+                ),
+                _ => String::new(),
+            };
+            format!(
+                r#"<tr>
+<td>{preview}</td>
+<td>{id}</td>
+<td>{title}</td>
+<td>{mime}</td>
+<td><code>{file}</code>{thumbnail_note}</td>
+<td>{dimensions}<br><small>{size}</small></td>
+<td>{alt}</td>
+<td>{date}</td>
+</tr>"#,
+                preview = preview,
+                id = item.id,
+                title = html_escape(&item.title),
+                mime = html_escape(&item.mime_type),
+                file = html_escape(&item.file_path),
+                thumbnail_note = thumbnail_note,
+                dimensions = dimensions,
+                size = html_escape(&format_file_size(item.filesize)),
+                alt = html_escape(&item.alt),
+                date = html_escape(&item.date),
+            )
+        })
+        .collect();
+    let rows_html = if rows.is_empty() {
+        "<tr><td colspan=\"8\">暂无附件。</td></tr>".to_string()
+    } else {
+        rows.join("\n")
+    };
+
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>媒体库后台</title>
+<style>body{{max-width:1100px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #eee;padding:10px;text-align:left;vertical-align:top}}form.upload{{margin:16px 0 24px;padding:16px;border:1px solid #ddd;border-radius:6px}}form.upload label{{display:inline-block;margin-right:16px}}</style>
+<body>
+<h1>媒体库后台</h1>
+{error_html}
+<form class="upload" method="post" action="/admin/media/upload" enctype="multipart/form-data">
+  <label>图片文件 <input type="file" name="file" accept="image/png,image/jpeg,image/gif,image/webp" required></label>
+  <label>标题 <input name="title" placeholder="默认使用文件名"></label>
+  <label>替代文本 <input name="alt"></label>
+  <button type="submit">上传媒体</button>
+  <p><small>支持 PNG、JPEG、GIF、WebP，单文件最大 10 MB；大于 150 像素的图片自动生成 thumbnail 缩略图。</small></p>
+</form>
+<table>
+<thead><tr><th>预览</th><th>ID</th><th>标题</th><th>MIME</th><th>文件</th><th>尺寸 / 大小</th><th>替代文本</th><th>日期</th></tr></thead>
+<tbody>{rows_html}</tbody>
+</table>
+<p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/media">媒体</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
+</body></html>"#,
+        error_html = error_html,
+        rows_html = rows_html,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgb, RgbImage};
+    use std::io::Cursor;
+
+    #[test]
+    fn sanitize_stem_keeps_safe_ascii_and_falls_back() {
+        assert_eq!(sanitize_stem("My  Photo (1)"), "my-photo-1");
+        assert_eq!(sanitize_stem("测试图片"), "image");
+        assert_eq!(sanitize_stem("---"), "image");
+        assert_eq!(sanitize_stem("a_b__c"), "a-b-c");
+    }
+
+    #[test]
+    fn sanitize_relative_path_rejects_traversal() {
+        assert!(sanitize_relative_path("2026/12/a.png").is_some());
+        assert!(sanitize_relative_path("../secret").is_none());
+        assert!(sanitize_relative_path("2026/../../secret").is_none());
+        assert!(sanitize_relative_path("/etc/passwd").is_none());
+        assert!(sanitize_relative_path("2026\\12\\a.png").is_none());
+    }
+
+    fn test_upload_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wp-rust-media-test-{}-{}-{}",
+            name,
+            std::process::id(),
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).expect("应能创建测试目录");
+        dir
+    }
+
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let image = DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
+            Rgb([(x * 3 % 256) as u8, (y * 5 % 256) as u8, 128])
+        }));
+        let mut cursor = Cursor::new(Vec::new());
+        image
+            .write_to(&mut cursor, ImageFormat::Png)
+            .expect("测试图片应能编码为 PNG");
+        cursor.into_inner()
+    }
+
+    #[tokio::test]
+    async fn store_media_writes_original_and_thumbnail_metadata() {
+        let dir = test_upload_dir("store");
+        let bytes = png_bytes(300, 200);
+        let stored = store_media(&dir, "My Photo.png", &bytes)
+            .await
+            .expect("存储测试图片失败");
+
+        assert_eq!(stored.mime_type, "image/png");
+        assert_eq!(stored.base, "my-photo");
+        assert!(stored.file_abs.exists());
+        assert_eq!(stored.metadata.width, 300);
+        assert_eq!(stored.metadata.height, 200);
+        assert_eq!(stored.metadata.filesize, bytes.len() as u64);
+        let thumb = stored
+            .metadata
+            .sizes
+            .get("thumbnail")
+            .expect("应生成 thumbnail 尺寸");
+        assert_eq!((thumb.width, thumb.height), (150, 100));
+        assert_eq!(thumb.file, "my-photo-150x100.png");
+        let thumb_path = stored.thumbnail_abs.as_ref().expect("应生成缩略图文件");
+        assert!(thumb_path.exists());
+
+        let second = store_media(&dir, "My Photo.png", &bytes)
+            .await
+            .expect("重复文件名应自动追加后缀");
+        assert_eq!(second.base, "my-photo-2");
+        assert!(second.file_abs.exists());
+
+        std::fs::remove_dir_all(&dir).expect("应能清理测试目录");
+    }
+
+    #[tokio::test]
+    async fn store_media_rejects_non_image_bytes() {
+        let dir = test_upload_dir("reject");
+        let err = store_media(&dir, "fake.png", b"not an image")
+            .await
+            .err()
+            .expect("伪造图片应被拒绝");
+        assert!(err.contains("无法识别"));
+        assert!(!dir.join("2026").exists() || std::fs::read_dir(dir.join("2026")).unwrap().next().is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

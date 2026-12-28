@@ -1,0 +1,262 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SiteOptions {
+    pub title: String,
+    pub tagline: String,
+    pub home: String,
+    pub site_url: String,
+    pub posts_per_page: i64,
+    pub permalink_structure: String,
+    pub category_base: String,
+    pub tag_base: String,
+    pub timezone_string: String,
+    pub gmt_offset: f64,
+    pub date_format: String,
+    pub time_format: String,
+    pub comments_per_page: i64,
+    pub comment_order: String,
+    pub thread_comments: bool,
+    pub thread_comments_depth: i64,
+    pub show_on_front: String,
+    pub page_on_front: i64,
+    pub page_for_posts: i64,
+}
+
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct Author {
+    pub id: i64,
+    pub display_name: String,
+}
+
+/// 后台登录账号的最小只读视图；不含邮箱、密码哈希等敏感列。
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct AdminUser {
+    pub id: i64,
+    pub user_login: String,
+    pub display_name: String,
+}
+
+/// 登录校验专用的凭据视图；`user_pass` 不参与序列化，验证后立即丢弃。
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct AdminCredential {
+    pub id: i64,
+    pub user_login: String,
+    pub display_name: String,
+    pub user_pass: String,
+}
+
+impl AdminCredential {
+    pub fn into_user(self) -> AdminUser {
+        AdminUser {
+            id: self.id,
+            user_login: self.user_login,
+            display_name: self.display_name,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct TermSummary {
+    pub id: i64,
+    pub name: String,
+    pub slug: String,
+    pub taxonomy: String,
+    pub description: String,
+    pub parent_id: i64,
+    pub count: i64,
+}
+
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct AttachmentSummary {
+    pub id: i64,
+    pub title: String,
+    pub slug: String,
+    pub mime_type: String,
+    pub parent_id: i64,
+    pub file_path: String,
+    pub alt: String,
+}
+
+/// 后台媒体库使用的附件记录，含 `_wp_attachment_metadata` 原始 JSON。
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct AttachmentRecord {
+    pub id: i64,
+    pub title: String,
+    pub slug: String,
+    pub mime_type: String,
+    pub parent_id: i64,
+    pub file_path: String,
+    pub alt: String,
+    pub date: String,
+    pub metadata: String,
+}
+
+/// 新增附件记录时写入 `wp_posts` 与 `wp_postmeta` 的数据。
+#[derive(Clone, Debug)]
+pub struct AttachmentWriteRequest {
+    pub author_id: i64,
+    pub title: String,
+    pub slug: String,
+    pub mime_type: String,
+    pub parent_id: i64,
+    pub file_path: String,
+    pub alt: String,
+    pub metadata_json: String,
+}
+
+/// WordPress `_wp_attachment_metadata` 中与图片相关的字段。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AttachmentMetadata {
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub filesize: u64,
+    #[serde(default)]
+    pub sizes: std::collections::BTreeMap<String, AttachmentImageSize>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AttachmentImageSize {
+    pub file: String,
+    pub width: u32,
+    pub height: u32,
+    #[serde(rename = "mime-type")]
+    pub mime_type: String,
+}
+
+/// 后台媒体库与 `/admin/api/media` 返回的附件视图。
+#[derive(Clone, Debug, Serialize)]
+pub struct MediaItem {
+    pub id: i64,
+    pub title: String,
+    pub slug: String,
+    pub mime_type: String,
+    pub parent_id: i64,
+    pub file_path: String,
+    pub url: String,
+    pub alt: String,
+    pub date: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub filesize: Option<u64>,
+    pub thumbnail_file: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub thumbnail_width: Option<u32>,
+    pub thumbnail_height: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct CommentRow {
+    pub id: i64,
+    pub post_id: i64,
+    pub author: String,
+    pub date: String,
+    pub content: String,
+    pub approved: String,
+    pub comment_type: String,
+}
+
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct PostRow {
+    pub id: i64,
+    pub author_id: i64,
+    pub date: String,
+    pub title: String,
+    pub excerpt: String,
+    pub slug: String,
+    pub status: String,
+    pub post_type: String,
+    pub comment_count: i64,
+    pub modified: String,
+    pub content: String,
+    pub comment_status: String,
+    pub parent_id: i64,
+    pub menu_order: i64,
+    pub mime_type: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PostListItem {
+    pub id: i64,
+    pub title: String,
+    pub excerpt: String,
+    pub author: String,
+    pub date: String,
+    pub slug: String,
+    pub comment_count: i64,
+    pub modified: String,
+    pub url: String,
+    pub terms: Vec<TermSummary>,
+    pub thumbnail: Option<AttachmentSummary>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PostWriteRequest {
+    pub title: String,
+    pub content: String,
+    pub excerpt: String,
+    pub slug: String,
+    pub status: String,
+    pub post_type: String,
+    #[serde(default)]
+    pub author_id: Option<i64>,
+    #[serde(default)]
+    pub comment_status: String,
+    #[serde(default)]
+    pub terms: Vec<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SettingsWriteRequest {
+    pub title: String,
+    pub tagline: String,
+    pub home: String,
+    pub site_url: String,
+    pub posts_per_page: i64,
+    pub permalink_structure: String,
+    pub category_base: String,
+    pub tag_base: String,
+    pub timezone_string: String,
+    pub gmt_offset: f64,
+    pub date_format: String,
+    pub time_format: String,
+    pub comments_per_page: i64,
+    pub comment_order: String,
+    pub thread_comments: bool,
+    pub thread_comments_depth: i64,
+    pub show_on_front: String,
+    pub page_on_front: i64,
+    pub page_for_posts: i64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct TermWriteRequest {
+    pub name: String,
+    pub slug: String,
+    pub taxonomy: String,
+    pub description: String,
+    #[serde(default)]
+    pub parent_id: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PostDetail {
+    pub id: i64,
+    pub title: String,
+    pub content: String,
+    pub excerpt: String,
+    pub author: String,
+    pub date: String,
+    pub modified: String,
+    pub slug: String,
+    pub comment_status: String,
+    pub terms: Vec<TermSummary>,
+    pub comments: Vec<CommentRow>,
+    pub thumbnail: Option<AttachmentSummary>,
+    pub url: String,
+}

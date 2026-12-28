@@ -1,0 +1,5 @@
+/target
+/data/sample.sqlite
+/docker/.env
+docker/init/*.sql
+/uploads

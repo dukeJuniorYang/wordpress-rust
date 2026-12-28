@@ -1,0 +1,1158 @@
+mod auth;
+mod config;
+mod media;
+mod models;
+mod password_hash;
+mod repo;
+mod seed;
+
+use axum::{
+    Router,
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::StatusCode,
+    middleware::from_fn_with_state,
+    response::{Html, IntoResponse, Json, Redirect, Response},
+    routing::{get, post},
+};
+use auth::AdminAuth;
+use config::{AppConfig, DatabaseBackend};
+use models::{
+    PostDetail, PostListItem, PostRow, PostWriteRequest, SettingsWriteRequest, SiteOptions,
+    TermSummary, TermWriteRequest,
+};
+use repo::{MysqlRepo, Repo, SqliteRepo};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Clone)]
+struct AppState {
+    repo: Arc<dyn Repo>,
+    auth: Arc<AdminAuth>,
+    upload_dir: PathBuf,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let config = AppConfig::load()?;
+    let repo: Arc<dyn Repo> = match config.backend {
+        DatabaseBackend::Sqlite => Arc::new(SqliteRepo::new(&config).await?),
+        DatabaseBackend::MySql | DatabaseBackend::MariaDb => {
+            Arc::new(MysqlRepo::new(&config).await?)
+        }
+    };
+    let auth = Arc::new(AdminAuth::new());
+    let state = AppState {
+        repo,
+        auth: auth.clone(),
+        upload_dir: config.upload_dir.clone(),
+    };
+
+    // 前台与登录/退出无需鉴权；其余 /admin 路由统一经过 require_admin。
+    let admin_protected = Router::new()
+        .route("/admin", get(admin_home))
+        .route("/admin/posts", get(admin_post_list_page))
+        .route("/admin/posts/new", get(admin_post_new_page))
+        .route("/admin/posts/{id}/edit", get(admin_post_edit_page))
+        .route("/admin/api/posts", get(api_admin_post_list))
+        .route("/admin/api/posts/new", post(api_admin_post_create))
+        .route("/admin/api/posts/{id}/edit", post(api_admin_post_update))
+        .route("/admin/terms", get(admin_term_list_page))
+        .route("/admin/terms/new", get(admin_term_new_page))
+        .route("/admin/terms/{id}/edit", get(admin_term_edit_page))
+        .route("/admin/api/terms", get(api_admin_term_list))
+        .route("/admin/api/terms/new", post(api_admin_term_create))
+        .route("/admin/api/terms/{id}/edit", post(api_admin_term_update))
+        .route("/admin/api/terms/{id}/delete", post(api_admin_term_delete))
+        .route("/admin/settings", get(admin_settings_page))
+        .route("/admin/api/settings", get(api_admin_settings_get))
+        .route("/admin/api/settings", post(api_admin_settings_save))
+        .route("/admin/media", get(media::admin_media_page))
+        .route(
+            "/admin/media/upload",
+            post(media::admin_media_upload).layer(DefaultBodyLimit::max(
+                media::MAX_UPLOAD_BYTES + 2 * 1024 * 1024,
+            )),
+        )
+        .route("/admin/api/media", get(media::api_admin_media_list))
+        .route(
+            "/admin/api/media/upload",
+            post(media::api_admin_media_upload).layer(DefaultBodyLimit::max(
+                media::MAX_UPLOAD_BYTES + 2 * 1024 * 1024,
+            )),
+        )
+        .layer(from_fn_with_state(state.clone(), auth::require_admin));
+
+    let app = Router::new()
+        .route("/", get(article_list_page))
+        .route("/health", get(health))
+        .route("/api/posts", get(api_post_list))
+        .route("/api/posts/{slug}", get(api_post_detail))
+        .route("/posts/{slug}", get(article_detail_page))
+        .route("/category/{slug}", get(category_page))
+        .route("/tag/{slug}", get(tag_page))
+        .route("/api/category/{slug}", get(api_category))
+        .route("/api/tag/{slug}", get(api_tag))
+        .route("/author/{nicename}", get(author_page))
+        .route("/api/author/{nicename}", get(api_author))
+        .route("/{slug}", get(page_page))
+        .route("/api/page/{slug}", get(api_page))
+        .route("/api/distribution", get(api_distribution))
+        .route("/wp-content/uploads/{*path}", get(media::serve_upload))
+        .merge(auth::admin_public_routes())
+        .merge(admin_protected)
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;
+    println!(
+        "WordPress Rust demo listening on http://{}/ (backend: {}, table prefix: {})",
+        config.bind_addr,
+        config.backend.as_str(),
+        config.table_prefix
+    );
+    println!("JSON article list: http://{}/api/posts", config.bind_addr);
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+async fn health() -> impl IntoResponse {
+    Json(serde_json::json!({ "status": "ok" }))
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+struct AdminPostQuery {
+    post_type: Option<String>,
+    status: Option<String>,
+}
+
+async fn api_admin_post_list(
+    State(state): State<AppState>,
+    Query(query): Query<AdminPostQuery>,
+) -> Response {
+    let post_type = query.post_type.unwrap_or_else(|| "post".to_string());
+    let status = query.status.as_deref();
+    match state.repo.list_admin_posts(&post_type, status).await {
+        Ok(posts) => {
+            Json(serde_json::json!({ "count": posts.len(), "posts": posts })).into_response()
+        }
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn admin_home() -> Response {
+    Redirect::to("/admin/posts").into_response()
+}
+
+async fn admin_post_list_page(
+    State(state): State<AppState>,
+    Query(query): Query<AdminPostQuery>,
+) -> Response {
+    let post_type = query
+        .post_type
+        .clone()
+        .unwrap_or_else(|| "post".to_string());
+    let status = query.status.clone();
+    match state
+        .repo
+        .list_admin_posts(&post_type, status.as_deref())
+        .await
+    {
+        Ok(posts) => Html(render_admin_post_list(
+            &post_type,
+            status.as_deref(),
+            &posts,
+        ))
+        .into_response(),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn admin_post_new_page() -> Response {
+    Html(render_admin_post_form(None, None)).into_response()
+}
+
+async fn admin_post_edit_page(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.repo.get_post_by_id(id).await {
+        Ok(Some(post)) => {
+            let terms = state.repo.terms_for_post(post.id).await.unwrap_or_default();
+            Html(render_admin_post_form(Some(&post), Some(terms))).into_response()
+        }
+        Ok(None) => not_found_html("未找到文章"),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn api_admin_post_create(
+    State(state): State<AppState>,
+    Json(request): Json<PostWriteRequest>,
+) -> Response {
+    match state.repo.upsert_post(&request).await {
+        Ok(id) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "id": id, "status": "created" })),
+        )
+            .into_response(),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn api_admin_post_update(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(request): Json<PostWriteRequest>,
+) -> Response {
+    match state.repo.get_post_by_id(id).await {
+        Ok(Some(_)) => match state.repo.update_post(id, &request).await {
+            Ok(()) => Json(serde_json::json!({ "id": id, "status": "updated" })).into_response(),
+            Err(err) => internal_error(err),
+        },
+        Ok(None) => not_found_json("未找到文章"),
+        Err(err) => internal_error(err),
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+struct AdminTermQuery {
+    taxonomy: Option<String>,
+}
+
+async fn api_admin_term_list(
+    State(state): State<AppState>,
+    Query(query): Query<AdminTermQuery>,
+) -> Response {
+    match state.repo.list_admin_terms(query.taxonomy.as_deref()).await {
+        Ok(terms) => {
+            Json(serde_json::json!({ "count": terms.len(), "terms": terms })).into_response()
+        }
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn admin_term_list_page(
+    State(state): State<AppState>,
+    Query(query): Query<AdminTermQuery>,
+) -> Response {
+    let taxonomy = query.taxonomy.clone();
+    match state.repo.list_admin_terms(taxonomy.as_deref()).await {
+        Ok(terms) => Html(render_admin_term_list(taxonomy.as_deref(), &terms)).into_response(),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn admin_term_new_page() -> Response {
+    Html(render_admin_term_form(None, None)).into_response()
+}
+
+async fn admin_term_edit_page(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.repo.get_term_by_id(id).await {
+        Ok(Some(term)) => Html(render_admin_term_form(Some(&term), None)).into_response(),
+        Ok(None) => not_found_html("未找到分类或标签"),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn api_admin_term_create(
+    State(state): State<AppState>,
+    Json(request): Json<TermWriteRequest>,
+) -> Response {
+    match state.repo.upsert_term(&request).await {
+        Ok(id) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "id": id, "status": "created" })),
+        )
+            .into_response(),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn api_admin_term_update(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(request): Json<TermWriteRequest>,
+) -> Response {
+    match state.repo.get_term_by_id(id).await {
+        Ok(Some(_)) => match state.repo.update_term(id, &request).await {
+            Ok(()) => Json(serde_json::json!({ "id": id, "status": "updated" })).into_response(),
+            Err(err) => internal_error(err),
+        },
+        Ok(None) => not_found_json("未找到分类或标签"),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn api_admin_term_delete(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    match state.repo.get_term_by_id(id).await {
+        Ok(Some(_)) => match state.repo.delete_term(id).await {
+            Ok(()) => Json(serde_json::json!({ "id": id, "status": "deleted" })).into_response(),
+            Err(err) => internal_error(err),
+        },
+        Ok(None) => not_found_json("未找到分类或标签"),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn api_admin_settings_get(State(state): State<AppState>) -> Response {
+    match state.repo.site_options().await {
+        Ok(options) => Json(options).into_response(),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn admin_settings_page(State(state): State<AppState>) -> Response {
+    match state.repo.site_options().await {
+        Ok(options) => Html(render_settings_page(&options)).into_response(),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn api_admin_settings_save(
+    State(state): State<AppState>,
+    Json(request): Json<SettingsWriteRequest>,
+) -> Response {
+    match state.repo.save_site_settings(&request).await {
+        Ok(()) => Json(serde_json::json!({ "status": "saved" })).into_response(),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn api_post_list(State(state): State<AppState>, Query(page): Query<ListQuery>) -> Response {
+    match build_list(&state, page).await {
+        Ok(payload) => Json(payload).into_response(),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn article_list_page(
+    State(state): State<AppState>,
+    Query(search): Query<ListQuery>,
+) -> Response {
+    match build_list(&state, search).await {
+        Ok(payload) => {
+            let site = payload["site"].as_object().cloned().unwrap_or_default();
+            let title = site
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("WordPress Rust Demo");
+            let tagline = site
+                .get("tagline")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let posts = payload["posts"].as_array().cloned().unwrap_or_default();
+
+            let mut rows = String::new();
+            for post in posts {
+                let title = post["title"].as_str().unwrap_or_default();
+                let excerpt = post["excerpt"].as_str().unwrap_or_default();
+                let author = post["author"].as_str().unwrap_or_default();
+                let date = post["date"].as_str().unwrap_or_default();
+                let url = post["url"].as_str().unwrap_or_default();
+                let comment_count = post["comment_count"].as_i64().unwrap_or_default();
+                rows.push_str(&format!(
+                    r#"<article class="post">
+  <h2><a href="{}">{}</a></h2>
+  <p class="meta">{} · {} · {} 条评论</p>
+  <p>{}</p>
+</article>"#,
+                    html_escape(url),
+                    html_escape(title),
+                    html_escape(author),
+                    html_escape(date),
+                    comment_count,
+                    html_escape(excerpt)
+                ));
+            }
+
+            let body = format!(
+                r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>{title}</title>
+  <style>
+    body {{ max-width: 760px; margin: 40px auto; padding: 0 16px; font-family: system-ui, sans-serif; }}
+    .meta {{ color: #666; font-size: 14px; }}
+    article {{ border-bottom: 1px solid #eee; padding: 20px 0; }}
+    a {{ color: #111; text-decoration: none; }}
+  </style>
+</head>
+<body>
+  <header>
+    <h1>{title}</h1>
+    <p>{tagline}</p>
+  </header>
+  <main>{rows}</main>
+</body>
+</html>"#,
+                title = html_escape(title),
+                tagline = html_escape(tagline),
+                rows = rows
+            );
+            (StatusCode::OK, Html(body)).into_response()
+        }
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn api_post_detail(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
+    match build_detail(&state, &slug).await {
+        Ok((_, Some(detail))) => Json(detail).into_response(),
+        Ok((_, None)) => not_found_json("未找到文章"),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn article_detail_page(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
+    match build_detail(&state, &slug).await {
+        Ok((options, Some(detail))) => Html(render_detail(&options, &detail)).into_response(),
+        Ok((_, None)) => not_found_html("未找到文章"),
+        Err(err) => internal_error(err),
+    }
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+struct ListQuery {
+    page: Option<i64>,
+    #[serde(rename = "s")]
+    search: Option<String>,
+}
+
+async fn build_page(state: &AppState, slug: &str) -> anyhow::Result<Option<PostRow>> {
+    let page = state.repo.get_page_by_slug(slug).await?;
+    Ok(page)
+}
+
+fn render_page(page: &PostRow) -> String {
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>{title}</title><body><h1>{title}</h1><div class="content">{content}</div><p><a href="/">返回文章列表</a></p></body></html>"#,
+        title = html_escape(&page.title),
+        content = page.content
+    )
+}
+
+async fn build_author_list(
+    state: &AppState,
+    nicename: &str,
+    query: ListQuery,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let options = state.repo.site_options().await?;
+    let Some(author) = state.repo.author_by_nicename(nicename).await? else {
+        return Ok(None);
+    };
+    let per_page = options.posts_per_page.max(1);
+    let page = query.page.unwrap_or(1).max(1);
+    let offset = (page - 1) * per_page;
+    let posts = state
+        .repo
+        .list_posts_by_author(author.id, per_page, offset)
+        .await?;
+    let mut items = Vec::with_capacity(posts.len());
+
+    for post in posts {
+        let terms = state.repo.terms_for_post(post.id).await?;
+        let thumbnail = state.repo.thumbnail_for_post(post.id).await?;
+        items.push(serde_json::to_value(to_list_item(
+            &options,
+            &post,
+            author.display_name.clone(),
+            terms,
+            thumbnail,
+        ))?);
+    }
+
+    Ok(Some(serde_json::json!({
+        "author": { "id": author.id, "display_name": author.display_name },
+        "count": items.len(),
+        "page": page,
+        "per_page": per_page,
+        "posts": items
+    })))
+}
+
+async fn build_term_list(
+    state: &AppState,
+    taxonomy: &str,
+    slug: &str,
+    query: ListQuery,
+) -> anyhow::Result<Option<serde_json::Value>> {
+    let options = state.repo.site_options().await?;
+    let Some(term) = state.repo.term_by_slug(taxonomy, slug).await? else {
+        return Ok(None);
+    };
+    let per_page = options.posts_per_page.max(1);
+    let page = query.page.unwrap_or(1).max(1);
+    let offset = (page - 1) * per_page;
+    let posts = state
+        .repo
+        .list_posts_by_term(term.id, per_page, offset)
+        .await?;
+    let mut items = Vec::with_capacity(posts.len());
+
+    for post in posts {
+        let author = state.repo.author(post.author_id).await?;
+        let terms = state.repo.terms_for_post(post.id).await?;
+        let thumbnail = state.repo.thumbnail_for_post(post.id).await?;
+        items.push(serde_json::to_value(to_list_item(
+            &options,
+            &post,
+            author.display_name,
+            terms,
+            thumbnail,
+        ))?);
+    }
+
+    Ok(Some(serde_json::json!({
+        "term": serde_json::to_value(&term)?,
+        "count": items.len(),
+        "page": page,
+        "per_page": per_page,
+        "posts": items
+    })))
+}
+
+async fn build_list(state: &AppState, query: ListQuery) -> anyhow::Result<serde_json::Value> {
+    let options = state.repo.site_options().await?;
+    let per_page = options.posts_per_page.max(1);
+    let page = query.page.unwrap_or(1).max(1);
+    let offset = (page - 1) * per_page;
+    let keyword = query.search.clone().unwrap_or_default();
+    let (total, posts) = if keyword.trim().is_empty() {
+        let total = state.repo.count_published_posts().await?;
+        let posts = state.repo.list_posts(per_page, offset).await?;
+        (total, posts)
+    } else {
+        let posts = state.repo.search_posts(&keyword, per_page, offset).await?;
+        (posts.len() as i64, posts)
+    };
+    let total_pages = (total + per_page - 1) / per_page.max(1);
+    let mut items = Vec::with_capacity(posts.len());
+
+    for post in posts {
+        let author = state.repo.author(post.author_id).await?;
+        let terms = state.repo.terms_for_post(post.id).await?;
+        let thumbnail = state.repo.thumbnail_for_post(post.id).await?;
+        let item = to_list_item(&options, &post, author.display_name, terms, thumbnail);
+        items.push(serde_json::to_value(item)?);
+    }
+
+    Ok(serde_json::json!({
+        "site": serde_json::to_value(&options)?,
+        "count": items.len(),
+        "total": total,
+        "page": page,
+        "per_page": per_page,
+        "total_pages": total_pages,
+        "search": keyword,
+        "posts": items
+    }))
+}
+
+async fn build_detail(
+    state: &AppState,
+    slug: &str,
+) -> anyhow::Result<(SiteOptions, Option<PostDetail>)> {
+    let options = state.repo.site_options().await?;
+    let Some(post) = state.repo.get_post_by_slug(slug).await? else {
+        return Ok((options, None));
+    };
+    let author = state.repo.author(post.author_id).await?;
+    let terms = state.repo.terms_for_post(post.id).await?;
+    let comments = state
+        .repo
+        .comments_for_post(post.id, &options.comment_order, options.comments_per_page)
+        .await?;
+    let thumbnail = state.repo.thumbnail_for_post(post.id).await?;
+    let detail = to_detail(
+        &options,
+        &post,
+        author.display_name,
+        terms,
+        comments,
+        thumbnail,
+    );
+    Ok((options, Some(detail)))
+}
+
+fn to_list_item(
+    options: &SiteOptions,
+    post: &PostRow,
+    author: String,
+    terms: Vec<TermSummary>,
+    thumbnail: Option<models::AttachmentSummary>,
+) -> PostListItem {
+    PostListItem {
+        id: post.id,
+        title: post.title.clone(),
+        excerpt: post.excerpt.clone(),
+        author,
+        date: post.date.clone(),
+        slug: post.slug.clone(),
+        comment_count: post.comment_count,
+        modified: post.modified.clone(),
+        url: post_url(options, &post.slug, post.id),
+        terms,
+        thumbnail,
+    }
+}
+
+fn to_detail(
+    options: &SiteOptions,
+    post: &PostRow,
+    author: String,
+    terms: Vec<TermSummary>,
+    comments: Vec<models::CommentRow>,
+    thumbnail: Option<models::AttachmentSummary>,
+) -> PostDetail {
+    PostDetail {
+        id: post.id,
+        title: post.title.clone(),
+        content: post.content.clone(),
+        excerpt: post.excerpt.clone(),
+        author,
+        date: post.date.clone(),
+        modified: post.modified.clone(),
+        slug: post.slug.clone(),
+        comment_status: post.comment_status.clone(),
+        terms,
+        comments,
+        thumbnail,
+        url: post_url(options, &post.slug, post.id),
+    }
+}
+
+async fn api_distribution(State(state): State<AppState>) -> Response {
+    match state.repo.post_distribution().await {
+        Ok(rows) => Json(serde_json::json!({
+            "posts": rows.into_iter().map(|(bucket, total)| serde_json::json!({ "bucket": bucket, "total": total })).collect::<Vec<_>>()
+        }))
+        .into_response(),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn api_page(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
+    match build_page(&state, &slug).await {
+        Ok(Some(page)) => Json(page).into_response(),
+        Ok(None) => not_found_json("未找到页面"),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn page_page(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
+    match build_page(&state, &slug).await {
+        Ok(Some(page)) => Html(render_page(&page)).into_response(),
+        Ok(None) => not_found_html("未找到页面"),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn api_author(
+    State(state): State<AppState>,
+    Path(nicename): Path<String>,
+    Query(page): Query<ListQuery>,
+) -> Response {
+    match build_author_list(&state, &nicename, page).await {
+        Ok(Some(payload)) => Json(payload).into_response(),
+        Ok(None) => not_found_json("未找到作者"),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn author_page(
+    State(state): State<AppState>,
+    Path(nicename): Path<String>,
+    Query(page): Query<ListQuery>,
+) -> Response {
+    match build_author_list(&state, &nicename, page).await {
+        Ok(Some(payload)) => Html(render_term_list(&payload)).into_response(),
+        Ok(None) => not_found_html("未找到作者"),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn api_category(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    Query(page): Query<ListQuery>,
+) -> Response {
+    match build_term_list(&state, "category", &slug, page).await {
+        Ok(Some(payload)) => Json(payload).into_response(),
+        Ok(None) => not_found_json("未找到分类"),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn api_tag(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    Query(page): Query<ListQuery>,
+) -> Response {
+    match build_term_list(&state, "post_tag", &slug, page).await {
+        Ok(Some(payload)) => Json(payload).into_response(),
+        Ok(None) => not_found_json("未找到标签"),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn category_page(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    Query(page): Query<ListQuery>,
+) -> Response {
+    match build_term_list(&state, "category", &slug, page).await {
+        Ok(Some(payload)) => Html(render_term_list(&payload)).into_response(),
+        Ok(None) => not_found_html("未找到分类"),
+        Err(err) => internal_error(err),
+    }
+}
+
+async fn tag_page(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    Query(page): Query<ListQuery>,
+) -> Response {
+    match build_term_list(&state, "post_tag", &slug, page).await {
+        Ok(Some(payload)) => Html(render_term_list(&payload)).into_response(),
+        Ok(None) => not_found_html("未找到标签"),
+        Err(err) => internal_error(err),
+    }
+}
+
+fn post_url(options: &SiteOptions, slug: &str, post_id: i64) -> String {
+    let home = options.home.trim_end_matches('/');
+    match options.permalink_structure.as_str() {
+        "/%postname%/" if !slug.is_empty() => format!("{home}/{slug}"),
+        _ => format!("{home}?p={post_id}"),
+    }
+}
+
+fn term_url(options: &SiteOptions, taxonomy: &str, slug: &str) -> String {
+    let home = options.home.trim_end_matches('/');
+    let base = match taxonomy {
+        "category" => &options.category_base,
+        "post_tag" => &options.tag_base,
+        _ => return format!("{home}/term/{slug}"),
+    };
+    format!("{home}/{base}/{slug}")
+}
+
+fn render_term_list(payload: &serde_json::Value) -> String {
+    let term = payload
+        .get("term")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let name = term
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let description = term
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let posts = payload
+        .get("posts")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut rows = String::new();
+    for post in posts {
+        let title = post["title"].as_str().unwrap_or_default();
+        let excerpt = post["excerpt"].as_str().unwrap_or_default();
+        let author = post["author"].as_str().unwrap_or_default();
+        let date = post["date"].as_str().unwrap_or_default();
+        let url = post["url"].as_str().unwrap_or_default();
+        rows.push_str(&format!(
+            r#"<article class="post"><h2><a href="{}">{}</a></h2><p class="meta">{} · {}</p><p>{}</p></article>"#,
+            html_escape(url),
+            html_escape(title),
+            html_escape(author),
+            html_escape(date),
+            html_escape(excerpt)
+        ));
+    }
+
+    if rows.is_empty() {
+        rows = "<p>没有匹配文章。</p>".to_string();
+    }
+
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>{title}</title><body><h1>{title}</h1><p>{description}</p><main>{rows}</main><p><a href="/">返回文章列表</a></p></body></html>"#,
+        title = html_escape(name),
+        description = html_escape(description),
+        rows = rows
+    )
+}
+
+fn render_detail(options: &SiteOptions, detail: &PostDetail) -> String {
+    let thumbnail_block = match &detail.thumbnail {
+        Some(thumbnail) => format!(
+            r#"<figure class="thumbnail"><img src="/wp-content/uploads/{}" alt="{}"><figcaption>{}</figcaption></figure>"#,
+            html_escape(&thumbnail.file_path),
+            html_escape(&thumbnail.alt),
+            html_escape(&thumbnail.title),
+        ),
+        None => String::new(),
+    };
+
+    let term_links: Vec<String> = detail
+        .terms
+        .iter()
+        .map(|term| {
+            let href = term_url(options, &term.taxonomy, &term.slug);
+            format!(
+                r#"<a href="{}">{}</a>"#,
+                html_escape(&href),
+                html_escape(&term.name)
+            )
+        })
+        .collect();
+
+    let comments: Vec<String> = detail
+        .comments
+        .iter()
+        .map(|comment| {
+            format!(
+                r#"<li><strong>{}</strong> · {}<p>{}</p></li>"#,
+                html_escape(&comment.author),
+                html_escape(&comment.date),
+                html_escape(&comment.content)
+            )
+        })
+        .collect();
+
+    let comments_block = if detail.comment_status == "open" {
+        format!(
+            "<h3>评论（{}）</h3><ul>{}</ul>",
+            comments.len(),
+            comments.join("")
+        )
+    } else {
+        "<p>评论已关闭。</p>".to_string()
+    };
+
+    format!(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>{title}</title>
+  <style>
+    body {{ max-width: 760px; margin: 40px auto; padding: 0 16px; font-family: system-ui, sans-serif; }}
+    .meta {{ color: #666; font-size: 14px; }}
+    .terms a {{ margin-right: 8px; }}
+  </style>
+</head>
+<body>
+  <article>
+    {thumbnail_block}
+    <h1>{title}</h1>
+    <p class="meta">{author} · {date} · 最后更新 {modified}</p>
+    <div class="content">{content}</div>
+    <p class="terms">分类/标签：{terms}</p>
+    {comments_block}
+    <p><a href="/">返回文章列表</a></p>
+  </article>
+</body>
+</html>"#,
+        title = html_escape(&detail.title),
+        author = html_escape(&detail.author),
+        date = html_escape(&detail.date),
+        modified = html_escape(&detail.modified),
+        content = detail.content,
+        terms = term_links.join(" "),
+        comments_block = comments_block,
+        thumbnail_block = thumbnail_block
+    )
+}
+
+fn render_settings_page(options: &SiteOptions) -> String {
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>站点设置</title>
+<style>body{{max-width:760px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input,select,textarea{{width:100%}}button{{margin-top:16px}}.note{{color:#666}}</style>
+<body>
+<h1>站点设置</h1>
+<p class="note">最小设置读写：仅覆盖一期已读取的 `wp_options` 字段；站点标题、URL、每页文章数、固定链接、分类/标签基数、时区、日期时间、评论配置和首页展示方式。</p>
+<form method="post" action="/admin/api/settings">
+  <label>站点标题<input name="title" value="{title}"></label>
+  <label>标语<input name="tagline" value="{tagline}"></label>
+  <label>站点首页 URL<input name="home" value="{home}"></label>
+  <label>站点地址 URL<input name="site_url" value="{site_url}"></label>
+  <label>每页文章数<input name="posts_per_page" type="number" min="1" value="{posts_per_page}"></label>
+  <label>固定链接结构<input name="permalink_structure" value="{permalink}"></label>
+  <label>分类基数<input name="category_base" value="{category_base}"></label>
+  <label>标签基数<input name="tag_base" value="{tag_base}"></label>
+  <label>时区字符串<input name="timezone_string" value="{timezone}"></label>
+  <label>GMT 偏移<input name="gmt_offset" type="number" step="0.5" value="{gmt_offset}"></label>
+  <label>日期格式<input name="date_format" value="{date_format}"></label>
+  <label>时间格式<input name="time_format" value="{time_format}"></label>
+  <label>每页评论数<input name="comments_per_page" type="number" min="1" value="{comments_per_page}"></label>
+  <label>评论排序<select name="comment_order"><option value="asc" {asc}>升序</option><option value="desc" {desc}>降序</option></select></label>
+  <label>嵌套评论<input type="checkbox" name="thread_comments" value="1" {thread_checked}></label>
+  <label>嵌套评论深度<input name="thread_comments_depth" type="number" min="1" max="10" value="{thread_depth}"></label>
+  <label>首页展示<select name="show_on_front"><option value="posts" {show_posts}>最新文章</option><option value="page" {show_page}>静态页面</option></select></label>
+  <label>首页页面 ID<input name="page_on_front" type="number" min="0" value="{page_on_front}"></label>
+  <label>文章页 ID<input name="page_for_posts" type="number" min="0" value="{page_for_posts}"></label>
+  <button type="submit">保存设置</button>
+</form>
+<p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/media">媒体</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
+</body></html>"#,
+        title = html_escape(&options.title),
+        tagline = html_escape(&options.tagline),
+        home = html_escape(&options.home),
+        site_url = html_escape(&options.site_url),
+        posts_per_page = options.posts_per_page,
+        permalink = html_escape(&options.permalink_structure),
+        category_base = html_escape(&options.category_base),
+        tag_base = html_escape(&options.tag_base),
+        timezone = html_escape(&options.timezone_string),
+        gmt_offset = options.gmt_offset,
+        date_format = html_escape(&options.date_format),
+        time_format = html_escape(&options.time_format),
+        comments_per_page = options.comments_per_page,
+        asc = selected(options.comment_order == "asc"),
+        desc = selected(options.comment_order == "desc"),
+        thread_checked = if options.thread_comments {
+            "checked"
+        } else {
+            ""
+        },
+        thread_depth = options.thread_comments_depth,
+        show_posts = selected(options.show_on_front == "posts"),
+        show_page = selected(options.show_on_front == "page"),
+        page_on_front = options.page_on_front,
+        page_for_posts = options.page_for_posts,
+    )
+}
+
+fn render_admin_term_list(taxonomy: Option<&str>, terms: &[TermSummary]) -> String {
+    let taxonomy_label = taxonomy.unwrap_or("all");
+    let mut rows = String::new();
+    for term in terms {
+        rows.push_str(&format!(
+            r#"<tr>
+  <td><a href="/admin/terms/{id}/edit">{name}</a></td>
+  <td>{taxonomy}</td>
+  <td>{slug}</td>
+  <td>{description}</td>
+  <td>{count}</td>
+  <td><a href="/admin/terms/{id}/edit">编辑</a>
+  <form method="post" action="/admin/api/terms/{id}/delete" style="display:inline" onsubmit="return confirm('确认删除该分类/标签？')">
+    <button type="submit">删除</button>
+  </form></td>
+</tr>"#,
+            id = term.id,
+            name = html_escape(&term.name),
+            taxonomy = html_escape(&term.taxonomy),
+            slug = html_escape(&term.slug),
+            description = html_escape(&term.description),
+            count = term.count,
+        ));
+    }
+    if rows.is_empty() {
+        rows = "<tr><td colspan=\"6\">没有匹配记录。</td></tr>".to_string();
+    }
+
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>分类标签后台</title>
+<style>body{{max-width:900px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #eee;padding:10px;text-align:left}}.actions{{margin-bottom:16px}}</style>
+<body>
+<h1>分类标签后台</h1>
+<p class="actions"><a href="/admin/terms/new">新建分类/标签</a> · 类型：{taxonomy_label}</p>
+<table><thead><tr><th>名称</th><th>类型</th><th>Slug</th><th>描述</th><th>文章数</th><th>操作</th></tr></thead><tbody>{rows}</tbody></table>
+<p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/media">媒体</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
+</body></html>"#,
+        taxonomy_label = html_escape(taxonomy_label),
+        rows = rows
+    )
+}
+
+fn render_admin_term_form(term: Option<&TermSummary>, parent: Option<&TermSummary>) -> String {
+    let is_new = term.is_none();
+    let id = term.map(|t| t.id).unwrap_or_default();
+    let name = term.map(|t| t.name.as_str()).unwrap_or_default();
+    let slug = term.map(|t| t.slug.as_str()).unwrap_or_default();
+    let taxonomy = term.map(|t| t.taxonomy.as_str()).unwrap_or("post_tag");
+    let description = term.map(|t| t.description.as_str()).unwrap_or_default();
+    let parent_id = term
+        .map(|t| t.parent_id)
+        .unwrap_or(parent.map(|p| p.id).unwrap_or(0));
+    let action = if is_new {
+        "/admin/api/terms/new".to_string()
+    } else {
+        format!("/admin/api/terms/{id}/edit", id = id)
+    };
+
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>分类标签编辑</title>
+<style>body{{max-width:760px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input,textarea{{width:100%}}textarea{{min-height:120px}}button{{margin-top:16px}}</style>
+<body>
+<h1>{title}</h1>
+<p>最小后台骨架：保存名称、slug、分类/标签类型、描述和父级；批量选择、层级树展示暂缓。</p>
+<form method="post" action="{action}">
+  <input type="hidden" name="id" value="{id}">
+  <label>名称<input name="name" value="{name}"></label>
+  <label>Slug<input name="slug" value="{slug}"></label>
+  <label>类型<select name="taxonomy"><option value="category" {category}>分类</option><option value="post_tag" {tag}>标签</option></select></label>
+  <label>描述<textarea name="description">{description}</textarea></label>
+  <label>父级 ID<input name="parent_id" value="{parent_id}"></label>
+  <button type="submit">保存</button>
+</form>
+<p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/media">媒体</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
+</body></html>"#,
+        title = if is_new {
+            "新建分类/标签"
+        } else {
+            "编辑分类/标签"
+        },
+        action = action,
+        id = id,
+        name = html_escape(name),
+        slug = html_escape(slug),
+        description = description,
+        parent_id = parent_id,
+        category = selected(taxonomy == "category"),
+        tag = selected(taxonomy == "post_tag"),
+    )
+}
+
+fn render_admin_post_list(post_type: &str, status: Option<&str>, posts: &[PostRow]) -> String {
+    let status_label = status.unwrap_or("all");
+    let mut rows = String::new();
+    for post in posts {
+        rows.push_str(&format!(
+            r#"<tr>
+  <td><a href="/admin/posts/{id}/edit">{title}</a></td>
+  <td>{status}</td>
+  <td>{type_}</td>
+  <td>{date}</td>
+  <td><a href="/admin/posts/{id}/edit">编辑</a></td>
+</tr>"#,
+            id = post.id,
+            title = html_escape(&post.title),
+            status = html_escape(&post.status),
+            type_ = html_escape(&post.post_type),
+            date = html_escape(&post.modified),
+        ));
+    }
+    if rows.is_empty() {
+        rows = "<tr><td colspan=\"5\">没有匹配记录。</td></tr>".to_string();
+    }
+
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>后台文章列表</title>
+<style>body{{max-width:900px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #eee;padding:10px;text-align:left}}.actions{{margin-bottom:16px}}</style>
+<body>
+<h1>后台文章列表</h1>
+<p class="actions"><a href="/admin/posts/new">新建文章</a> · 类型：{post_type} · 状态：{status_label}</p>
+<table><thead><tr><th>标题</th><th>状态</th><th>类型</th><th>修改时间</th><th>操作</th></tr></thead><tbody>{rows}</tbody></table>
+<p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/media">媒体</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
+</body></html>"#,
+        post_type = html_escape(post_type),
+        status_label = html_escape(status_label),
+        rows = rows
+    )
+}
+
+fn render_admin_post_form(post: Option<&PostRow>, terms: Option<Vec<TermSummary>>) -> String {
+    let is_new = post.is_none();
+    let id = post.map(|p| p.id).unwrap_or_default();
+    let post_title = post.map(|p| p.title.as_str()).unwrap_or_default();
+    let content = post.map(|p| p.content.as_str()).unwrap_or_default();
+    let excerpt = post.map(|p| p.excerpt.as_str()).unwrap_or_default();
+    let slug = post.map(|p| p.slug.as_str()).unwrap_or_default();
+    let status = post.map(|p| p.status.as_str()).unwrap_or("draft");
+    let post_type = post.map(|p| p.post_type.as_str()).unwrap_or("post");
+    let comment_status = post.map(|p| p.comment_status.as_str()).unwrap_or("open");
+    let term_ids = terms
+        .unwrap_or_default()
+        .iter()
+        .map(|term| term.id.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let action = if is_new {
+        "/admin/api/posts/new"
+    } else {
+        "/admin/api/posts/1/edit"
+    };
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>文章编辑</title>
+<style>body{{max-width:760px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input,textarea{{width:100%}}textarea{{min-height:160px}}button{{margin-top:16px}}</style>
+<body>
+<h1>{title}</h1>
+<p>最小后台骨架：当前仅保存标题、正文、摘要、slug、状态、类型、评论开关和关联分类标签。</p>
+<form method="post" action="{action}">
+  <input type="hidden" name="id" value="{id}">
+  <label>标题<input name="title" value="{post_title}"></label>
+  <label>正文<textarea name="content">{content}</textarea></label>
+  <label>摘要<input name="excerpt" value="{excerpt}"></label>
+  <label>Slug<input name="slug" value="{slug}"></label>
+  <label>状态<select name="status"><option value="publish" {publish}>已发布</option><option value="draft" {draft}>草稿</option><option value="pending" {pending}>待审</option></select></label>
+  <label>类型<input name="post_type" value="{post_type}"></label>
+  <label>评论开关<input name="comment_status" value="{comment_status}"></label>
+  <label>关联分类/标签 ID（逗号分隔）<input name="terms" value="{term_ids}"></label>
+  <button type="submit">保存</button>
+</form>
+<p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/media">媒体</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
+</body></html>"#,
+        title = if is_new {
+            "新建文章"
+        } else {
+            "编辑文章"
+        },
+        action = action,
+        id = id,
+        post_title = html_escape(post_title),
+        content = content,
+        excerpt = html_escape(excerpt),
+        slug = html_escape(slug),
+        post_type = html_escape(post_type),
+        comment_status = html_escape(comment_status),
+        term_ids = html_escape(&term_ids),
+        publish = selected(status == "publish"),
+        draft = selected(status == "draft"),
+        pending = selected(status == "pending"),
+    )
+}
+
+fn selected(matched: bool) -> &'static str {
+    if matched { "selected" } else { "" }
+}
+
+fn not_found_html(message: &str) -> Response {
+    let body = format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>404</title><body><h1>404</h1><p>{}</p><p><a href="/">返回文章列表</a></p></body></html>"#,
+        html_escape(message)
+    );
+    (StatusCode::NOT_FOUND, Html(body)).into_response()
+}
+
+fn not_found_json(message: &str) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({ "error": message })),
+    )
+        .into_response()
+}
+
+fn internal_error(err: anyhow::Error) -> Response {
+    // 详细错误只写入日志，前台统一返回通用文案；避免泄露 SQL、堆栈、连接串或凭据。
+    eprintln!("internal error: {err:#}");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(serde_json::json!({ "error": "服务器读取数据失败" })),
+    )
+        .into_response()
+}
+
+fn html_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}

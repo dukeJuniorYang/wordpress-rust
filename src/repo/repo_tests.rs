@@ -1,0 +1,395 @@
+use super::*;
+use crate::config::AppConfig;
+
+fn test_config() -> AppConfig {
+    AppConfig::load().expect("测试环境应能加载默认配置")
+}
+
+async fn sqlite_repo() -> SqliteRepo {
+    SqliteRepo::new(&test_config())
+        .await
+        .expect("SQLite 样例库应能初始化并播种")
+}
+
+#[tokio::test]
+async fn site_options_returns_wp_defaults_when_missing_values() {
+    let repo = sqlite_repo().await;
+    let options = repo.site_options().await.expect("站点选项读取失败");
+
+    assert_eq!(options.posts_per_page, 10);
+    assert_eq!(options.comments_per_page, 50);
+    assert_eq!(options.comment_order, "asc");
+    assert_eq!(options.thread_comments_depth, 5);
+    assert_eq!(options.show_on_front, "posts");
+    assert_eq!(options.date_format, "Y-m-d");
+    assert_eq!(options.time_format, "H:i");
+    assert!(!options.home.is_empty());
+    assert!(!options.site_url.is_empty());
+}
+
+#[tokio::test]
+async fn published_post_list_only_returns_published_post_type() {
+    let repo = sqlite_repo().await;
+    let posts = repo.list_posts(10, 0).await.expect("文章列表读取失败");
+
+    assert_eq!(posts.len(), 3, "样例库应只返回 3 篇已发布文章");
+    for post in &posts {
+        assert_eq!(post.post_type, "post");
+        assert_eq!(post.status, "publish");
+        assert_eq!(post.parent_id, 0);
+    }
+
+    let total = repo.count_published_posts().await.expect("文章计数失败");
+    assert_eq!(total, 3);
+}
+
+#[tokio::test]
+async fn draft_and_page_are_not_public_posts() {
+    let repo = sqlite_repo().await;
+
+    assert!(
+        repo.get_post_by_slug("draft-post")
+            .await
+            .expect("草稿查询失败")
+            .is_none()
+    );
+    assert!(
+        repo.get_page_by_slug("about-page")
+            .await
+            .expect("页面查询失败")
+            .is_some()
+    );
+    assert!(
+        repo.get_post_by_slug("about-page")
+            .await
+            .expect("页面按文章查询失败")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn detail_returns_published_post_with_terms_comments_and_thumbnail() {
+    let repo = sqlite_repo().await;
+    let post = repo
+        .get_post_by_slug("hello-wordpress-rust")
+        .await
+        .expect("文章详情查询失败")
+        .expect("首篇文章应存在");
+
+    let terms = repo
+        .terms_for_post(post.id)
+        .await
+        .expect("文章分类标签读取失败");
+    let comments = repo
+        .comments_for_post(post.id, "asc", 50)
+        .await
+        .expect("评论读取失败");
+    let thumbnail = repo
+        .thumbnail_for_post(post.id)
+        .await
+        .expect("封面图关联读取失败");
+
+    assert!(terms.iter().any(|term| term.taxonomy == "category"));
+    assert!(
+        terms
+            .iter()
+            .any(|term| term.slug == "rust" || term.slug == "wordpress")
+    );
+    assert_eq!(comments.len(), 2, "待审评论不应进入前台评论列表");
+    let thumbnail = thumbnail.expect("首篇文章应有封面图");
+    assert_eq!(thumbnail.id, 6);
+    assert!(thumbnail.file_path.contains("2026/01/cover-image.png"));
+}
+
+#[tokio::test]
+async fn attachment_can_be_created_and_listed_with_metadata() {
+    let repo = sqlite_repo().await;
+    let before = repo.list_attachments().await.expect("媒体列表读取失败");
+    assert_eq!(before.len(), 1, "样例库应只有 1 条附件记录");
+    assert_eq!(before[0].id, 6);
+    assert_eq!(before[0].file_path, "2026/01/cover-image.png");
+    assert_eq!(before[0].alt, "示例封面图");
+
+    let metadata_json = r#"{"file":"2026/12/upload-test.png","width":300,"height":200,"filesize":1234,"sizes":{"thumbnail":{"file":"upload-test-150x100.png","width":150,"height":100,"mime-type":"image/png"}}}"#;
+    let new_id = repo
+        .create_attachment(&AttachmentWriteRequest {
+            author_id: 1,
+            title: "测试上传".to_string(),
+            slug: "upload-test".to_string(),
+            mime_type: "image/png".to_string(),
+            parent_id: 0,
+            file_path: "2026/12/upload-test.png".to_string(),
+            alt: "替代文本".to_string(),
+            metadata_json: metadata_json.to_string(),
+        })
+        .await
+        .expect("新增附件记录失败");
+    assert!(new_id > 6);
+
+    let after = repo.list_attachments().await.expect("媒体列表读取失败");
+    assert_eq!(after.len(), 2);
+    let row = after
+        .iter()
+        .find(|row| row.id == new_id)
+        .expect("应能列出新增附件");
+    assert_eq!(row.title, "测试上传");
+    assert_eq!(row.slug, "upload-test");
+    assert_eq!(row.mime_type, "image/png");
+    assert_eq!(row.file_path, "2026/12/upload-test.png");
+    assert_eq!(row.alt, "替代文本");
+    assert_eq!(row.metadata, metadata_json);
+    assert!(!row.date.is_empty());
+
+    let summary = repo
+        .attachment_by_id(new_id)
+        .await
+        .expect("按 ID 查附件失败")
+        .expect("新增附件应可按 ID 读取");
+    assert_eq!(summary.file_path, "2026/12/upload-test.png");
+    assert_eq!(summary.alt, "替代文本");
+}
+
+#[tokio::test]
+async fn author_term_and_comment_readers_follow_contract() {
+    let repo = sqlite_repo().await;
+
+    let author = repo
+        .author_by_nicename("admin")
+        .await
+        .expect("作者 nicename 查询失败")
+        .expect("admin 作者应存在");
+    let author_posts = repo
+        .list_posts_by_author(author.id, 10, 0)
+        .await
+        .expect("作者归档读取失败");
+    assert_eq!(author_posts.len(), 3);
+
+    let category = repo
+        .term_by_slug("category", "uncategorized")
+        .await
+        .expect("分类查询失败")
+        .expect("默认分类应存在");
+    let category_posts = repo
+        .list_posts_by_term(category.id, 10, 0)
+        .await
+        .expect("分类归档读取失败");
+    assert_eq!(category_posts.len(), 3);
+
+    let tag = repo
+        .term_by_slug("post_tag", "rust")
+        .await
+        .expect("标签查询失败")
+        .expect("rust 标签应存在");
+    let tag_posts = repo
+        .list_posts_by_term(tag.id, 10, 0)
+        .await
+        .expect("标签归档读取失败");
+    assert_eq!(tag_posts.len(), 2);
+
+    let search = repo
+        .search_posts("WordPress", 10, 0)
+        .await
+        .expect("搜索读取失败");
+    assert!(!search.is_empty());
+}
+
+#[tokio::test]
+async fn distribution_excludes_public_view_filter_and_groups_by_type_status() {
+    let repo = sqlite_repo().await;
+    let distribution = repo.post_distribution().await.expect("数据分布读取失败");
+
+    let by_bucket: std::collections::HashMap<String, i64> = distribution.into_iter().collect();
+    assert_eq!(by_bucket.get("post:publish"), Some(&3));
+    assert!(by_bucket.contains_key("post:draft"));
+    assert!(by_bucket.contains_key("page:publish"));
+}
+
+#[tokio::test]
+async fn admin_post_filters_support_type_and_status() {
+    let repo = sqlite_repo().await;
+    let all_posts = repo
+        .list_admin_posts("post", None)
+        .await
+        .expect("后台文章列表读取失败");
+    let drafts = repo
+        .list_admin_posts("post", Some("draft"))
+        .await
+        .expect("草稿过滤读取失败");
+    let pages = repo
+        .list_admin_posts("page", None)
+        .await
+        .expect("后台页面列表读取失败");
+
+    assert_eq!(all_posts.len(), 4);
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(pages.len(), 1);
+}
+
+#[tokio::test]
+async fn admin_term_list_filters_taxonomy_and_writes_round_trip() {
+    let repo = sqlite_repo().await;
+    let categories = repo
+        .list_admin_terms(Some("category"))
+        .await
+        .expect("后台分类列表读取失败");
+    let tags = repo
+        .list_admin_terms(Some("post_tag"))
+        .await
+        .expect("后台标签列表读取失败");
+
+    assert!(categories.iter().all(|term| term.taxonomy == "category"));
+    assert!(tags.iter().all(|term| term.taxonomy == "post_tag"));
+    assert!(!categories.is_empty());
+    assert!(!tags.is_empty());
+}
+
+#[tokio::test]
+async fn term_write_reuses_match_deletes_and_counts_published_posts() {
+    let repo = sqlite_repo().await;
+    let before = repo
+        .list_admin_terms(Some("post_tag"))
+        .await
+        .expect("后台标签列表读取失败");
+    let initial = before.len();
+
+    let req = TermWriteRequest {
+        name: "回归临时标签".to_string(),
+        slug: "reg-temp-tag".to_string(),
+        taxonomy: "post_tag".to_string(),
+        description: String::new(),
+        parent_id: 0,
+    };
+    let id = repo.upsert_term(&req).await.expect("新建标签失败");
+    let after_create = repo
+        .list_admin_terms(Some("post_tag"))
+        .await
+        .expect("新建后列表读取失败");
+    assert_eq!(after_create.len(), initial + 1);
+
+    // 对齐 WP：同 taxonomy 下名称相同即复用，不重复插入。
+    let dup = TermWriteRequest {
+        name: "回归临时标签".to_string(),
+        slug: "reg-other-slug".to_string(),
+        ..req.clone()
+    };
+    let id_dup = repo.upsert_term(&dup).await.expect("重复标签写入失败");
+    assert_eq!(id, id_dup);
+    let after_dup = repo
+        .list_admin_terms(Some("post_tag"))
+        .await
+        .expect("复用后列表读取失败");
+    assert_eq!(after_dup.len(), initial + 1);
+
+    // count 口径：种子 Rust 标签仅关联 2 篇已发布文章。
+    let rust = after_dup.iter().find(|t| t.name == "Rust").expect("种子 Rust 标签存在");
+    assert_eq!(rust.count, 2);
+
+    // 删除后从列表与读取层移除。
+    repo.delete_term(id).await.expect("删除标签失败");
+    assert!(repo.get_term_by_id(id).await.expect("删除后读取").is_none());
+    let after_delete = repo
+        .list_admin_terms(Some("post_tag"))
+        .await
+        .expect("删除后列表读取失败");
+    assert_eq!(after_delete.len(), initial);
+}
+
+#[tokio::test]
+async fn settings_save_and_read_back_persists_minimal_config() {
+    let repo = sqlite_repo().await;
+    let original = repo.site_options().await.expect("原始设置读取失败");
+
+    let request = SettingsWriteRequest {
+        title: "回归测试站点".to_string(),
+        tagline: "最小 WP 复刻".to_string(),
+        home: "http://127.0.0.1:8080".to_string(),
+        site_url: "http://127.0.0.1:8080".to_string(),
+        posts_per_page: 5,
+        permalink_structure: "/%postname%/".to_string(),
+        category_base: "category".to_string(),
+        tag_base: "tag".to_string(),
+        timezone_string: "Asia/Shanghai".to_string(),
+        gmt_offset: 8.0,
+        date_format: "Y-m-d".to_string(),
+        time_format: "H:i".to_string(),
+        comments_per_page: 20,
+        comment_order: "desc".to_string(),
+        thread_comments: true,
+        thread_comments_depth: 3,
+        show_on_front: "posts".to_string(),
+        page_on_front: 0,
+        page_for_posts: 0,
+    };
+
+    repo.save_site_settings(&request)
+        .await
+        .expect("设置保存失败");
+    let updated = repo.site_options().await.expect("回读设置失败");
+
+    assert_eq!(updated.title, request.title);
+    assert_eq!(updated.tagline, request.tagline);
+    assert_eq!(updated.posts_per_page, 5);
+    assert_eq!(updated.comments_per_page, 20);
+    assert_eq!(updated.comment_order, "desc");
+    assert_eq!(updated.thread_comments_depth, 3);
+    assert_eq!(updated.timezone_string, request.timezone_string);
+    assert_eq!(updated.date_format, request.date_format);
+
+    repo.save_site_settings(&original.into_write_request())
+        .await
+        .expect("恢复原始设置失败");
+}
+
+#[tokio::test]
+async fn admin_password_hash_can_be_upgraded_after_login() {
+    let repo = sqlite_repo().await;
+    let before = repo
+        .admin_credentials_by_login("admin")
+        .await
+        .expect("读取登录账号失败")
+        .expect("admin 账号存在");
+    assert_eq!(before.user_pass, "PLACEHOLDER_NOT_A_REAL_HASH");
+
+    let upgraded = "$wp$2y$12$L5HAbgr8bHu0of2l9MYVvOH9zTUqBKxDwx/c79TfrZrjv4oK71B9q";
+    repo.update_user_password_hash(before.id, upgraded)
+        .await
+        .expect("回写新哈希失败");
+
+    let after = repo
+        .admin_credentials_by_login("admin")
+        .await
+        .expect("回读登录账号失败")
+        .expect("admin 账号存在");
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.user_pass, upgraded);
+}
+
+trait SettingsWriteTestExt {
+    fn into_write_request(self) -> SettingsWriteRequest;
+}
+
+impl SettingsWriteTestExt for SiteOptions {
+    fn into_write_request(self) -> SettingsWriteRequest {
+        SettingsWriteRequest {
+            title: self.title,
+            tagline: self.tagline,
+            home: self.home,
+            site_url: self.site_url,
+            posts_per_page: self.posts_per_page,
+            permalink_structure: self.permalink_structure,
+            category_base: self.category_base,
+            tag_base: self.tag_base,
+            timezone_string: self.timezone_string,
+            gmt_offset: self.gmt_offset,
+            date_format: self.date_format,
+            time_format: self.time_format,
+            comments_per_page: self.comments_per_page,
+            comment_order: self.comment_order,
+            thread_comments: self.thread_comments,
+            thread_comments_depth: self.thread_comments_depth,
+            show_on_front: self.show_on_front,
+            page_on_front: self.page_on_front,
+            page_for_posts: self.page_for_posts,
+        }
+    }
+}

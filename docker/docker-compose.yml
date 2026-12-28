@@ -1,0 +1,21 @@
+services:
+  db:
+    image: mysql:8.4
+    container_name: wordpress-rust-db
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?set DB_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${DB_NAME:-wordpress_rust}
+      MYSQL_USER: ${DB_USER:-wp_rust}
+      MYSQL_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+    ports:
+      - "${DB_PORT:-3306}:3306"
+    volumes:
+      - wordpress-rust-db-data:/var/lib/mysql
+      - ./init:/docker-entrypoint-initdb.d:ro
+    command:
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_unicode_ci
+
+volumes:
+  wordpress-rust-db-data:

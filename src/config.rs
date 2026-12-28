@@ -1,0 +1,239 @@
+use std::env;
+use std::path::PathBuf;
+
+/// 数据库后端类型。当前只接通 SQLite 样例库；MySQL/MariaDB 连接装配契约先固定。
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum DatabaseBackend {
+    Sqlite,
+    MySql,
+    MariaDb,
+}
+
+impl DatabaseBackend {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DatabaseBackend::Sqlite => "sqlite",
+            DatabaseBackend::MySql => "mysql",
+            DatabaseBackend::MariaDb => "mariadb",
+        }
+    }
+}
+
+/// 应用配置。数据库凭据只从环境变量或本地配置读取，不写入代码仓库和日志。
+#[derive(Clone, Debug)]
+pub struct AppConfig {
+    pub backend: DatabaseBackend,
+    #[allow(dead_code)]
+    pub database_url: Option<String>,
+    #[allow(dead_code)]
+    pub db_host: Option<String>,
+    #[allow(dead_code)]
+    pub db_name: Option<String>,
+    #[allow(dead_code)]
+    pub db_user: Option<String>,
+    #[allow(dead_code)]
+    pub db_password: Option<String>,
+    pub table_prefix: String,
+    pub bind_addr: String,
+    /// 上传文件根目录，默认相对当前工作目录的 `uploads/`，对应 URL `/wp-content/uploads/`。
+    pub upload_dir: PathBuf,
+}
+
+impl AppConfig {
+    /// 从环境变量读取配置。
+    ///
+    /// 兼容来源：
+    /// - `DATABASE_URL` / `MYSQL_URL`：完整连接串；
+    /// - `DB_HOST`、`DB_NAME`、`DB_USER`、`DB_PASSWORD`：WordPress `wp-config.php` 常量对应项；
+    /// - `WP_TABLE_PREFIX`：对应 `$table_prefix`，默认 `wp_`。
+    ///
+    /// 当完整连接串缺失且主机/库名/账号/密码任一缺失时，回退到 SQLite 样例库。
+    pub fn load() -> anyhow::Result<Self> {
+        let database_url = env::var("DATABASE_URL")
+            .or_else(|_| env::var("MYSQL_URL"))
+            .ok()
+            .filter(|value| !value.is_empty());
+
+        let db_host = env::var("DB_HOST").ok().filter(|value| !value.is_empty());
+        let db_name = env::var("DB_NAME").ok().filter(|value| !value.is_empty());
+        let db_user = env::var("DB_USER").ok().filter(|value| !value.is_empty());
+        let db_password = env::var("DB_PASSWORD")
+            .ok()
+            .filter(|value| !value.is_empty());
+
+        let prefix = env::var("WP_TABLE_PREFIX")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "wp_".to_string());
+        let bind_addr = env::var("BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
+        let upload_dir = env::var("WP_UPLOAD_DIR")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("uploads"));
+
+        let backend = resolve_backend(
+            database_url.as_deref(),
+            db_host.as_deref(),
+            db_name.as_deref(),
+            db_user.as_deref(),
+            db_password.as_deref(),
+        );
+
+        Ok(Self {
+            backend,
+            database_url,
+            db_host,
+            db_name,
+            db_user,
+            db_password,
+            table_prefix: normalize_prefix(&prefix),
+            bind_addr,
+            upload_dir,
+        })
+    }
+
+    /// 拼接 WP 表名。例如前缀 `wp_` + `posts` => `wp_posts`。
+    pub fn table(&self, base: &str) -> String {
+        format!("{}{}", self.table_prefix, base)
+    }
+
+    /// 组装 MySQL/MariaDB 连接串；仅在分片配置完整时使用。
+    #[allow(dead_code)]
+    pub fn mysql_url(&self) -> Option<String> {
+        if let Some(url) = self.database_url.as_deref() {
+            return Some(url.to_string());
+        }
+
+        let host = self.db_host.as_deref()?;
+        let name = self.db_name.as_deref()?;
+        let user = self.db_user.as_deref()?;
+        let password = self.db_password.as_deref()?;
+        let host = host.strip_prefix("mysql://").unwrap_or(host);
+        let host = host.strip_prefix("mariadb://").unwrap_or(host);
+        let host = host.split(':').next().unwrap_or(host).to_string();
+        Some(format!("mysql://{user}:{password}@{host}:3306/{name}"))
+    }
+
+    /// 是否具备可直连真实 MySQL/MariaDB 的配置。
+    #[allow(dead_code)]
+    pub fn has_real_database(&self) -> bool {
+        match self.backend {
+            DatabaseBackend::Sqlite => false,
+            DatabaseBackend::MySql | DatabaseBackend::MariaDb => true,
+        }
+    }
+}
+
+fn resolve_backend(
+    database_url: Option<&str>,
+    host: Option<&str>,
+    name: Option<&str>,
+    user: Option<&str>,
+    password: Option<&str>,
+) -> DatabaseBackend {
+    if let Some(url) = database_url {
+        if url.starts_with("mysql://") || url.starts_with("mysql+") {
+            return DatabaseBackend::MySql;
+        }
+        if url.starts_with("mariadb://") || url.starts_with("mariadb+") {
+            return DatabaseBackend::MariaDb;
+        }
+        if url.starts_with("sqlite:") {
+            return DatabaseBackend::Sqlite;
+        }
+    }
+
+    // 分片配置必须四项同时存在，避免使用默认账号或半套配置直连真实库。
+    if host.is_some() && name.is_some() && user.is_some() && password.is_some() {
+        // MySQL 与 MariaDB 协议兼容；后续连接串可按后端分别组装。
+        return DatabaseBackend::MySql;
+    }
+
+    DatabaseBackend::Sqlite
+}
+
+fn normalize_prefix(prefix: &str) -> String {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() {
+        "wp_".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_table_name_with_prefix() {
+        let config = AppConfig {
+            backend: DatabaseBackend::Sqlite,
+            database_url: None,
+            db_host: None,
+            db_name: None,
+            db_user: None,
+            db_password: None,
+            table_prefix: "wp_".to_string(),
+            bind_addr: "127.0.0.1:8080".to_string(),
+            upload_dir: PathBuf::from("uploads"),
+        };
+
+        assert_eq!(config.table("posts"), "wp_posts");
+    }
+
+    #[test]
+    fn falls_back_to_sqlite_without_full_real_database_config() {
+        let backend = resolve_backend(None, Some("127.0.0.1"), None, Some("wp"), Some("secret"));
+        assert_eq!(backend, DatabaseBackend::Sqlite);
+    }
+
+    #[test]
+    fn recognizes_mysql_url() {
+        let backend = resolve_backend(
+            Some("mysql://wp:secret@127.0.0.1:3306/wordpress"),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(backend, DatabaseBackend::MySql);
+    }
+
+    #[test]
+    fn mysql_url_prefers_full_connection_string_and_accepts_host_with_port() {
+        let config = AppConfig {
+            backend: DatabaseBackend::MySql,
+            database_url: Some("mysql://wp:secret@db.example.test:3307/wordpress".to_string()),
+            db_host: Some("127.0.0.1".to_string()),
+            db_name: Some("fallback".to_string()),
+            db_user: Some("fallback".to_string()),
+            db_password: Some("fallback".to_string()),
+            table_prefix: "wp_".to_string(),
+            bind_addr: "127.0.0.1:8080".to_string(),
+            upload_dir: PathBuf::from("uploads"),
+        };
+        assert_eq!(
+            config.mysql_url(),
+            Some("mysql://wp:secret@db.example.test:3307/wordpress".to_string())
+        );
+
+        let sharded = AppConfig {
+            backend: DatabaseBackend::MySql,
+            database_url: None,
+            db_host: Some("db.example.test:3307".to_string()),
+            db_name: Some("wordpress".to_string()),
+            db_user: Some("wp".to_string()),
+            db_password: Some("secret".to_string()),
+            table_prefix: "wp_".to_string(),
+            bind_addr: "127.0.0.1:8080".to_string(),
+            upload_dir: PathBuf::from("uploads"),
+        };
+        assert_eq!(
+            sharded.mysql_url(),
+            Some("mysql://wp:secret@db.example.test:3306/wordpress".to_string())
+        );
+    }
+}
