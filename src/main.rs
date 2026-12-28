@@ -164,14 +164,25 @@ async fn admin_post_list_page(
 }
 
 async fn admin_post_new_page() -> Response {
-    Html(render_admin_post_form(None, None)).into_response()
+    Html(render_admin_post_form(None, None, None)).into_response()
 }
 
 async fn admin_post_edit_page(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     match state.repo.get_post_by_id(id).await {
         Ok(Some(post)) => {
             let terms = state.repo.terms_for_post(post.id).await.unwrap_or_default();
-            Html(render_admin_post_form(Some(&post), Some(terms))).into_response()
+            let thumbnail = state
+                .repo
+                .thumbnail_for_post(post.id)
+                .await
+                .unwrap_or_default();
+            let thumbnail_id = thumbnail.as_ref().map(|t| t.id);
+            Html(render_admin_post_form(
+                Some(&post),
+                Some(terms),
+                thumbnail_id,
+            ))
+            .into_response()
         }
         Ok(None) => not_found_html("未找到文章"),
         Err(err) => repo_error_response(err),
@@ -1214,7 +1225,11 @@ fn render_admin_post_list(post_type: &str, status: Option<&str>, posts: &[PostRo
     )
 }
 
-fn render_admin_post_form(post: Option<&PostRow>, terms: Option<Vec<TermSummary>>) -> String {
+fn render_admin_post_form(
+    post: Option<&PostRow>,
+    terms: Option<Vec<TermSummary>>,
+    thumbnail_id: Option<i64>,
+) -> String {
     let is_new = post.is_none();
     let id = post.map(|p| p.id).unwrap_or_default();
     let post_title = post.map(|p| p.title.as_str()).unwrap_or_default();
@@ -1230,6 +1245,9 @@ fn render_admin_post_form(post: Option<&PostRow>, terms: Option<Vec<TermSummary>
         .map(|term| term.id.to_string())
         .collect::<Vec<_>>()
         .join(",");
+    let thumbnail_value = thumbnail_id
+        .map(|thumb_id| thumb_id.to_string())
+        .unwrap_or_default();
 
     let action = if is_new {
         "/admin/api/posts/new"
@@ -1241,7 +1259,7 @@ fn render_admin_post_form(post: Option<&PostRow>, terms: Option<Vec<TermSummary>
 <style>body{{max-width:760px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input,textarea{{width:100%}}textarea{{min-height:160px}}button{{margin-top:16px}}</style>
 <body>
 <h1>{title}</h1>
-<p>最小后台骨架：当前仅保存标题、正文、摘要、slug、状态、类型、评论开关和关联分类标签。</p>
+<p>最小后台骨架：当前保存标题、正文、摘要、slug、状态、类型、评论开关、关联分类标签与特色封面。</p>
 <form method="post" action="{action}">
   <input type="hidden" name="id" value="{id}">
   <label>标题<input name="title" value="{post_title}"></label>
@@ -1252,6 +1270,7 @@ fn render_admin_post_form(post: Option<&PostRow>, terms: Option<Vec<TermSummary>
   <label>类型<input name="post_type" value="{post_type}"></label>
   <label>评论开关<input name="comment_status" value="{comment_status}"></label>
   <label>关联分类/标签 ID（逗号分隔）<input name="terms" value="{term_ids}"></label>
+  <label>特色封面附件 ID（填 0 表示解绑；留空表示不改动既有封面）<input name="thumbnail_id" value="{thumbnail_value}"></label>
   <button type="submit">保存</button>
 </form>
 <p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/media">媒体</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
@@ -1270,6 +1289,7 @@ fn render_admin_post_form(post: Option<&PostRow>, terms: Option<Vec<TermSummary>
         post_type = html_escape(post_type),
         comment_status = html_escape(comment_status),
         term_ids = html_escape(&term_ids),
+        thumbnail_value = html_escape(&thumbnail_value),
         publish = selected(status == "publish"),
         draft = selected(status == "draft"),
         pending = selected(status == "pending"),

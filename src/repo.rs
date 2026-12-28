@@ -223,6 +223,10 @@ pub trait Repo: Send + Sync {
     async fn delete_post_permanently(&self, post_id: i64) -> RepoResult<()>;
     async fn slug_exists(&self, post_type: &str, slug: &str, exclude_id: i64) -> RepoResult<bool>;
 
+    /// 挂接/解绑文章特色封面（`_thumbnail_id` postmeta）。
+    /// `None` 不动既有封面；`Some(0)` 解绑；`Some(n>0)` 须对应存在的 attachment 附件，否则报 InvalidInput。
+    async fn set_thumbnail(&self, post_id: i64, thumbnail_id: Option<i64>) -> RepoResult<()>;
+
     /// 对齐 WP `wp_unique_post_slug`：基础 slug 被同类型其他文章占用时，按 -2、-3 递增编号。
     /// 优先采用提交 slug，为空则按标题生成；清洗后仍为空时兜底为 `post`。
     async fn unique_post_slug(
@@ -1238,6 +1242,7 @@ impl Repo for MysqlRepo {
         }
 
         tx.commit().await?;
+        self.set_thumbnail(post_id, request.thumbnail_id).await?;
         self.recompute_term_counts().await?;
         Ok(post_id)
     }
@@ -1299,6 +1304,7 @@ impl Repo for MysqlRepo {
         }
 
         tx.commit().await?;
+        self.set_thumbnail(post_id, request.thumbnail_id).await?;
         self.recompute_term_counts().await?;
         Ok(())
     }
@@ -1363,6 +1369,57 @@ impl Repo for MysqlRepo {
         .await?;
         let n: i64 = row.try_get("n")?;
         Ok(n > 0)
+    }
+
+    async fn set_thumbnail(&self, post_id: i64, thumbnail_id: Option<i64>) -> RepoResult<()> {
+        match thumbnail_id {
+            None => Ok(()),
+            Some(id) if id <= 0 => {
+                sqlx::query(&format!(
+                    "DELETE FROM {postmeta} WHERE post_id = ? AND meta_key = '_thumbnail_id'",
+                    postmeta = self.postmeta,
+                ))
+                .bind(post_id)
+                .execute(&self.pool)
+                .await?;
+                Ok(())
+            }
+            Some(id) => {
+                if self.attachment_by_id(id).await?.is_none() {
+                    return Err(RepoError::InvalidInput("封面附件不存在".to_string()));
+                }
+                let existing = sqlx::query(&format!(
+                    "SELECT meta_id FROM {postmeta} WHERE post_id = ? AND meta_key = '_thumbnail_id' LIMIT 1",
+                    postmeta = self.postmeta,
+                ))
+                .bind(post_id)
+                .fetch_optional(&self.pool)
+                .await?;
+                match existing {
+                    Some(_) => {
+                        sqlx::query(&format!(
+                            "UPDATE {postmeta} SET meta_value = ? WHERE post_id = ? AND meta_key = '_thumbnail_id'",
+                            postmeta = self.postmeta,
+                        ))
+                        .bind(id.to_string())
+                        .bind(post_id)
+                        .execute(&self.pool)
+                        .await?;
+                    }
+                    None => {
+                        sqlx::query(&format!(
+                            "INSERT INTO {postmeta} (post_id, meta_key, meta_value) VALUES (?, '_thumbnail_id', ?)",
+                            postmeta = self.postmeta,
+                        ))
+                        .bind(post_id)
+                        .bind(id.to_string())
+                        .execute(&self.pool)
+                        .await?;
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
     async fn terms_for_post(&self, post_id: i64) -> RepoResult<Vec<TermSummary>> {
@@ -2069,6 +2126,7 @@ impl Repo for SqliteRepo {
         }
 
         tx.commit().await?;
+        self.set_thumbnail(post_id, request.thumbnail_id).await?;
         self.recompute_term_counts().await?;
         Ok(post_id)
     }
@@ -2128,6 +2186,7 @@ impl Repo for SqliteRepo {
         }
 
         tx.commit().await?;
+        self.set_thumbnail(post_id, request.thumbnail_id).await?;
         self.recompute_term_counts().await?;
         Ok(())
     }
@@ -2192,6 +2251,57 @@ impl Repo for SqliteRepo {
         .await?;
         let n: i64 = row.try_get("n")?;
         Ok(n > 0)
+    }
+
+    async fn set_thumbnail(&self, post_id: i64, thumbnail_id: Option<i64>) -> RepoResult<()> {
+        match thumbnail_id {
+            None => Ok(()),
+            Some(id) if id <= 0 => {
+                sqlx::query(&format!(
+                    "DELETE FROM {postmeta} WHERE post_id = ? AND meta_key = '_thumbnail_id'",
+                    postmeta = self.postmeta,
+                ))
+                .bind(post_id)
+                .execute(&self.pool)
+                .await?;
+                Ok(())
+            }
+            Some(id) => {
+                if self.attachment_by_id(id).await?.is_none() {
+                    return Err(RepoError::InvalidInput("封面附件不存在".to_string()));
+                }
+                let existing = sqlx::query(&format!(
+                    "SELECT meta_id FROM {postmeta} WHERE post_id = ? AND meta_key = '_thumbnail_id' LIMIT 1",
+                    postmeta = self.postmeta,
+                ))
+                .bind(post_id)
+                .fetch_optional(&self.pool)
+                .await?;
+                match existing {
+                    Some(_) => {
+                        sqlx::query(&format!(
+                            "UPDATE {postmeta} SET meta_value = ? WHERE post_id = ? AND meta_key = '_thumbnail_id'",
+                            postmeta = self.postmeta,
+                        ))
+                        .bind(id.to_string())
+                        .bind(post_id)
+                        .execute(&self.pool)
+                        .await?;
+                    }
+                    None => {
+                        sqlx::query(&format!(
+                            "INSERT INTO {postmeta} (post_id, meta_key, meta_value) VALUES (?, '_thumbnail_id', ?)",
+                            postmeta = self.postmeta,
+                        ))
+                        .bind(post_id)
+                        .bind(id.to_string())
+                        .execute(&self.pool)
+                        .await?;
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
     async fn post_distribution(&self) -> RepoResult<Vec<(String, i64)>> {

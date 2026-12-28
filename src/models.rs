@@ -209,6 +209,10 @@ pub struct PostWriteRequest {
     pub comment_status: String,
     #[serde(default)]
     pub terms: Vec<i64>,
+    /// 特色封面附件 ID。`None` 表示未提交该字段（更新时保留既有封面）；
+    /// `Some(0)` 表示解绑封面；`Some(n>0)` 挂到对应附件（须为 attachment 类型）。
+    #[serde(default)]
+    pub thumbnail_id: Option<i64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

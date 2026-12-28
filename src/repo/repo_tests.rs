@@ -453,6 +453,7 @@ async fn post_can_be_trashed_and_deleted_permanently() {
         author_id: Some(1),
         comment_status: "open".to_string(),
         terms: vec![],
+        thumbnail_id: None,
     };
     let id = repo.upsert_post(&req).await.expect("临时文章新建失败");
 
@@ -506,6 +507,7 @@ async fn post_slug_gets_unique_suffix_on_conflict() {
         author_id: Some(1),
         comment_status: "open".to_string(),
         terms: vec![],
+        thumbnail_id: None,
     };
 
     let id_a = repo
@@ -546,6 +548,7 @@ async fn post_slug_gets_unique_suffix_on_conflict() {
         author_id: Some(1),
         comment_status: "open".to_string(),
         terms: vec![],
+        thumbnail_id: None,
     };
     let id_empty = repo.upsert_post(&empty).await.expect("空 slug 新建失败");
     let slug_empty = repo.get_post_by_id(id_empty).await.unwrap().unwrap().slug;
@@ -561,6 +564,78 @@ async fn post_slug_gets_unique_suffix_on_conflict() {
             .await
             .expect("临时文章清理失败");
     }
+}
+
+#[tokio::test]
+async fn post_thumbnail_can_be_attached_replaced_unbound_and_rejected() {
+    let repo = sqlite_repo().await;
+
+    let make = |thumbnail_id: Option<i64>| PostWriteRequest {
+        title: "封面临时文章".to_string(),
+        content: "正文".to_string(),
+        excerpt: String::new(),
+        slug: "reg-thumbnail-post".to_string(),
+        status: "draft".to_string(),
+        post_type: "post".to_string(),
+        author_id: Some(1),
+        comment_status: "open".to_string(),
+        terms: vec![],
+        thumbnail_id,
+    };
+
+    // 新建文章挂封面到样例附件 6。
+    let id = repo
+        .upsert_post(&make(Some(6)))
+        .await
+        .expect("挂封面新建失败");
+    let thumb = repo.thumbnail_for_post(id).await.expect("封面读取失败");
+    assert_eq!(thumb.expect("应挂有封面").id, 6);
+
+    // 新增一个附件，更新文章把封面换到新附件。
+    let new_attachment = repo
+        .create_attachment(&AttachmentWriteRequest {
+            author_id: 1,
+            title: "封面替代附件".to_string(),
+            slug: "thumbnail-alt".to_string(),
+            mime_type: "image/png".to_string(),
+            parent_id: 0,
+            file_path: "2026/12/thumbnail-alt.png".to_string(),
+            alt: "替代封面".to_string(),
+            metadata_json: "{}".to_string(),
+        })
+        .await
+        .expect("新增附件失败");
+    repo.update_post(id, &make(Some(new_attachment)))
+        .await
+        .expect("换封面更新失败");
+    let thumb = repo.thumbnail_for_post(id).await.expect("换封面后读取失败");
+    assert_eq!(thumb.expect("换封面后应仍有封面").id, new_attachment);
+
+    // None 表示未提交该字段：更新后既有封面保留不变。
+    repo.update_post(id, &make(None))
+        .await
+        .expect("保留封面更新失败");
+    let thumb = repo.thumbnail_for_post(id).await.expect("保留封面读取失败");
+    assert_eq!(thumb.expect("未提交封面应保留既有封面").id, new_attachment);
+
+    // Some(0) 表示解绑封面。
+    repo.update_post(id, &make(Some(0)))
+        .await
+        .expect("解绑封面失败");
+    let thumb = repo.thumbnail_for_post(id).await.expect("解绑后读取失败");
+    assert!(thumb.is_none(), "解绑后应无封面");
+
+    // 不存在的附件 ID 应被判为无效输入。
+    let bad = make(Some(999_999));
+    assert!(
+        repo.update_post(id, &bad).await.is_err(),
+        "非法附件 ID 应报错"
+    );
+
+    // 清理临时文章，避免污染临时库上的其他断言。
+    repo.delete_post_permanently(id)
+        .await
+        .expect("临时文章清理失败");
 }
 
 trait SettingsWriteTestExt {
