@@ -102,6 +102,51 @@ async fn detail_returns_published_post_with_terms_comments_and_thumbnail() {
 }
 
 #[tokio::test]
+async fn created_comment_appears_in_approved_list_and_updates_count() {
+    let repo = sqlite_repo().await;
+    let post = repo
+        .get_post_by_slug("hello-wordpress-rust")
+        .await
+        .expect("文章详情查询失败")
+        .expect("首篇文章应存在");
+    let before = repo
+        .comments_for_post(post.id, "asc", 50)
+        .await
+        .expect("评论读取失败");
+    let before_count = post.comment_count;
+
+    let comment_id = repo
+        .create_comment(&CommentWriteRequest {
+            post_id: post.id,
+            author: " 访客用户 ".to_string(),
+            content: "一条测试留言".to_string(),
+        })
+        .await
+        .expect("评论新建失败");
+    assert!(comment_id > 0);
+
+    let after = repo
+        .comments_for_post(post.id, "asc", 50)
+        .await
+        .expect("回读评论失败");
+    assert_eq!(after.len(), before.len() + 1);
+    let created = after
+        .iter()
+        .find(|c| c.id == comment_id)
+        .expect("新评论应在已审列表");
+    assert_eq!(created.author, "访客用户");
+    assert_eq!(created.content, "一条测试留言");
+    assert_eq!(created.approved, "1");
+
+    let updated = repo
+        .get_post_by_id(post.id)
+        .await
+        .expect("文章回读失败")
+        .expect("文章应存在");
+    assert_eq!(updated.comment_count, before_count + 1);
+}
+
+#[tokio::test]
 async fn attachment_can_be_created_and_listed_with_metadata() {
     let repo = sqlite_repo().await;
     let before = repo.list_attachments().await.expect("媒体列表读取失败");

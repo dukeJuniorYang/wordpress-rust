@@ -9,8 +9,8 @@ use crate::config::AppConfig;
 use crate::error::{RepoError, RepoResult};
 use crate::models::{
     AdminCredential, AttachmentRecord, AttachmentSummary, AttachmentWriteRequest, Author,
-    CommentRow, PostRow, PostWriteRequest, SettingsWriteRequest, SiteOptions, TermSummary,
-    TermWriteRequest,
+    CommentRow, CommentWriteRequest, PostRow, PostWriteRequest, SettingsWriteRequest, SiteOptions,
+    TermSummary, TermWriteRequest,
 };
 use crate::seed::load_seed;
 
@@ -239,6 +239,7 @@ pub trait Repo: Send + Sync {
         order: &str,
         limit: i64,
     ) -> RepoResult<Vec<CommentRow>>;
+    async fn create_comment(&self, request: &CommentWriteRequest) -> RepoResult<i64>;
     async fn attachment_by_id(&self, attachment_id: i64) -> RepoResult<Option<AttachmentSummary>>;
     async fn thumbnail_for_post(&self, post_id: i64) -> RepoResult<Option<AttachmentSummary>>;
     async fn list_attachments(&self) -> RepoResult<Vec<AttachmentRecord>>;
@@ -1374,6 +1375,43 @@ impl Repo for MysqlRepo {
         Ok(comments)
     }
 
+    async fn create_comment(&self, request: &CommentWriteRequest) -> RepoResult<i64> {
+        let now = chrono_now_string();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&format!(
+            r#"
+            INSERT INTO {comments} (
+                comment_post_ID, comment_author, comment_date, comment_date_gmt,
+                comment_content, comment_approved, comment_type, comment_parent, user_id
+            ) VALUES (?, ?, ?, ?, ?, '1', 'comment', 0, 0)
+            "#,
+            comments = self.comments,
+        ))
+        .bind(request.post_id)
+        .bind(request.author.trim())
+        .bind(&now)
+        .bind(&now)
+        .bind(&request.content)
+        .execute(&mut *tx)
+        .await?;
+
+        let id_row = sqlx::query("SELECT CAST(LAST_INSERT_ID() AS SIGNED) AS id")
+            .fetch_one(&mut *tx)
+            .await?;
+        let comment_id: i64 = id_row.try_get("id")?;
+
+        sqlx::query(&format!(
+            "UPDATE {posts} SET comment_count = comment_count + 1 WHERE ID = ?",
+            posts = self.posts,
+        ))
+        .bind(request.post_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(comment_id)
+    }
+
     async fn attachment_by_id(&self, attachment_id: i64) -> RepoResult<Option<AttachmentSummary>> {
         let row = sqlx::query(&format!(
             r#"
@@ -2351,6 +2389,43 @@ impl Repo for SqliteRepo {
         .fetch_all(&self.pool)
         .await?;
         Ok(comments)
+    }
+
+    async fn create_comment(&self, request: &CommentWriteRequest) -> RepoResult<i64> {
+        let now = chrono_now_string();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&format!(
+            r#"
+            INSERT INTO {comments} (
+                comment_post_ID, comment_author, comment_date, comment_date_gmt,
+                comment_content, comment_approved, comment_type, comment_parent, user_id
+            ) VALUES (?, ?, ?, ?, ?, '1', 'comment', 0, 0)
+            "#,
+            comments = self.comments,
+        ))
+        .bind(request.post_id)
+        .bind(request.author.trim())
+        .bind(&now)
+        .bind(&now)
+        .bind(&request.content)
+        .execute(&mut *tx)
+        .await?;
+
+        let id = sqlx::query("SELECT last_insert_rowid() AS id")
+            .fetch_one(&mut *tx)
+            .await?;
+        let comment_id: i64 = id.try_get("id")?;
+
+        sqlx::query(&format!(
+            "UPDATE {posts} SET comment_count = comment_count + 1 WHERE ID = ?",
+            posts = self.posts,
+        ))
+        .bind(request.post_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(comment_id)
     }
 
     async fn list_attachments(&self) -> RepoResult<Vec<AttachmentRecord>> {

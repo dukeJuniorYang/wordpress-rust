@@ -7,7 +7,7 @@ use wordpress_rust::{
 use auth::AdminAuth;
 use axum::{
     Router,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, Form, Path, Query, State},
     http::StatusCode,
     middleware::from_fn_with_state,
     response::{Html, IntoResponse, Json, Redirect, Response},
@@ -15,10 +15,11 @@ use axum::{
 };
 use config::{AppConfig, DatabaseBackend};
 use models::{
-    PostDetail, PostListItem, PostRow, PostWriteRequest, SettingsWriteRequest, SiteOptions,
-    TermSummary, TermWriteRequest,
+    CommentWriteRequest, PostDetail, PostListItem, PostRow, PostWriteRequest, SettingsWriteRequest,
+    SiteOptions, TermSummary, TermWriteRequest,
 };
 use repo::{MysqlRepo, Repo, SqliteRepo};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use state::AppState;
@@ -81,6 +82,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/posts", get(api_post_list))
         .route("/api/posts/{slug}", get(api_post_detail))
         .route("/posts/{slug}", get(article_detail_page))
+        .route("/posts/{slug}/comments", post(comment_submit))
         .route("/category/{slug}", get(category_page))
         .route("/tag/{slug}", get(tag_page))
         .route("/api/category/{slug}", get(api_category))
@@ -432,6 +434,48 @@ async fn article_detail_page(State(state): State<AppState>, Path(slug): Path<Str
     match build_detail(&state, &slug).await {
         Ok((options, Some(detail))) => Html(render_detail(&options, &detail)).into_response(),
         Ok((_, None)) => not_found_html("未找到文章"),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+/// 前台访客评论提交：校验文章存在且开放评论后落库，303 回详情页。
+async fn comment_submit(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let post = match state.repo.get_post_by_slug(&slug).await {
+        Ok(Some(post)) => post,
+        Ok(None) => return not_found_html("未找到文章"),
+        Err(err) => return repo_error_response(err),
+    };
+    if post.comment_status != "open" {
+        return (StatusCode::FORBIDDEN, Html("<p>评论已关闭。</p>")).into_response();
+    }
+
+    let author = form
+        .get("author")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    let content = form
+        .get("content")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    if author.is_empty() || content.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Html("<p>姓名和评论内容不能为空。</p>"),
+        )
+            .into_response();
+    }
+
+    let request = CommentWriteRequest {
+        post_id: post.id,
+        author,
+        content,
+    };
+    match state.repo.create_comment(&request).await {
+        Ok(_) => Redirect::to(&format!("/posts/{}", slug)).into_response(),
         Err(err) => repo_error_response(err),
     }
 }
@@ -877,20 +921,34 @@ fn render_detail(options: &SiteOptions, detail: &PostDetail) -> String {
         .comments
         .iter()
         .map(|comment| {
+            let formatted = date_fmt::format_datetime(
+                &comment.date,
+                &options.date_format,
+                &options.time_format,
+            );
             format!(
                 r#"<li><strong>{}</strong> · {}<p>{}</p></li>"#,
                 html_escape(&comment.author),
-                html_escape(&comment.date),
+                html_escape(&formatted),
                 html_escape(&comment.content)
             )
         })
         .collect();
 
     let comments_block = if detail.comment_status == "open" {
+        let form = format!(
+            r#"<form method="post" action="/posts/{slug}/comments" class="comment-form">
+  <label>姓名 <input name="author" required maxlength="60"></label>
+  <label>评论 <textarea name="content" required rows="4"></textarea></label>
+  <button type="submit">提交评论</button>
+</form>"#,
+            slug = html_escape(&detail.slug)
+        );
         format!(
-            "<h3>评论（{}）</h3><ul>{}</ul>",
+            "<h3>评论（{}）</h3><ul>{}</ul>{}",
             comments.len(),
-            comments.join("")
+            comments.join(""),
+            form
         )
     } else {
         "<p>评论已关闭。</p>".to_string()
@@ -906,6 +964,10 @@ fn render_detail(options: &SiteOptions, detail: &PostDetail) -> String {
     body {{ max-width: 760px; margin: 40px auto; padding: 0 16px; font-family: system-ui, sans-serif; }}
     .meta {{ color: #666; font-size: 14px; }}
     .terms a {{ margin-right: 8px; }}
+    .comment-form {{ margin-top: 20px; }}
+    .comment-form label {{ display: block; margin: 10px 0; }}
+    .comment-form input, .comment-form textarea {{ width: 100%; }}
+    .comment-form button {{ margin-top: 8px; }}
   </style>
 </head>
 <body>

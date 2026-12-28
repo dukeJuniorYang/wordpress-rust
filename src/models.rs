@@ -260,3 +260,11 @@ pub struct PostDetail {
     pub thumbnail: Option<AttachmentSummary>,
     pub url: String,
 }
+
+/// 前台访客评论提交（最小字段；邮箱、网址、父级回复本期留空）。
+#[derive(Clone, Debug, Deserialize)]
+pub struct CommentWriteRequest {
+    pub post_id: i64,
+    pub author: String,
+    pub content: String,
+}
