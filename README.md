@@ -35,7 +35,7 @@
 
 ### 媒体
 
-- 媒体库列表、上传（HTML 表单与 JSON API）、静态文件访问
+- 媒体库列表、上传（HTML 表单与 JSON API）、关键词筛选（标题 / slug / 文件名模糊匹配）、附件删除、静态文件访问
 - 支持 PNG / JPEG / GIF / WebP，单文件 ≤10 MB，单边像素 ≤12000；按实际内容识别 MIME；按 `YYYY/MM` 存储，同名自动加后缀
 - 大于 150px 生成 thumbnail 缩略图；写 `attachment` 记录与 `_wp_attached_file` / `_wp_attachment_image_alt` / `_wp_attachment_metadata`
 - 静态路径拒绝 `..`、绝对路径、盘符与反斜杠等路径穿越
@@ -45,7 +45,7 @@
 - 评论：后台审核列表与批准/驳回、嵌套回复、评论分页、邮件通知、pingback / trackback、评论编辑删除、密码保护文章校验
 - 文章：快速编辑、历史版本、封面媒体选择器弹窗（附件挑选与预览）、私密 / 定时 / 密码保护文章放行；回收站“恢复”（untrash）
 - 分类标签：层级树展示、默认分类删除保护、`term_group` 别名、批量编辑
-- 媒体：附件删除 / 编辑 / 搜索筛选 / 分页、medium / large 多尺寸、裁剪、EXIF 旋转、非图片文档、`post_parent` 挂文章、媒体设置页
+- 媒体：附件编辑 / 分页、medium / large 多尺寸、裁剪、EXIF 旋转、非图片文档、`post_parent` 挂文章、媒体设置页；删除附件时不清理 uploads 物理文件与文章封面引用
 - 用户与权限：新增 / 编辑用户、角色能力矩阵、记住我、找回密码、验证码、Secure Cookie、注册
 - 其他：页面层级与 `menu_order` 排序、静态首页分发、日期结构 / 自定义固定链接、HTML 分页链接、日期时间本地化渲染、页面后台编辑、菜单管理、多站点表、第三方插件表
 
@@ -126,7 +126,7 @@ cargo run
 cargo test
 ```
 
-仓库层、鉴权哈希、媒体存储、评论新建与计数、回收站/永久删除、slug 唯一性编号、特色封面挂接解绑等单元测试共 41 项，默认在每用例独立的临时 SQLite 库上运行；`tests/` 为跨模块集成测试骨架（纯函数与模型映射），不依赖真实库。
+仓库层、鉴权哈希、媒体存储、评论新建与计数、回收站/永久删除、slug 唯一性编号、特色封面挂接解绑、附件删除与关键词筛选等单元测试共 43 项，默认在每用例独立的临时 SQLite 库上运行；`tests/` 为跨模块集成测试骨架（纯函数与模型映射），不依赖真实库。
 
 真实库 HTTP 回归脚本位于 `scripts/`，需先启动数据库容器并带真实库环境变量启动服务：
 
@@ -136,6 +136,7 @@ cargo test
 - `scripts/Invoke-PostTrashAcceptance.ps1`：新建文章 → 移入回收站 → 永久删除，核验 trash 状态、文章行/元数据/关系清理、后台列表移除，不存在文章 404，验收后清理回退基线。
 - `scripts/Invoke-SlugUniqueAcceptance.ps1`：新建两篇同 slug 文章，核验第二篇按 WP 口径追加 `-2` 编号，验收后清理临时文章并回退基线。
 - `scripts/Invoke-ThumbnailAcceptance.ps1`：新建文章挂封面到基线附件、解绑、非法附件 ID 400，核验 `_thumbnail_id` 落库与清除，验收后清理并回退基线。
+- `scripts/Invoke-MediaDeleteAcceptance.ps1`：关键词筛选命中/不命中、上传临时附件后删除，核验列表移除、postmeta 与 posts 行清除、重复删除与不存在 ID 404，验收后清理物理文件并回退基线。
 
 ## 文档索引
 

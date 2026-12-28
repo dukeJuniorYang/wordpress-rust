@@ -156,7 +156,7 @@ async fn created_comment_appears_in_approved_list_and_updates_count() {
 #[tokio::test]
 async fn attachment_can_be_created_and_listed_with_metadata() {
     let repo = sqlite_repo().await;
-    let before = repo.list_attachments().await.expect("媒体列表读取失败");
+    let before = repo.list_attachments(None).await.expect("媒体列表读取失败");
     assert_eq!(before.len(), 1, "样例库应只有 1 条附件记录");
     assert_eq!(before[0].id, 6);
     assert_eq!(before[0].file_path, "2026/01/cover-image.png");
@@ -178,7 +178,7 @@ async fn attachment_can_be_created_and_listed_with_metadata() {
         .expect("新增附件记录失败");
     assert!(new_id > 6);
 
-    let after = repo.list_attachments().await.expect("媒体列表读取失败");
+    let after = repo.list_attachments(None).await.expect("媒体列表读取失败");
     assert_eq!(after.len(), 2);
     let row = after
         .iter()
@@ -199,6 +199,106 @@ async fn attachment_can_be_created_and_listed_with_metadata() {
         .expect("新增附件应可按 ID 读取");
     assert_eq!(summary.file_path, "2026/12/upload-test.png");
     assert_eq!(summary.alt, "替代文本");
+}
+
+#[tokio::test]
+async fn attachment_list_filter_matches_title_slug_and_file() {
+    let repo = sqlite_repo().await;
+    let created = repo
+        .create_attachment(&AttachmentWriteRequest {
+            author_id: 1,
+            title: "封面样张".to_string(),
+            slug: "cover-sample".to_string(),
+            mime_type: "image/png".to_string(),
+            parent_id: 0,
+            file_path: "2026/12/cover-sample.png".to_string(),
+            alt: "样张替代".to_string(),
+            metadata_json: String::new(),
+        })
+        .await
+        .expect("新增附件记录失败");
+
+    let by_title = repo
+        .list_attachments(Some("样张"))
+        .await
+        .expect("标题筛选失败");
+    assert!(
+        by_title.iter().any(|r| r.id == created),
+        "标题关键词应命中新增附件"
+    );
+
+    let by_slug = repo
+        .list_attachments(Some("cover-sample"))
+        .await
+        .expect("slug 筛选失败");
+    assert!(
+        by_slug.iter().any(|r| r.id == created),
+        "slug 关键词应命中新增附件"
+    );
+
+    let by_file = repo
+        .list_attachments(Some("cover-sample.png"))
+        .await
+        .expect("文件名筛选失败");
+    assert!(
+        by_file.iter().any(|r| r.id == created),
+        "文件名关键词应命中新增附件"
+    );
+
+    let miss = repo
+        .list_attachments(Some("不存在的关键词xyz"))
+        .await
+        .expect("筛选失败");
+    assert!(
+        !miss.iter().any(|r| r.id == created),
+        "不匹配关键词不应返回新增附件"
+    );
+}
+
+#[tokio::test]
+async fn attachment_delete_removes_record_and_meta_and_404s_missing() {
+    let repo = sqlite_repo().await;
+    let created = repo
+        .create_attachment(&AttachmentWriteRequest {
+            author_id: 1,
+            title: "待删除附件".to_string(),
+            slug: "to-delete".to_string(),
+            mime_type: "image/jpeg".to_string(),
+            parent_id: 0,
+            file_path: "2026/12/to-delete.jpg".to_string(),
+            alt: "删除前替代".to_string(),
+            metadata_json: String::new(),
+        })
+        .await
+        .expect("新增附件记录失败");
+
+    repo.delete_attachment(created).await.expect("删除附件失败");
+
+    let list = repo.list_attachments(None).await.expect("读取列表失败");
+    assert!(
+        !list.iter().any(|r| r.id == created),
+        "删除后列表不应再含该附件"
+    );
+    assert!(
+        repo.attachment_by_id(created)
+            .await
+            .expect("回读失败")
+            .is_none(),
+        "删除后按 ID 查询应为空"
+    );
+
+    let again = repo.delete_attachment(created).await;
+    assert!(
+        matches!(again, Err(RepoError::NotFound(_))),
+        "重复删除已不存在附件应返回 NotFound"
+    );
+    assert!(
+        matches!(
+            repo.delete_attachment(i64::MAX).await,
+            Err(RepoError::NotFound(_))
+        ),
+        "不存在的附件 ID 应返回 NotFound"
+    );
 }
 
 #[tokio::test]

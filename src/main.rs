@@ -71,6 +71,10 @@ async fn main() -> anyhow::Result<()> {
         )
         .route("/admin/api/media", get(media::api_admin_media_list))
         .route(
+            "/admin/api/media/{id}/delete",
+            post(media::api_admin_media_delete),
+        )
+        .route(
             "/admin/api/media/upload",
             post(media::api_admin_media_upload).layer(DefaultBodyLimit::max(
                 media::MAX_UPLOAD_BYTES + 2 * 1024 * 1024,

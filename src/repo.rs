@@ -281,8 +281,11 @@ pub trait Repo: Send + Sync {
     async fn create_comment(&self, request: &CommentWriteRequest) -> RepoResult<i64>;
     async fn attachment_by_id(&self, attachment_id: i64) -> RepoResult<Option<AttachmentSummary>>;
     async fn thumbnail_for_post(&self, post_id: i64) -> RepoResult<Option<AttachmentSummary>>;
-    async fn list_attachments(&self) -> RepoResult<Vec<AttachmentRecord>>;
+    /// 媒体列表；`query` 为 Some 时按标题、slug、文件名做模糊匹配。
+    async fn list_attachments(&self, query: Option<&str>) -> RepoResult<Vec<AttachmentRecord>>;
     async fn create_attachment(&self, request: &AttachmentWriteRequest) -> RepoResult<i64>;
+    /// 删除附件记录及其 postmeta；不存在返回 NotFound。不级联清理物理文件与文章封面引用。
+    async fn delete_attachment(&self, attachment_id: i64) -> RepoResult<()>;
 }
 
 #[allow(dead_code)]
@@ -1631,8 +1634,17 @@ impl Repo for MysqlRepo {
         self.attachment_by_id(thumbnail_id).await
     }
 
-    async fn list_attachments(&self) -> RepoResult<Vec<AttachmentRecord>> {
-        let rows = sqlx::query_as::<_, AttachmentRecord>(&format!(
+    async fn list_attachments(&self, query: Option<&str>) -> RepoResult<Vec<AttachmentRecord>> {
+        let like = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(|q| format!("%{q}%"));
+        let where_clause = if like.is_some() {
+            "WHERE p.post_type = 'attachment' AND (p.post_title LIKE ? OR p.post_name LIKE ? OR COALESCE(att.meta_value, '') LIKE ?)"
+        } else {
+            "WHERE p.post_type = 'attachment'"
+        };
+        let sql = format!(
             r#"
             SELECT CAST(p.ID AS SIGNED) AS id, p.post_title AS title, p.post_name AS slug,
                    p.post_mime_type AS mime_type, CAST(p.post_parent AS SIGNED) AS parent_id,
@@ -1644,15 +1656,42 @@ impl Repo for MysqlRepo {
             LEFT JOIN {postmeta} att ON att.post_id = p.ID AND att.meta_key = '_wp_attached_file'
             LEFT JOIN {postmeta} alt ON alt.post_id = p.ID AND alt.meta_key = '_wp_attachment_image_alt'
             LEFT JOIN {postmeta} meta ON meta.post_id = p.ID AND meta.meta_key = '_wp_attachment_metadata'
-            WHERE p.post_type = 'attachment'
+            {where_clause}
             ORDER BY p.post_date DESC, p.ID DESC
             "#,
             posts = self.posts,
             postmeta = self.postmeta,
-        ))
-        .fetch_all(&self.pool)
-        .await?;
+            where_clause = where_clause,
+        );
+        let mut sql_query = sqlx::query_as::<_, AttachmentRecord>(&sql);
+        if let Some(like) = &like {
+            sql_query = sql_query.bind(like).bind(like).bind(like);
+        }
+        let rows = sql_query.fetch_all(&self.pool).await?;
         Ok(rows)
+    }
+
+    async fn delete_attachment(&self, attachment_id: i64) -> RepoResult<()> {
+        if self.attachment_by_id(attachment_id).await?.is_none() {
+            return Err(RepoError::NotFound("未找到附件".to_string()));
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&format!(
+            "DELETE FROM {postmeta} WHERE post_id = ?",
+            postmeta = self.postmeta,
+        ))
+        .bind(attachment_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(&format!(
+            "DELETE FROM {posts} WHERE ID = ? AND post_type = 'attachment'",
+            posts = self.posts,
+        ))
+        .bind(attachment_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn create_attachment(&self, request: &AttachmentWriteRequest) -> RepoResult<i64> {
@@ -2712,8 +2751,17 @@ impl Repo for SqliteRepo {
         Ok(comment_id)
     }
 
-    async fn list_attachments(&self) -> RepoResult<Vec<AttachmentRecord>> {
-        let rows = sqlx::query_as::<_, AttachmentRecord>(&format!(
+    async fn list_attachments(&self, query: Option<&str>) -> RepoResult<Vec<AttachmentRecord>> {
+        let like = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(|q| format!("%{q}%"));
+        let where_clause = if like.is_some() {
+            "WHERE p.post_type = 'attachment' AND (p.post_title LIKE ? OR p.post_name LIKE ? OR COALESCE(att.meta_value, '') LIKE ?)"
+        } else {
+            "WHERE p.post_type = 'attachment'"
+        };
+        let sql = format!(
             r#"
             SELECT CAST(p.ID AS SIGNED) AS id, p.post_title AS title, p.post_name AS slug,
                    p.post_mime_type AS mime_type, CAST(p.post_parent AS SIGNED) AS parent_id,
@@ -2725,15 +2773,42 @@ impl Repo for SqliteRepo {
             LEFT JOIN {postmeta} att ON att.post_id = p.ID AND att.meta_key = '_wp_attached_file'
             LEFT JOIN {postmeta} alt ON alt.post_id = p.ID AND alt.meta_key = '_wp_attachment_image_alt'
             LEFT JOIN {postmeta} meta ON meta.post_id = p.ID AND meta.meta_key = '_wp_attachment_metadata'
-            WHERE p.post_type = 'attachment'
+            {where_clause}
             ORDER BY p.post_date DESC, p.ID DESC
             "#,
             posts = self.posts,
             postmeta = self.postmeta,
-        ))
-        .fetch_all(&self.pool)
-        .await?;
+            where_clause = where_clause,
+        );
+        let mut sql_query = sqlx::query_as::<_, AttachmentRecord>(&sql);
+        if let Some(like) = &like {
+            sql_query = sql_query.bind(like).bind(like).bind(like);
+        }
+        let rows = sql_query.fetch_all(&self.pool).await?;
         Ok(rows)
+    }
+
+    async fn delete_attachment(&self, attachment_id: i64) -> RepoResult<()> {
+        if self.attachment_by_id(attachment_id).await?.is_none() {
+            return Err(RepoError::NotFound("未找到附件".to_string()));
+        }
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&format!(
+            "DELETE FROM {postmeta} WHERE post_id = ?",
+            postmeta = self.postmeta,
+        ))
+        .bind(attachment_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(&format!(
+            "DELETE FROM {posts} WHERE ID = ? AND post_type = 'attachment'",
+            posts = self.posts,
+        ))
+        .bind(attachment_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn create_attachment(&self, request: &AttachmentWriteRequest) -> RepoResult<i64> {

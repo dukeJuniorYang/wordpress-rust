@@ -1,6 +1,6 @@
 use axum::{
     Extension, Json,
-    extract::{Multipart, Path, State},
+    extract::{Multipart, Path, Query, State},
     http::{StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
@@ -8,12 +8,18 @@ use image::{DynamicImage, ImageFormat};
 use std::collections::BTreeMap;
 use std::path::{Path as FsPath, PathBuf};
 
+use crate::error::RepoError;
 use crate::models::{
     AdminUser, AttachmentImageSize, AttachmentMetadata, AttachmentRecord, AttachmentWriteRequest,
     MediaItem,
 };
 use crate::state::AppState;
 use crate::util::html_escape;
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct MediaQuery {
+    q: Option<String>,
+}
 
 pub const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 const THUMBNAIL_MAX: u32 = 150;
@@ -414,17 +420,21 @@ async fn process_upload(
     }
 }
 
-pub async fn admin_media_page(State(state): State<AppState>) -> Response {
-    match state.repo.list_attachments().await {
+pub async fn admin_media_page(
+    State(state): State<AppState>,
+    Query(query): Query<MediaQuery>,
+) -> Response {
+    let keyword = query.q.as_deref();
+    match state.repo.list_attachments(keyword).await {
         Ok(records) => {
             let items: Vec<MediaItem> = records.iter().map(media_item_from_record).collect();
-            Html(render_media_page(&items, None)).into_response()
+            Html(render_media_page(&items, None, keyword)).into_response()
         }
         Err(err) => {
             eprintln!("读取媒体库失败：{err:#}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Html(render_media_page(&[], Some("读取媒体库失败"))),
+                Html(render_media_page(&[], Some("读取媒体库失败"), keyword)),
             )
                 .into_response()
         }
@@ -442,8 +452,11 @@ pub async fn admin_media_upload(
     }
 }
 
-pub async fn api_admin_media_list(State(state): State<AppState>) -> Response {
-    match state.repo.list_attachments().await {
+pub async fn api_admin_media_list(
+    State(state): State<AppState>,
+    Query(query): Query<MediaQuery>,
+) -> Response {
+    match state.repo.list_attachments(query.q.as_deref()).await {
         Ok(records) => {
             let items: Vec<MediaItem> = records.iter().map(media_item_from_record).collect();
             Json(serde_json::json!({ "count": items.len(), "items": items })).into_response()
@@ -453,6 +466,33 @@ pub async fn api_admin_media_list(State(state): State<AppState>) -> Response {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": "服务器读取媒体数据失败" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+pub async fn api_admin_media_delete(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    match state.repo.delete_attachment(id).await {
+        Ok(()) => Json(serde_json::json!({ "id": id, "status": "deleted" })).into_response(),
+        Err(RepoError::NotFound(message)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response(),
+        Err(RepoError::InvalidInput(message)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response(),
+        Err(RepoError::Internal(err)) => {
+            eprintln!("删除附件失败：{err:#}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "服务器处理附件失败" })),
             )
                 .into_response()
         }
@@ -522,7 +562,7 @@ fn format_file_size(size: Option<u64>) -> String {
     }
 }
 
-fn render_media_page(items: &[MediaItem], error: Option<&str>) -> String {
+fn render_media_page(items: &[MediaItem], error: Option<&str>, keyword: Option<&str>) -> String {
     let error_html = match error {
         Some(message) => format!(
             "<p class=\"error\" style=\"color:#b00\">{}</p>",
@@ -530,6 +570,7 @@ fn render_media_page(items: &[MediaItem], error: Option<&str>) -> String {
         ),
         None => String::new(),
     };
+    let keyword_escaped = html_escape(keyword.unwrap_or(""));
 
     let rows: Vec<String> = items
         .iter()
@@ -558,6 +599,11 @@ fn render_media_page(items: &[MediaItem], error: Option<&str>) -> String {
                 ),
                 _ => String::new(),
             };
+            let action = format!(
+                r#"<form method="post" action="/admin/api/media/{id}/delete" style="display:inline" onsubmit="return confirm('确认删除该附件？')">
+<button type="submit">删除</button></form>"#,
+                id = item.id,
+            );
             format!(
                 r#"<tr>
 <td>{preview}</td>
@@ -568,6 +614,7 @@ fn render_media_page(items: &[MediaItem], error: Option<&str>) -> String {
 <td>{dimensions}<br><small>{size}</small></td>
 <td>{alt}</td>
 <td>{date}</td>
+<td>{action}</td>
 </tr>"#,
                 preview = preview,
                 id = item.id,
@@ -579,11 +626,12 @@ fn render_media_page(items: &[MediaItem], error: Option<&str>) -> String {
                 size = html_escape(&format_file_size(item.filesize)),
                 alt = html_escape(&item.alt),
                 date = html_escape(&item.date),
+                action = action,
             )
         })
         .collect();
     let rows_html = if rows.is_empty() {
-        "<tr><td colspan=\"8\">暂无附件。</td></tr>".to_string()
+        "<tr><td colspan=\"9\">暂无附件。</td></tr>".to_string()
     } else {
         rows.join("\n")
     };
@@ -601,14 +649,25 @@ fn render_media_page(items: &[MediaItem], error: Option<&str>) -> String {
   <button type="submit">上传媒体</button>
   <p><small>支持 PNG、JPEG、GIF、WebP，单文件最大 10 MB；大于 150 像素的图片自动生成 thumbnail 缩略图。</small></p>
 </form>
+<form method="get" action="/admin/media" style="margin:0 0 16px">
+  <label>关键词 <input name="q" value="{keyword_escaped}" placeholder="按标题、slug、文件名搜索"></label>
+  <button type="submit">筛选</button>
+  {reset_link}
+</form>
 <table>
-<thead><tr><th>预览</th><th>ID</th><th>标题</th><th>MIME</th><th>文件</th><th>尺寸 / 大小</th><th>替代文本</th><th>日期</th></tr></thead>
+<thead><tr><th>预览</th><th>ID</th><th>标题</th><th>MIME</th><th>文件</th><th>尺寸 / 大小</th><th>替代文本</th><th>日期</th><th>操作</th></tr></thead>
 <tbody>{rows_html}</tbody>
 </table>
 <p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/media">媒体</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
 </body></html>"#,
         error_html = error_html,
         rows_html = rows_html,
+        keyword_escaped = keyword_escaped,
+        reset_link = if keyword_escaped.is_empty() {
+            String::new()
+        } else {
+            r#"<a href="/admin/media" style="margin-left:12px">清除筛选</a>"#.to_string()
+        },
     )
 }
 
