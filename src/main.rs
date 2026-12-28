@@ -1,4 +1,8 @@
-use wordpress_rust::{auth, config, media, models, repo, state, util};
+use wordpress_rust::{
+    auth, config,
+    error::{RepoError, RepoResult},
+    media, models, repo, state, util,
+};
 
 use auth::AdminAuth;
 use axum::{
@@ -123,7 +127,7 @@ async fn api_admin_post_list(
         Ok(posts) => {
             Json(serde_json::json!({ "count": posts.len(), "posts": posts })).into_response()
         }
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -151,7 +155,7 @@ async fn admin_post_list_page(
             &posts,
         ))
         .into_response(),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -166,7 +170,7 @@ async fn admin_post_edit_page(State(state): State<AppState>, Path(id): Path<i64>
             Html(render_admin_post_form(Some(&post), Some(terms))).into_response()
         }
         Ok(None) => not_found_html("未找到文章"),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -180,7 +184,7 @@ async fn api_admin_post_create(
             Json(serde_json::json!({ "id": id, "status": "created" })),
         )
             .into_response(),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -192,10 +196,10 @@ async fn api_admin_post_update(
     match state.repo.get_post_by_id(id).await {
         Ok(Some(_)) => match state.repo.update_post(id, &request).await {
             Ok(()) => Json(serde_json::json!({ "id": id, "status": "updated" })).into_response(),
-            Err(err) => internal_error(err),
+            Err(err) => repo_error_response(err),
         },
         Ok(None) => not_found_json("未找到文章"),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -212,7 +216,7 @@ async fn api_admin_term_list(
         Ok(terms) => {
             Json(serde_json::json!({ "count": terms.len(), "terms": terms })).into_response()
         }
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -223,7 +227,7 @@ async fn admin_term_list_page(
     let taxonomy = query.taxonomy.clone();
     match state.repo.list_admin_terms(taxonomy.as_deref()).await {
         Ok(terms) => Html(render_admin_term_list(taxonomy.as_deref(), &terms)).into_response(),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -235,7 +239,7 @@ async fn admin_term_edit_page(State(state): State<AppState>, Path(id): Path<i64>
     match state.repo.get_term_by_id(id).await {
         Ok(Some(term)) => Html(render_admin_term_form(Some(&term), None)).into_response(),
         Ok(None) => not_found_html("未找到分类或标签"),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -249,7 +253,7 @@ async fn api_admin_term_create(
             Json(serde_json::json!({ "id": id, "status": "created" })),
         )
             .into_response(),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -261,10 +265,10 @@ async fn api_admin_term_update(
     match state.repo.get_term_by_id(id).await {
         Ok(Some(_)) => match state.repo.update_term(id, &request).await {
             Ok(()) => Json(serde_json::json!({ "id": id, "status": "updated" })).into_response(),
-            Err(err) => internal_error(err),
+            Err(err) => repo_error_response(err),
         },
         Ok(None) => not_found_json("未找到分类或标签"),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -272,24 +276,24 @@ async fn api_admin_term_delete(State(state): State<AppState>, Path(id): Path<i64
     match state.repo.get_term_by_id(id).await {
         Ok(Some(_)) => match state.repo.delete_term(id).await {
             Ok(()) => Json(serde_json::json!({ "id": id, "status": "deleted" })).into_response(),
-            Err(err) => internal_error(err),
+            Err(err) => repo_error_response(err),
         },
         Ok(None) => not_found_json("未找到分类或标签"),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
 async fn api_admin_settings_get(State(state): State<AppState>) -> Response {
     match state.repo.site_options().await {
         Ok(options) => Json(options).into_response(),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
 async fn admin_settings_page(State(state): State<AppState>) -> Response {
     match state.repo.site_options().await {
         Ok(options) => Html(render_settings_page(&options)).into_response(),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -299,14 +303,14 @@ async fn api_admin_settings_save(
 ) -> Response {
     match state.repo.save_site_settings(&request).await {
         Ok(()) => Json(serde_json::json!({ "status": "saved" })).into_response(),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
 async fn api_post_list(State(state): State<AppState>, Query(page): Query<ListQuery>) -> Response {
     match build_list(&state, page).await {
         Ok(payload) => Json(payload).into_response(),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -377,7 +381,7 @@ async fn article_list_page(
             );
             (StatusCode::OK, Html(body)).into_response()
         }
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -385,7 +389,7 @@ async fn api_post_detail(State(state): State<AppState>, Path(slug): Path<String>
     match build_detail(&state, &slug).await {
         Ok((_, Some(detail))) => Json(detail).into_response(),
         Ok((_, None)) => not_found_json("未找到文章"),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -393,7 +397,7 @@ async fn article_detail_page(State(state): State<AppState>, Path(slug): Path<Str
     match build_detail(&state, &slug).await {
         Ok((options, Some(detail))) => Html(render_detail(&options, &detail)).into_response(),
         Ok((_, None)) => not_found_html("未找到文章"),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -404,7 +408,7 @@ struct ListQuery {
     search: Option<String>,
 }
 
-async fn build_page(state: &AppState, slug: &str) -> anyhow::Result<Option<PostRow>> {
+async fn build_page(state: &AppState, slug: &str) -> RepoResult<Option<PostRow>> {
     let page = state.repo.get_page_by_slug(slug).await?;
     Ok(page)
 }
@@ -421,7 +425,7 @@ async fn build_author_list(
     state: &AppState,
     nicename: &str,
     query: ListQuery,
-) -> anyhow::Result<Option<serde_json::Value>> {
+) -> RepoResult<Option<serde_json::Value>> {
     let options = state.repo.site_options().await?;
     let Some(author) = state.repo.author_by_nicename(nicename).await? else {
         return Ok(None);
@@ -461,7 +465,7 @@ async fn build_term_list(
     taxonomy: &str,
     slug: &str,
     query: ListQuery,
-) -> anyhow::Result<Option<serde_json::Value>> {
+) -> RepoResult<Option<serde_json::Value>> {
     let options = state.repo.site_options().await?;
     let Some(term) = state.repo.term_by_slug(taxonomy, slug).await? else {
         return Ok(None);
@@ -497,7 +501,7 @@ async fn build_term_list(
     })))
 }
 
-async fn build_list(state: &AppState, query: ListQuery) -> anyhow::Result<serde_json::Value> {
+async fn build_list(state: &AppState, query: ListQuery) -> RepoResult<serde_json::Value> {
     let options = state.repo.site_options().await?;
     let per_page = options.posts_per_page.max(1);
     let page = query.page.unwrap_or(1).max(1);
@@ -537,7 +541,7 @@ async fn build_list(state: &AppState, query: ListQuery) -> anyhow::Result<serde_
 async fn build_detail(
     state: &AppState,
     slug: &str,
-) -> anyhow::Result<(SiteOptions, Option<PostDetail>)> {
+) -> RepoResult<(SiteOptions, Option<PostDetail>)> {
     let options = state.repo.site_options().await?;
     let Some(post) = state.repo.get_post_by_slug(slug).await? else {
         return Ok((options, None));
@@ -613,7 +617,7 @@ async fn api_distribution(State(state): State<AppState>) -> Response {
             "posts": rows.into_iter().map(|(bucket, total)| serde_json::json!({ "bucket": bucket, "total": total })).collect::<Vec<_>>()
         }))
         .into_response(),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -621,7 +625,7 @@ async fn api_page(State(state): State<AppState>, Path(slug): Path<String>) -> Re
     match build_page(&state, &slug).await {
         Ok(Some(page)) => Json(page).into_response(),
         Ok(None) => not_found_json("未找到页面"),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -629,7 +633,7 @@ async fn page_page(State(state): State<AppState>, Path(slug): Path<String>) -> R
     match build_page(&state, &slug).await {
         Ok(Some(page)) => Html(render_page(&page)).into_response(),
         Ok(None) => not_found_html("未找到页面"),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -641,7 +645,7 @@ async fn api_author(
     match build_author_list(&state, &nicename, page).await {
         Ok(Some(payload)) => Json(payload).into_response(),
         Ok(None) => not_found_json("未找到作者"),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -653,7 +657,7 @@ async fn author_page(
     match build_author_list(&state, &nicename, page).await {
         Ok(Some(payload)) => Html(render_term_list(&payload)).into_response(),
         Ok(None) => not_found_html("未找到作者"),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -665,7 +669,7 @@ async fn api_category(
     match build_term_list(&state, "category", &slug, page).await {
         Ok(Some(payload)) => Json(payload).into_response(),
         Ok(None) => not_found_json("未找到分类"),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -677,7 +681,7 @@ async fn api_tag(
     match build_term_list(&state, "post_tag", &slug, page).await {
         Ok(Some(payload)) => Json(payload).into_response(),
         Ok(None) => not_found_json("未找到标签"),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -689,7 +693,7 @@ async fn category_page(
     match build_term_list(&state, "category", &slug, page).await {
         Ok(Some(payload)) => Html(render_term_list(&payload)).into_response(),
         Ok(None) => not_found_html("未找到分类"),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -701,7 +705,7 @@ async fn tag_page(
     match build_term_list(&state, "post_tag", &slug, page).await {
         Ok(Some(payload)) => Html(render_term_list(&payload)).into_response(),
         Ok(None) => not_found_html("未找到标签"),
-        Err(err) => internal_error(err),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -1132,4 +1136,17 @@ fn internal_error(err: anyhow::Error) -> Response {
         Json(serde_json::json!({ "error": "服务器读取数据失败" })),
     )
         .into_response()
+}
+
+/// 仓库层错误到 HTTP 响应的集中映射。响应文案沿用既有口径，不新增错误码字段。
+fn repo_error_response(err: RepoError) -> Response {
+    match err {
+        RepoError::Internal(inner) => internal_error(inner),
+        RepoError::NotFound(message) => not_found_json(&message),
+        RepoError::InvalidInput(message) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response(),
+    }
 }

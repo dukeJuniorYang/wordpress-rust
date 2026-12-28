@@ -4,6 +4,7 @@
 
 pub mod auth;
 pub mod config;
+pub mod error;
 pub mod media;
 pub mod models;
 pub mod password_hash;

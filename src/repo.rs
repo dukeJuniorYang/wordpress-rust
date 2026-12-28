@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::config::AppConfig;
+use crate::error::{RepoError, RepoResult};
 use crate::models::{
     AdminCredential, AttachmentRecord, AttachmentSummary, AttachmentWriteRequest, Author,
     CommentRow, PostRow, PostWriteRequest, SettingsWriteRequest, SiteOptions, TermSummary,
@@ -186,71 +187,60 @@ pub mod repo_tests;
 
 #[async_trait]
 pub trait Repo: Send + Sync {
-    async fn site_options(&self) -> anyhow::Result<SiteOptions>;
-    async fn save_site_settings(&self, request: &SettingsWriteRequest) -> anyhow::Result<()>;
-    async fn list_posts(&self, limit: i64, offset: i64) -> anyhow::Result<Vec<PostRow>>;
-    async fn count_published_posts(&self) -> anyhow::Result<i64>;
-    async fn get_post_by_slug(&self, slug: &str) -> anyhow::Result<Option<PostRow>>;
-    async fn get_page_by_slug(&self, slug: &str) -> anyhow::Result<Option<PostRow>>;
-    async fn author(&self, author_id: i64) -> anyhow::Result<Author>;
-    async fn author_by_nicename(&self, nicename: &str) -> anyhow::Result<Option<Author>>;
-    async fn admin_credentials_by_login(
-        &self,
-        login: &str,
-    ) -> anyhow::Result<Option<AdminCredential>>;
-    async fn update_user_password_hash(
-        &self,
-        user_id: i64,
-        password_hash: &str,
-    ) -> anyhow::Result<()>;
+    async fn site_options(&self) -> RepoResult<SiteOptions>;
+    async fn save_site_settings(&self, request: &SettingsWriteRequest) -> RepoResult<()>;
+    async fn list_posts(&self, limit: i64, offset: i64) -> RepoResult<Vec<PostRow>>;
+    async fn count_published_posts(&self) -> RepoResult<i64>;
+    async fn get_post_by_slug(&self, slug: &str) -> RepoResult<Option<PostRow>>;
+    async fn get_page_by_slug(&self, slug: &str) -> RepoResult<Option<PostRow>>;
+    async fn author(&self, author_id: i64) -> RepoResult<Author>;
+    async fn author_by_nicename(&self, nicename: &str) -> RepoResult<Option<Author>>;
+    async fn admin_credentials_by_login(&self, login: &str) -> RepoResult<Option<AdminCredential>>;
+    async fn update_user_password_hash(&self, user_id: i64, password_hash: &str) -> RepoResult<()>;
     async fn list_posts_by_author(
         &self,
         author_id: i64,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<Vec<PostRow>>;
+    ) -> RepoResult<Vec<PostRow>>;
     async fn search_posts(
         &self,
         keyword: &str,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<Vec<PostRow>>;
-    async fn post_distribution(&self) -> anyhow::Result<Vec<(String, i64)>>;
+    ) -> RepoResult<Vec<PostRow>>;
+    async fn post_distribution(&self) -> RepoResult<Vec<(String, i64)>>;
     async fn list_admin_posts(
         &self,
         post_type: &str,
         status: Option<&str>,
-    ) -> anyhow::Result<Vec<PostRow>>;
-    async fn get_post_by_id(&self, post_id: i64) -> anyhow::Result<Option<PostRow>>;
-    async fn upsert_post(&self, request: &PostWriteRequest) -> anyhow::Result<i64>;
-    async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> anyhow::Result<()>;
-    async fn list_admin_terms(&self, taxonomy: Option<&str>) -> anyhow::Result<Vec<TermSummary>>;
-    async fn get_term_by_id(&self, term_id: i64) -> anyhow::Result<Option<TermSummary>>;
-    async fn upsert_term(&self, request: &TermWriteRequest) -> anyhow::Result<i64>;
-    async fn update_term(&self, term_id: i64, request: &TermWriteRequest) -> anyhow::Result<()>;
-    async fn delete_term(&self, term_id: i64) -> anyhow::Result<()>;
-    async fn terms_for_post(&self, post_id: i64) -> anyhow::Result<Vec<TermSummary>>;
-    async fn term_by_slug(&self, taxonomy: &str, slug: &str)
-    -> anyhow::Result<Option<TermSummary>>;
+    ) -> RepoResult<Vec<PostRow>>;
+    async fn get_post_by_id(&self, post_id: i64) -> RepoResult<Option<PostRow>>;
+    async fn upsert_post(&self, request: &PostWriteRequest) -> RepoResult<i64>;
+    async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> RepoResult<()>;
+    async fn list_admin_terms(&self, taxonomy: Option<&str>) -> RepoResult<Vec<TermSummary>>;
+    async fn get_term_by_id(&self, term_id: i64) -> RepoResult<Option<TermSummary>>;
+    async fn upsert_term(&self, request: &TermWriteRequest) -> RepoResult<i64>;
+    async fn update_term(&self, term_id: i64, request: &TermWriteRequest) -> RepoResult<()>;
+    async fn delete_term(&self, term_id: i64) -> RepoResult<()>;
+    async fn terms_for_post(&self, post_id: i64) -> RepoResult<Vec<TermSummary>>;
+    async fn term_by_slug(&self, taxonomy: &str, slug: &str) -> RepoResult<Option<TermSummary>>;
     async fn list_posts_by_term(
         &self,
         term_id: i64,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<Vec<PostRow>>;
+    ) -> RepoResult<Vec<PostRow>>;
     async fn comments_for_post(
         &self,
         post_id: i64,
         order: &str,
         limit: i64,
-    ) -> anyhow::Result<Vec<CommentRow>>;
-    async fn attachment_by_id(
-        &self,
-        attachment_id: i64,
-    ) -> anyhow::Result<Option<AttachmentSummary>>;
-    async fn thumbnail_for_post(&self, post_id: i64) -> anyhow::Result<Option<AttachmentSummary>>;
-    async fn list_attachments(&self) -> anyhow::Result<Vec<AttachmentRecord>>;
-    async fn create_attachment(&self, request: &AttachmentWriteRequest) -> anyhow::Result<i64>;
+    ) -> RepoResult<Vec<CommentRow>>;
+    async fn attachment_by_id(&self, attachment_id: i64) -> RepoResult<Option<AttachmentSummary>>;
+    async fn thumbnail_for_post(&self, post_id: i64) -> RepoResult<Option<AttachmentSummary>>;
+    async fn list_attachments(&self) -> RepoResult<Vec<AttachmentRecord>>;
+    async fn create_attachment(&self, request: &AttachmentWriteRequest) -> RepoResult<i64>;
 }
 
 #[allow(dead_code)]
@@ -651,7 +641,7 @@ impl SqliteRepo {
 
 #[async_trait]
 impl Repo for MysqlRepo {
-    async fn site_options(&self) -> anyhow::Result<SiteOptions> {
+    async fn site_options(&self) -> RepoResult<SiteOptions> {
         let rows = sqlx::query(&format!(
             "SELECT option_name, option_value FROM {options}",
             options = self.options,
@@ -669,7 +659,7 @@ impl Repo for MysqlRepo {
         Ok(options_from_map(&map))
     }
 
-    async fn save_site_settings(&self, request: &SettingsWriteRequest) -> anyhow::Result<()> {
+    async fn save_site_settings(&self, request: &SettingsWriteRequest) -> RepoResult<()> {
         let posts_per_page = request.posts_per_page.max(1);
         let comments_per_page = request.comments_per_page.max(1);
         let thread_comments_depth = request.thread_comments_depth.max(1);
@@ -728,7 +718,7 @@ impl Repo for MysqlRepo {
         Ok(())
     }
 
-    async fn list_posts(&self, limit: i64, offset: i64) -> anyhow::Result<Vec<PostRow>> {
+    async fn list_posts(&self, limit: i64, offset: i64) -> RepoResult<Vec<PostRow>> {
         let posts = sqlx::query_as::<_, PostRow>(&format!(
             r#"
             SELECT {columns}
@@ -747,7 +737,7 @@ impl Repo for MysqlRepo {
         Ok(posts)
     }
 
-    async fn count_published_posts(&self) -> anyhow::Result<i64> {
+    async fn count_published_posts(&self) -> RepoResult<i64> {
         let row = sqlx::query(&format!(
             "SELECT COUNT(*) AS total FROM {posts} WHERE post_type = 'post' AND post_status = 'publish'",
             posts = self.posts,
@@ -758,7 +748,7 @@ impl Repo for MysqlRepo {
         Ok(total)
     }
 
-    async fn get_post_by_slug(&self, slug: &str) -> anyhow::Result<Option<PostRow>> {
+    async fn get_post_by_slug(&self, slug: &str) -> RepoResult<Option<PostRow>> {
         let post = sqlx::query_as::<_, PostRow>(&format!(
             r#"
             SELECT {columns}
@@ -774,7 +764,7 @@ impl Repo for MysqlRepo {
         Ok(post)
     }
 
-    async fn get_page_by_slug(&self, slug: &str) -> anyhow::Result<Option<PostRow>> {
+    async fn get_page_by_slug(&self, slug: &str) -> RepoResult<Option<PostRow>> {
         let post = sqlx::query_as::<_, PostRow>(&format!(
             r#"
             SELECT {columns}
@@ -790,7 +780,7 @@ impl Repo for MysqlRepo {
         Ok(post)
     }
 
-    async fn author(&self, author_id: i64) -> anyhow::Result<Author> {
+    async fn author(&self, author_id: i64) -> RepoResult<Author> {
         let row = sqlx::query_as::<_, Author>(&format!(
             "SELECT CAST(ID AS SIGNED) AS id, display_name FROM {users} WHERE ID = ?",
             users = self.users,
@@ -804,7 +794,7 @@ impl Repo for MysqlRepo {
         }))
     }
 
-    async fn author_by_nicename(&self, nicename: &str) -> anyhow::Result<Option<Author>> {
+    async fn author_by_nicename(&self, nicename: &str) -> RepoResult<Option<Author>> {
         let row = sqlx::query_as::<_, Author>(&format!(
             "SELECT CAST(ID AS SIGNED) AS id, display_name FROM {users} WHERE user_nicename = ? LIMIT 1",
             users = self.users,
@@ -815,10 +805,7 @@ impl Repo for MysqlRepo {
         Ok(row)
     }
 
-    async fn admin_credentials_by_login(
-        &self,
-        login: &str,
-    ) -> anyhow::Result<Option<AdminCredential>> {
+    async fn admin_credentials_by_login(&self, login: &str) -> RepoResult<Option<AdminCredential>> {
         let row = sqlx::query_as::<_, AdminCredential>(&format!(
             "SELECT CAST(ID AS SIGNED) AS id, user_login, display_name, user_pass FROM {users} WHERE user_login = ? LIMIT 1",
             users = self.users,
@@ -829,11 +816,7 @@ impl Repo for MysqlRepo {
         Ok(row)
     }
 
-    async fn update_user_password_hash(
-        &self,
-        user_id: i64,
-        password_hash: &str,
-    ) -> anyhow::Result<()> {
+    async fn update_user_password_hash(&self, user_id: i64, password_hash: &str) -> RepoResult<()> {
         sqlx::query(&format!(
             "UPDATE {users} SET user_pass = ? WHERE ID = ?",
             users = self.users,
@@ -850,7 +833,7 @@ impl Repo for MysqlRepo {
         author_id: i64,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<Vec<PostRow>> {
+    ) -> RepoResult<Vec<PostRow>> {
         let posts = sqlx::query_as::<_, PostRow>(&format!(
             r#"
             SELECT {columns}
@@ -875,7 +858,7 @@ impl Repo for MysqlRepo {
         keyword: &str,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<Vec<PostRow>> {
+    ) -> RepoResult<Vec<PostRow>> {
         let like = format!("%{keyword}%");
         let posts = sqlx::query_as::<_, PostRow>(&format!(
             r#"
@@ -899,7 +882,7 @@ impl Repo for MysqlRepo {
         Ok(posts)
     }
 
-    async fn post_distribution(&self) -> anyhow::Result<Vec<(String, i64)>> {
+    async fn post_distribution(&self) -> RepoResult<Vec<(String, i64)>> {
         let rows = sqlx::query(&format!(
             r#"
             SELECT post_type, post_status, COUNT(*) AS total
@@ -924,7 +907,7 @@ impl Repo for MysqlRepo {
         &self,
         post_type: &str,
         status: Option<&str>,
-    ) -> anyhow::Result<Vec<PostRow>> {
+    ) -> RepoResult<Vec<PostRow>> {
         let posts = sqlx::query_as::<_, PostRow>(&format!(
             r#"
             SELECT {columns}
@@ -948,7 +931,7 @@ impl Repo for MysqlRepo {
         Ok(filtered)
     }
 
-    async fn get_post_by_id(&self, post_id: i64) -> anyhow::Result<Option<PostRow>> {
+    async fn get_post_by_id(&self, post_id: i64) -> RepoResult<Option<PostRow>> {
         let post = sqlx::query_as::<_, PostRow>(&format!(
             r#"
             SELECT {columns}
@@ -964,7 +947,7 @@ impl Repo for MysqlRepo {
         Ok(post)
     }
 
-    async fn list_admin_terms(&self, taxonomy: Option<&str>) -> anyhow::Result<Vec<TermSummary>> {
+    async fn list_admin_terms(&self, taxonomy: Option<&str>) -> RepoResult<Vec<TermSummary>> {
         let terms = sqlx::query_as::<_, TermSummary>(&format!(
             r#"
             SELECT CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy,
@@ -984,7 +967,7 @@ impl Repo for MysqlRepo {
         Ok(terms)
     }
 
-    async fn get_term_by_id(&self, term_id: i64) -> anyhow::Result<Option<TermSummary>> {
+    async fn get_term_by_id(&self, term_id: i64) -> RepoResult<Option<TermSummary>> {
         let term = sqlx::query_as::<_, TermSummary>(&format!(
             r#"
             SELECT CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy,
@@ -1003,7 +986,7 @@ impl Repo for MysqlRepo {
         Ok(term)
     }
 
-    async fn upsert_term(&self, request: &TermWriteRequest) -> anyhow::Result<i64> {
+    async fn upsert_term(&self, request: &TermWriteRequest) -> RepoResult<i64> {
         let taxonomy = normalize_taxonomy(&request.taxonomy);
         let slug = if request.slug.trim().is_empty() {
             slugify(&request.name)
@@ -1064,9 +1047,9 @@ impl Repo for MysqlRepo {
         Ok(term_id)
     }
 
-    async fn update_term(&self, term_id: i64, request: &TermWriteRequest) -> anyhow::Result<()> {
+    async fn update_term(&self, term_id: i64, request: &TermWriteRequest) -> RepoResult<()> {
         if self.get_term_by_id(term_id).await?.is_none() {
-            return Err(anyhow::anyhow!("未找到分类或标签"));
+            return Err(RepoError::NotFound("未找到分类或标签".to_string()));
         }
         let taxonomy = normalize_taxonomy(&request.taxonomy);
         let slug = if request.slug.trim().is_empty() {
@@ -1103,9 +1086,9 @@ impl Repo for MysqlRepo {
         Ok(())
     }
 
-    async fn delete_term(&self, term_id: i64) -> anyhow::Result<()> {
+    async fn delete_term(&self, term_id: i64) -> RepoResult<()> {
         if self.get_term_by_id(term_id).await?.is_none() {
-            return Err(anyhow::anyhow!("未找到分类或标签"));
+            return Err(RepoError::NotFound("未找到分类或标签".to_string()));
         }
         let mut tx = self.pool.begin().await?;
 
@@ -1141,7 +1124,7 @@ impl Repo for MysqlRepo {
         Ok(())
     }
 
-    async fn upsert_post(&self, request: &PostWriteRequest) -> anyhow::Result<i64> {
+    async fn upsert_post(&self, request: &PostWriteRequest) -> RepoResult<i64> {
         let now = chrono_now_string();
         let author_id = request.author_id.unwrap_or(1);
         let comment_status = if request.comment_status.is_empty() {
@@ -1202,7 +1185,7 @@ impl Repo for MysqlRepo {
         Ok(post_id)
     }
 
-    async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> anyhow::Result<()> {
+    async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> RepoResult<()> {
         let now = chrono_now_string();
         let status = normalize_post_status(&request.status);
         let post_type = normalize_post_type(&request.post_type);
@@ -1260,7 +1243,7 @@ impl Repo for MysqlRepo {
         Ok(())
     }
 
-    async fn terms_for_post(&self, post_id: i64) -> anyhow::Result<Vec<TermSummary>> {
+    async fn terms_for_post(&self, post_id: i64) -> RepoResult<Vec<TermSummary>> {
         let terms = sqlx::query_as::<_, TermSummary>(&format!(
             r#"
             SELECT CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy, tt.description, CAST(tt.parent AS SIGNED) AS parent_id, tt.count
@@ -1280,11 +1263,7 @@ impl Repo for MysqlRepo {
         Ok(terms)
     }
 
-    async fn term_by_slug(
-        &self,
-        taxonomy: &str,
-        slug: &str,
-    ) -> anyhow::Result<Option<TermSummary>> {
+    async fn term_by_slug(&self, taxonomy: &str, slug: &str) -> RepoResult<Option<TermSummary>> {
         let term = sqlx::query_as::<_, TermSummary>(&format!(
             r#"
             SELECT CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy, tt.description, CAST(tt.parent AS SIGNED) AS parent_id, tt.count
@@ -1308,7 +1287,7 @@ impl Repo for MysqlRepo {
         term_id: i64,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<Vec<PostRow>> {
+    ) -> RepoResult<Vec<PostRow>> {
         let posts = sqlx::query_as::<_, PostRow>(&format!(
             r#"
             SELECT {columns}
@@ -1336,7 +1315,7 @@ impl Repo for MysqlRepo {
         post_id: i64,
         order: &str,
         limit: i64,
-    ) -> anyhow::Result<Vec<CommentRow>> {
+    ) -> RepoResult<Vec<CommentRow>> {
         let order_by = if order.eq_ignore_ascii_case("desc") {
             "ORDER BY comment_date DESC, comment_ID DESC"
         } else {
@@ -1362,10 +1341,7 @@ impl Repo for MysqlRepo {
         Ok(comments)
     }
 
-    async fn attachment_by_id(
-        &self,
-        attachment_id: i64,
-    ) -> anyhow::Result<Option<AttachmentSummary>> {
+    async fn attachment_by_id(&self, attachment_id: i64) -> RepoResult<Option<AttachmentSummary>> {
         let row = sqlx::query(&format!(
             r#"
             SELECT CAST(p.ID AS SIGNED) AS id, p.post_title AS title, p.post_name AS slug,
@@ -1399,7 +1375,7 @@ impl Repo for MysqlRepo {
         }
     }
 
-    async fn thumbnail_for_post(&self, post_id: i64) -> anyhow::Result<Option<AttachmentSummary>> {
+    async fn thumbnail_for_post(&self, post_id: i64) -> RepoResult<Option<AttachmentSummary>> {
         let row = sqlx::query(&format!(
             r#"
             SELECT meta_value FROM {postmeta}
@@ -1420,7 +1396,7 @@ impl Repo for MysqlRepo {
         self.attachment_by_id(thumbnail_id).await
     }
 
-    async fn list_attachments(&self) -> anyhow::Result<Vec<AttachmentRecord>> {
+    async fn list_attachments(&self) -> RepoResult<Vec<AttachmentRecord>> {
         let rows = sqlx::query_as::<_, AttachmentRecord>(&format!(
             r#"
             SELECT CAST(p.ID AS SIGNED) AS id, p.post_title AS title, p.post_name AS slug,
@@ -1444,7 +1420,7 @@ impl Repo for MysqlRepo {
         Ok(rows)
     }
 
-    async fn create_attachment(&self, request: &AttachmentWriteRequest) -> anyhow::Result<i64> {
+    async fn create_attachment(&self, request: &AttachmentWriteRequest) -> RepoResult<i64> {
         let now = chrono_now_string();
         let guid = format!("/wp-content/uploads/{}", request.file_path);
         let mut tx = self.pool.begin().await?;
@@ -1500,7 +1476,7 @@ impl Repo for MysqlRepo {
 
 #[async_trait]
 impl Repo for SqliteRepo {
-    async fn site_options(&self) -> anyhow::Result<SiteOptions> {
+    async fn site_options(&self) -> RepoResult<SiteOptions> {
         let rows = sqlx::query(&format!(
             "SELECT option_name, option_value FROM {options}",
             options = self.options,
@@ -1581,7 +1557,7 @@ impl Repo for SqliteRepo {
         })
     }
 
-    async fn save_site_settings(&self, request: &SettingsWriteRequest) -> anyhow::Result<()> {
+    async fn save_site_settings(&self, request: &SettingsWriteRequest) -> RepoResult<()> {
         let posts_per_page = request.posts_per_page.max(1);
         let comments_per_page = request.comments_per_page.max(1);
         let thread_comments_depth = request.thread_comments_depth.max(1);
@@ -1640,7 +1616,7 @@ impl Repo for SqliteRepo {
         Ok(())
     }
 
-    async fn list_posts(&self, limit: i64, offset: i64) -> anyhow::Result<Vec<PostRow>> {
+    async fn list_posts(&self, limit: i64, offset: i64) -> RepoResult<Vec<PostRow>> {
         let posts = sqlx::query_as::<_, PostRow>(&format!(
             r#"
             SELECT {columns}
@@ -1659,7 +1635,7 @@ impl Repo for SqliteRepo {
         Ok(posts)
     }
 
-    async fn count_published_posts(&self) -> anyhow::Result<i64> {
+    async fn count_published_posts(&self) -> RepoResult<i64> {
         let row = sqlx::query(&format!(
             "SELECT COUNT(*) AS total FROM {posts} WHERE post_type = 'post' AND post_status = 'publish'",
             posts = self.posts,
@@ -1670,7 +1646,7 @@ impl Repo for SqliteRepo {
         Ok(total)
     }
 
-    async fn get_post_by_slug(&self, slug: &str) -> anyhow::Result<Option<PostRow>> {
+    async fn get_post_by_slug(&self, slug: &str) -> RepoResult<Option<PostRow>> {
         let post = sqlx::query_as::<_, PostRow>(&format!(
             r#"
             SELECT {columns}
@@ -1686,7 +1662,7 @@ impl Repo for SqliteRepo {
         Ok(post)
     }
 
-    async fn get_page_by_slug(&self, slug: &str) -> anyhow::Result<Option<PostRow>> {
+    async fn get_page_by_slug(&self, slug: &str) -> RepoResult<Option<PostRow>> {
         let post = sqlx::query_as::<_, PostRow>(&format!(
             r#"
             SELECT {columns}
@@ -1702,7 +1678,7 @@ impl Repo for SqliteRepo {
         Ok(post)
     }
 
-    async fn author(&self, author_id: i64) -> anyhow::Result<Author> {
+    async fn author(&self, author_id: i64) -> RepoResult<Author> {
         let row = sqlx::query_as::<_, Author>(&format!(
             "SELECT CAST(ID AS SIGNED) AS id, display_name FROM {users} WHERE ID = ?",
             users = self.users,
@@ -1716,7 +1692,7 @@ impl Repo for SqliteRepo {
         }))
     }
 
-    async fn author_by_nicename(&self, nicename: &str) -> anyhow::Result<Option<Author>> {
+    async fn author_by_nicename(&self, nicename: &str) -> RepoResult<Option<Author>> {
         let row = sqlx::query_as::<_, Author>(&format!(
             "SELECT CAST(ID AS SIGNED) AS id, display_name FROM {users} WHERE user_nicename = ? LIMIT 1",
             users = self.users,
@@ -1727,10 +1703,7 @@ impl Repo for SqliteRepo {
         Ok(row)
     }
 
-    async fn admin_credentials_by_login(
-        &self,
-        login: &str,
-    ) -> anyhow::Result<Option<AdminCredential>> {
+    async fn admin_credentials_by_login(&self, login: &str) -> RepoResult<Option<AdminCredential>> {
         let row = sqlx::query_as::<_, AdminCredential>(&format!(
             "SELECT CAST(ID AS SIGNED) AS id, user_login, display_name, user_pass FROM {users} WHERE user_login = ? LIMIT 1",
             users = self.users,
@@ -1741,11 +1714,7 @@ impl Repo for SqliteRepo {
         Ok(row)
     }
 
-    async fn update_user_password_hash(
-        &self,
-        user_id: i64,
-        password_hash: &str,
-    ) -> anyhow::Result<()> {
+    async fn update_user_password_hash(&self, user_id: i64, password_hash: &str) -> RepoResult<()> {
         sqlx::query(&format!(
             "UPDATE {users} SET user_pass = ? WHERE ID = ?",
             users = self.users,
@@ -1762,7 +1731,7 @@ impl Repo for SqliteRepo {
         author_id: i64,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<Vec<PostRow>> {
+    ) -> RepoResult<Vec<PostRow>> {
         let posts = sqlx::query_as::<_, PostRow>(&format!(
             r#"
             SELECT {columns}
@@ -1787,7 +1756,7 @@ impl Repo for SqliteRepo {
         keyword: &str,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<Vec<PostRow>> {
+    ) -> RepoResult<Vec<PostRow>> {
         let pattern = format!("%{keyword}%");
         let posts = sqlx::query_as::<_, PostRow>(&format!(
             r#"
@@ -1815,7 +1784,7 @@ impl Repo for SqliteRepo {
         &self,
         post_type: &str,
         status: Option<&str>,
-    ) -> anyhow::Result<Vec<PostRow>> {
+    ) -> RepoResult<Vec<PostRow>> {
         let posts = sqlx::query_as::<_, PostRow>(&format!(
             r#"
             SELECT {columns}
@@ -1839,7 +1808,7 @@ impl Repo for SqliteRepo {
         Ok(filtered)
     }
 
-    async fn get_post_by_id(&self, post_id: i64) -> anyhow::Result<Option<PostRow>> {
+    async fn get_post_by_id(&self, post_id: i64) -> RepoResult<Option<PostRow>> {
         let post = sqlx::query_as::<_, PostRow>(&format!(
             r#"
             SELECT {columns}
@@ -1855,7 +1824,7 @@ impl Repo for SqliteRepo {
         Ok(post)
     }
 
-    async fn upsert_post(&self, request: &PostWriteRequest) -> anyhow::Result<i64> {
+    async fn upsert_post(&self, request: &PostWriteRequest) -> RepoResult<i64> {
         let now = chrono_now_string();
         let author_id = request.author_id.unwrap_or(1);
         let comment_status = if request.comment_status.is_empty() {
@@ -1912,7 +1881,7 @@ impl Repo for SqliteRepo {
         Ok(post_id)
     }
 
-    async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> anyhow::Result<()> {
+    async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> RepoResult<()> {
         let now = chrono_now_string();
         let status = normalize_post_status(&request.status);
         let post_type = normalize_post_type(&request.post_type);
@@ -1968,7 +1937,7 @@ impl Repo for SqliteRepo {
         Ok(())
     }
 
-    async fn post_distribution(&self) -> anyhow::Result<Vec<(String, i64)>> {
+    async fn post_distribution(&self) -> RepoResult<Vec<(String, i64)>> {
         let rows = sqlx::query(&format!(
             r#"
             SELECT post_type || ':' || post_status AS bucket, COUNT(*) AS total
@@ -1989,7 +1958,7 @@ impl Repo for SqliteRepo {
         Ok(result)
     }
 
-    async fn list_admin_terms(&self, taxonomy: Option<&str>) -> anyhow::Result<Vec<TermSummary>> {
+    async fn list_admin_terms(&self, taxonomy: Option<&str>) -> RepoResult<Vec<TermSummary>> {
         let terms = sqlx::query_as::<_, TermSummary>(&format!(
             r#"
             SELECT t.term_id AS id, t.name, t.slug, tt.taxonomy, tt.description, tt.parent AS parent_id, tt.count
@@ -2008,7 +1977,7 @@ impl Repo for SqliteRepo {
         Ok(terms)
     }
 
-    async fn get_term_by_id(&self, term_id: i64) -> anyhow::Result<Option<TermSummary>> {
+    async fn get_term_by_id(&self, term_id: i64) -> RepoResult<Option<TermSummary>> {
         let term = sqlx::query_as::<_, TermSummary>(&format!(
             r#"
             SELECT t.term_id AS id, t.name, t.slug, tt.taxonomy, tt.description, tt.parent AS parent_id, tt.count
@@ -2026,7 +1995,7 @@ impl Repo for SqliteRepo {
         Ok(term)
     }
 
-    async fn upsert_term(&self, request: &TermWriteRequest) -> anyhow::Result<i64> {
+    async fn upsert_term(&self, request: &TermWriteRequest) -> RepoResult<i64> {
         let taxonomy = normalize_taxonomy(&request.taxonomy);
         let slug = if request.slug.trim().is_empty() {
             slugify(&request.name)
@@ -2088,9 +2057,9 @@ impl Repo for SqliteRepo {
         Ok(term_id)
     }
 
-    async fn update_term(&self, term_id: i64, request: &TermWriteRequest) -> anyhow::Result<()> {
+    async fn update_term(&self, term_id: i64, request: &TermWriteRequest) -> RepoResult<()> {
         if self.get_term_by_id(term_id).await?.is_none() {
-            return Err(anyhow::anyhow!("未找到分类或标签"));
+            return Err(RepoError::NotFound("未找到分类或标签".to_string()));
         }
         let taxonomy = normalize_taxonomy(&request.taxonomy);
         let slug = if request.slug.trim().is_empty() {
@@ -2127,9 +2096,9 @@ impl Repo for SqliteRepo {
         Ok(())
     }
 
-    async fn delete_term(&self, term_id: i64) -> anyhow::Result<()> {
+    async fn delete_term(&self, term_id: i64) -> RepoResult<()> {
         if self.get_term_by_id(term_id).await?.is_none() {
-            return Err(anyhow::anyhow!("未找到分类或标签"));
+            return Err(RepoError::NotFound("未找到分类或标签".to_string()));
         }
         let mut tx = self.pool.begin().await?;
 
@@ -2165,7 +2134,7 @@ impl Repo for SqliteRepo {
         Ok(())
     }
 
-    async fn terms_for_post(&self, post_id: i64) -> anyhow::Result<Vec<TermSummary>> {
+    async fn terms_for_post(&self, post_id: i64) -> RepoResult<Vec<TermSummary>> {
         let terms = sqlx::query_as::<_, TermSummary>(&format!(
             r#"
             SELECT CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy, tt.description, CAST(tt.parent AS SIGNED) AS parent_id, tt.count
@@ -2185,11 +2154,7 @@ impl Repo for SqliteRepo {
         Ok(terms)
     }
 
-    async fn term_by_slug(
-        &self,
-        taxonomy: &str,
-        slug: &str,
-    ) -> anyhow::Result<Option<TermSummary>> {
+    async fn term_by_slug(&self, taxonomy: &str, slug: &str) -> RepoResult<Option<TermSummary>> {
         let term = sqlx::query_as::<_, TermSummary>(&format!(
             r#"
             SELECT CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy, tt.description, CAST(tt.parent AS SIGNED) AS parent_id, tt.count
@@ -2213,7 +2178,7 @@ impl Repo for SqliteRepo {
         term_id: i64,
         limit: i64,
         offset: i64,
-    ) -> anyhow::Result<Vec<PostRow>> {
+    ) -> RepoResult<Vec<PostRow>> {
         let posts = sqlx::query_as::<_, PostRow>(&format!(
             r#"
             SELECT p.ID AS id, p.post_author AS author_id, p.post_date AS date, p.post_title AS title,
@@ -2238,10 +2203,7 @@ impl Repo for SqliteRepo {
         Ok(posts)
     }
 
-    async fn attachment_by_id(
-        &self,
-        attachment_id: i64,
-    ) -> anyhow::Result<Option<AttachmentSummary>> {
+    async fn attachment_by_id(&self, attachment_id: i64) -> RepoResult<Option<AttachmentSummary>> {
         let row = sqlx::query(&format!(
             r#"
             SELECT CAST(p.ID AS SIGNED) AS id, p.post_title AS title, p.post_name AS slug,
@@ -2275,7 +2237,7 @@ impl Repo for SqliteRepo {
         }
     }
 
-    async fn thumbnail_for_post(&self, post_id: i64) -> anyhow::Result<Option<AttachmentSummary>> {
+    async fn thumbnail_for_post(&self, post_id: i64) -> RepoResult<Option<AttachmentSummary>> {
         let row = sqlx::query(&format!(
             r#"
             SELECT meta_value FROM {postmeta}
@@ -2301,7 +2263,7 @@ impl Repo for SqliteRepo {
         post_id: i64,
         order: &str,
         limit: i64,
-    ) -> anyhow::Result<Vec<CommentRow>> {
+    ) -> RepoResult<Vec<CommentRow>> {
         let order_by = if order.eq_ignore_ascii_case("desc") {
             "ORDER BY comment_date DESC, comment_ID DESC"
         } else {
@@ -2327,7 +2289,7 @@ impl Repo for SqliteRepo {
         Ok(comments)
     }
 
-    async fn list_attachments(&self) -> anyhow::Result<Vec<AttachmentRecord>> {
+    async fn list_attachments(&self) -> RepoResult<Vec<AttachmentRecord>> {
         let rows = sqlx::query_as::<_, AttachmentRecord>(&format!(
             r#"
             SELECT CAST(p.ID AS SIGNED) AS id, p.post_title AS title, p.post_name AS slug,
@@ -2351,7 +2313,7 @@ impl Repo for SqliteRepo {
         Ok(rows)
     }
 
-    async fn create_attachment(&self, request: &AttachmentWriteRequest) -> anyhow::Result<i64> {
+    async fn create_attachment(&self, request: &AttachmentWriteRequest) -> RepoResult<i64> {
         let now = chrono_now_string();
         let guid = format!("/wp-content/uploads/{}", request.file_path);
         let mut tx = self.pool.begin().await?;

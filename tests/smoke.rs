@@ -4,6 +4,8 @@
 //! 仓库内 `src/**#[cfg(test)]` 仍是单元测试层；需要数据库、文件系统或真实 HTTP 服务的
 //! 用例（仓库层读写、处理器路由、媒体上传）在对应切片阶段补到本目录，不走单元测试。
 
+use axum::http::StatusCode;
+use wordpress_rust::error::RepoError;
 use wordpress_rust::models::{AdminCredential, AdminUser};
 use wordpress_rust::util::html_escape;
 
@@ -25,4 +27,20 @@ fn credential_into_user_drops_password_field() {
     assert_eq!(user.id, 7);
     assert_eq!(user.user_login, "admin");
     assert_eq!(user.display_name, "站点管理员");
+}
+
+#[test]
+fn repo_error_maps_to_expected_status() {
+    assert_eq!(
+        RepoError::NotFound("未找到分类或标签".to_string()).status_code(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        RepoError::InvalidInput("参数不合法".to_string()).status_code(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        RepoError::Internal(anyhow::anyhow!("存储失败")).status_code(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
 }
