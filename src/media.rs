@@ -223,6 +223,52 @@ fn ext_of(filename: &str) -> &str {
     filename.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("")
 }
 
+/// 受控文档文件头魔数签名（小写扩展名）。
+const OLE2_SIGNATURE: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+
+/// 校验文档文件头魔数与扩展名一致；txt/csv 纯文本仅拒绝二进制（含 NUL 或非 UTF-8）。
+/// 不符时返回错误说明，落盘前前置拒绝。OOXML（docx/xlsx/pptx）与 zip 同属 PK 容器，不细分内部类型。
+fn document_signature_check(ext: &str, bytes: &[u8]) -> Result<(), String> {
+    let ext = ext.to_ascii_lowercase();
+    match ext.as_str() {
+        "pdf" => {
+            if bytes.starts_with(b"%PDF-") {
+                Ok(())
+            } else {
+                Err("文件不是有效的 PDF（文件头与扩展名不符）".to_string())
+            }
+        }
+        "zip" | "docx" | "xlsx" | "pptx" => {
+            let is_pk = bytes.len() >= 3
+                && bytes[0] == 0x50
+                && bytes[1] == 0x4B
+                && matches!(bytes[2], 0x03 | 0x05 | 0x07);
+            if is_pk {
+                Ok(())
+            } else {
+                Err("文件不是有效的压缩包文档（文件头与扩展名不符）".to_string())
+            }
+        }
+        "doc" | "xls" | "ppt" => {
+            if bytes.starts_with(&OLE2_SIGNATURE) {
+                Ok(())
+            } else {
+                Err("文件不是有效的旧版 Office 文档（文件头与扩展名不符）".to_string())
+            }
+        }
+        "txt" | "csv" => {
+            if bytes.contains(&0u8) {
+                Err("文本类型文件包含二进制数据".to_string())
+            } else if std::str::from_utf8(bytes).is_err() {
+                Err("文本类型文件不是有效的 UTF-8 文本".to_string())
+            } else {
+                Ok(())
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
 fn mime_for_extension(path: &str) -> &'static str {
     let ext = ext_of(path).to_ascii_lowercase();
     match ext.as_str() {
@@ -408,6 +454,7 @@ async fn store_document(
     mime_type: &'static str,
     bytes: &[u8],
 ) -> Result<StoredMedia, String> {
+    document_signature_check(ext, bytes)?;
     let original_stem = FsPath::new(original_filename)
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -1262,5 +1309,70 @@ mod tests {
         assert!(stored.file_abs.exists());
 
         std::fs::remove_dir_all(&dir).expect("应能清理测试目录");
+    }
+
+    #[test]
+    fn document_signature_check_accepts_real_signatures() {
+        let pdf = b"%PDF-1.7 minimal";
+        let zip = [0x50, 0x4B, 0x03, 0x04, 0x14, 0x00].to_vec();
+        let docx = [0x50, 0x4B, 0x03, 0x04, 0x14, 0x00].to_vec();
+        let ole2 = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1].to_vec();
+
+        assert!(document_signature_check("pdf", pdf).is_ok());
+        assert!(document_signature_check("zip", &zip).is_ok());
+        assert!(document_signature_check("docx", &docx).is_ok());
+        assert!(document_signature_check("xlsx", &zip).is_ok());
+        assert!(document_signature_check("pptx", &zip).is_ok());
+        assert!(document_signature_check("doc", &ole2).is_ok());
+        assert!(document_signature_check("xls", &ole2).is_ok());
+        assert!(document_signature_check("ppt", &ole2).is_ok());
+        assert!(document_signature_check("txt", b"plain utf-8 text").is_ok());
+        assert!(document_signature_check("csv", b"a,b,c\n1,2,3").is_ok());
+    }
+
+    #[test]
+    fn document_signature_check_rejects_mismatched_signature() {
+        let plain = b"not a real office file";
+        let pdf = b"%PDF-1.7 x".to_vec();
+        let zip = [0x50, 0x4B, 0x03, 0x04, 0x14, 0x00].to_vec();
+        let ole2 = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1].to_vec();
+
+        // 扩展名与文件头不符：PDF/压缩包/旧版 Office 均应拒绝。
+        assert!(document_signature_check("pdf", plain).is_err());
+        assert!(document_signature_check("docx", plain).is_err());
+        assert!(document_signature_check("xlsx", plain).is_err());
+        assert!(document_signature_check("zip", plain).is_err());
+        assert!(document_signature_check("doc", &zip).is_err());
+        assert!(document_signature_check("xls", &zip).is_err());
+        assert!(document_signature_check("zip", &ole2).is_err());
+        assert!(document_signature_check("pdf", &ole2).is_err());
+
+        // 文本类型拒绝含 NUL 的二进制。
+        let binary = [0x00, 0x01, 0x02, 0xFF].to_vec();
+        assert!(document_signature_check("txt", &binary).is_err());
+        assert!(document_signature_check("csv", &pdf).is_ok());
+    }
+
+    #[tokio::test]
+    async fn store_media_rejects_document_with_wrong_signature() {
+        let dir = test_upload_dir("sig-reject");
+        // 扩展名是 PDF，内容却是纯文本，魔数不符应在落盘前拒绝。
+        let err = store_media(
+            &dir,
+            "fake.pdf",
+            b"plain text disguised as pdf",
+            &default_allowed(),
+        )
+        .await
+        .expect_err("魔数不符的文档应被拒绝");
+        assert!(err.contains("文件头与扩展名不符"));
+        assert!(
+            !dir.join("2026").exists()
+                || std::fs::read_dir(dir.join("2026"))
+                    .unwrap()
+                    .next()
+                    .is_none()
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
