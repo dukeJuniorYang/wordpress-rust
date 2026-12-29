@@ -4,6 +4,7 @@ use axum::{
     http::{StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
+use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
@@ -178,8 +179,11 @@ fn detect_image_type(bytes: &[u8]) -> Result<(ImageFormat, &'static str, &'stati
 }
 
 /// 解码图片并按 EXIF 方向在内存中转正；派生档与元数据宽高基于转正后的图。
-/// 原始上传字节仍原样落盘，本函数不重编码原图、也不清除其中的方向标记。
-fn decode_normalized(bytes: &[u8], format: ImageFormat) -> Result<DynamicImage, String> {
+/// 返回转正后的图与解析到的方向标记，供判断原图是否需要重编码落盘。
+fn decode_normalized(
+    bytes: &[u8],
+    format: ImageFormat,
+) -> Result<(DynamicImage, Orientation), String> {
     let reader = image::ImageReader::with_format(Cursor::new(bytes), format);
     let mut decoder = reader
         .into_decoder()
@@ -190,7 +194,7 @@ fn decode_normalized(bytes: &[u8], format: ImageFormat) -> Result<DynamicImage, 
     let mut img =
         DynamicImage::from_decoder(decoder).map_err(|err| format!("图片解码失败：{err}"))?;
     img.apply_orientation(orientation);
-    Ok(img)
+    Ok((img, orientation))
 }
 
 fn sanitize_stem(input: &str) -> String {
@@ -330,6 +334,23 @@ fn save_image(img: &DynamicImage, path: &FsPath, mime: &str) -> Result<(), Strin
     result.map_err(|err| format!("生成缩略图失败：{err}"))
 }
 
+/// 把转正后的图按原 MIME 重编码到内存字节。
+/// 方向非平凡时用于写回原图；从像素重新编码，天然不再携带原 EXIF 方向标记。
+fn encode_image(img: &DynamicImage, mime: &str) -> Result<Vec<u8>, String> {
+    let mut cursor = Cursor::new(Vec::new());
+    let result = match mime {
+        "image/png" => img.write_to(&mut cursor, ImageFormat::Png),
+        "image/jpeg" => {
+            DynamicImage::ImageRgb8(img.to_rgb8()).write_to(&mut cursor, ImageFormat::Jpeg)
+        }
+        "image/gif" => img.write_to(&mut cursor, ImageFormat::Gif),
+        "image/webp" => img.write_to(&mut cursor, ImageFormat::WebP),
+        _ => return Err(format!("不支持的原图重编码格式：{mime}")),
+    };
+    result.map_err(|err| format!("原图重编码失败：{err}"))?;
+    Ok(cursor.into_inner())
+}
+
 /// 按 WP 尺寸口径生成一档派生图：保持比例 fit 到 `max` 边界内，不放大原图；
 /// 原图某边未超过 `max` 时返回 `None`，不落第二档文件。
 fn build_derived_size(
@@ -404,7 +425,7 @@ async fn store_image(
     bytes: &[u8],
 ) -> Result<StoredMedia, String> {
     let (format, mime_type, ext) = detect_image_type(bytes)?;
-    let img = decode_normalized(bytes, format)?;
+    let (img, orientation) = decode_normalized(bytes, format)?;
     let width = img.width();
     let height = img.height();
     if width == 0 || height == 0 {
@@ -438,7 +459,16 @@ async fn store_image(
     }
 
     let relative_file = format!("{year_month}/{base}.{ext}");
-    if let Err(err) = tokio::fs::write(&file_abs, bytes).await {
+
+    // 方向非平凡：转正图重编码写回原图，清除原 EXIF 方向标记；平凡方向保留上传字节。
+    let (original_bytes, filesize) = if orientation == Orientation::NoTransforms {
+        (bytes.to_vec(), bytes.len() as u64)
+    } else {
+        let encoded = encode_image(&img, mime_type)?;
+        let filesize = encoded.len() as u64;
+        (encoded, filesize)
+    };
+    if let Err(err) = tokio::fs::write(&file_abs, &original_bytes).await {
         return Err(format!("写入上传文件失败：{err}"));
     }
 
@@ -469,7 +499,7 @@ async fn store_image(
         file: relative_file.clone(),
         width,
         height,
-        filesize: bytes.len() as u64,
+        filesize,
         sizes,
     };
 
@@ -1521,7 +1551,8 @@ mod tests {
     #[test]
     fn decode_normalized_keeps_dimensions_without_exif_orientation() {
         let bytes = png_bytes(300, 200);
-        let img = decode_normalized(&bytes, ImageFormat::Png).expect("PNG 应能解码");
+        let (img, orientation) = decode_normalized(&bytes, ImageFormat::Png).expect("PNG 应能解码");
+        assert_eq!(orientation, Orientation::NoTransforms);
         assert_eq!((img.width(), img.height()), (300, 200));
     }
 
@@ -1572,12 +1603,43 @@ mod tests {
     #[test]
     fn decode_normalized_rotates_exif_orientation_and_swaps_dimensions() {
         let jpeg = jpeg_with_exif_orientation(6); // Rotate90
-        let img = decode_normalized(&jpeg, ImageFormat::Jpeg).expect("带 EXIF 的 JPEG 应能解码");
+        let (img, orientation) =
+            decode_normalized(&jpeg, ImageFormat::Jpeg).expect("带 EXIF 的 JPEG 应能解码");
+        assert_eq!(orientation, Orientation::Rotate90);
         assert_eq!((img.width(), img.height()), (200, 300));
 
         // 对照：orientation=1（NoTransforms）时尺寸保持，说明互换由方向标记驱动。
         let upright = jpeg_with_exif_orientation(1);
-        let img1 = decode_normalized(&upright, ImageFormat::Jpeg).expect("直立 JPEG 应能解码");
+        let (img1, orientation1) =
+            decode_normalized(&upright, ImageFormat::Jpeg).expect("直立 JPEG 应能解码");
+        assert_eq!(orientation1, Orientation::NoTransforms);
         assert_eq!((img1.width(), img1.height()), (300, 200));
+    }
+
+    #[tokio::test]
+    async fn store_image_reencodes_non_trivial_orientation_and_clears_exif() {
+        let dir = test_upload_dir("reencode");
+        let jpeg = jpeg_with_exif_orientation(6); // Rotate90，300×200
+        let stored = store_media(&dir, "rotated.jpg", &jpeg, &default_allowed())
+            .await
+            .expect("带方向 JPEG 应能存储");
+
+        assert_eq!((stored.metadata.width, stored.metadata.height), (200, 300));
+        assert!(stored.metadata.filesize > 0);
+
+        // 落盘原图已是重编码结果：再解码方向标记应为 NoTransforms，尺寸保持转正后。
+        let written = tokio::fs::read(&stored.file_abs)
+            .await
+            .expect("应能读回原图文件");
+        let (img, orientation) =
+            decode_normalized(&written, ImageFormat::Jpeg).expect("重编码原图应能解码");
+        assert_eq!(
+            orientation,
+            Orientation::NoTransforms,
+            "重编码后应清除原方向标记"
+        );
+        assert_eq!((img.width(), img.height()), (200, 300));
+
+        std::fs::remove_dir_all(&dir).expect("应能清理测试目录");
     }
 }
