@@ -167,6 +167,7 @@ cargo test
 - `scripts/Invoke-MediaAllowedTypesAcceptance.ps1`：收窄允许类型清单为仅图片后上传 txt 返回 400、图片仍可上传，恢复基线清单后 txt 可上传；核验清单规范化与回退，验收后清理并回退设置与基线。
 - `scripts/Invoke-MediaDocumentSignatureAcceptance.ps1`：真实魔数文档（PDF 头、PK 容器、OLE2 复合文档）可落库；扩展名与文件头不符（纯文本伪装 PDF/docx、PK 伪装 doc、OLE2 伪装 zip）返回 400 且不落库，验收后清理并回退基线。
 - `scripts/Invoke-LikeEscapeAcceptance.ps1`：关键词中的下划线 `alpha_beta` 与百分号 `50%` 按字面量命中目标附件，不误命中通配诱饵附件，验收后清理临时附件与物理文件并回退基线。
+- `scripts/Invoke-AdminGuardAcceptance.ps1`：遍历全部后台页面与 GET API，未登录页面 303 跳 `/admin/login`、API 返回 401；只读不落库、无需清理回退。
 
 ## 文档索引
 
