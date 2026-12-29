@@ -43,6 +43,9 @@ pub enum Capability {
     AccessAdmin,
 }
 
+/// WP 单站点管理员角色名（存于 `wp_usermeta` 的 `wp_capabilities` 元键）。
+const ROLE_ADMINISTRATOR: &str = "administrator";
+
 /// 会话用户持有的能力集合（位标记）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Capabilities {
@@ -60,12 +63,42 @@ impl Capabilities {
         Self { bits: 0 }
     }
 
+    /// 按 WP 角色名集合映射能力集：仅命中管理员角色时挂后台基础能力，其余角色为空集。
+    pub fn from_role_names(roles: &[String]) -> Self {
+        if roles.iter().any(|role| role == ROLE_ADMINISTRATOR) {
+            Self::administrator()
+        } else {
+            Self::empty()
+        }
+    }
+
     pub fn has(&self, capability: Capability) -> bool {
         let mask = match capability {
             Capability::AccessAdmin => 1 << 0,
         };
         (self.bits & mask) != 0
     }
+}
+
+/// 解析 `wp_usermeta` 中 `wp_capabilities` 的 PHP 序列化数组，提取角色名集合。
+///
+/// 一期只识别字符串键（`s:<len>:"<role>";`），不做完整 PHP 反序列化；值为布尔项，
+/// 角色名均以引号包裹。解析结果去重、保持出现顺序。
+pub fn wp_capability_roles(meta_value: &str) -> Vec<String> {
+    let mut roles = Vec::new();
+    let mut rest = meta_value;
+    while let Some(start) = rest.find('"') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('"') else {
+            break;
+        };
+        let role = after[..end].trim().to_string();
+        if !role.is_empty() && !roles.iter().any(|r| r == &role) {
+            roles.push(role);
+        }
+        rest = &after[end + 1..];
+    }
+    roles
 }
 
 /// 后台登录账号的最小只读视图；不含邮箱、密码哈希等敏感列。
@@ -87,12 +120,18 @@ pub struct AdminCredential {
 }
 
 impl AdminCredential {
+    /// 转换为会话用户；沿用现状口径挂管理员能力集（兼容缺角色元数据的回退场景）。
     pub fn into_user(self) -> AdminUser {
+        self.into_user_with_capabilities(Capabilities::administrator())
+    }
+
+    /// 按已解析的能力集转换为会话用户。
+    pub fn into_user_with_capabilities(self, capabilities: Capabilities) -> AdminUser {
         AdminUser {
             id: self.id,
             user_login: self.user_login,
             display_name: self.display_name,
-            capabilities: Capabilities::administrator(),
+            capabilities,
         }
     }
 }
@@ -322,4 +361,47 @@ pub struct CommentWriteRequest {
     pub post_id: i64,
     pub author: String,
     pub content: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_administrator_role_from_serialized_capabilities() {
+        let serialized = "a:1:{s:13:\"administrator\";b:1;}";
+        assert_eq!(
+            wp_capability_roles(serialized),
+            vec!["administrator".to_string()]
+        );
+    }
+
+    #[test]
+    fn parses_multiple_roles_and_deduplicates() {
+        let serialized = "a:2:{s:6:\"editor\";b:1;s:13:\"administrator\";b:1;s:6:\"editor\";b:1;}";
+        let roles = wp_capability_roles(serialized);
+        assert_eq!(
+            roles,
+            vec!["editor".to_string(), "administrator".to_string()]
+        );
+    }
+
+    #[test]
+    fn empty_or_garbled_value_yields_no_roles() {
+        assert!(wp_capability_roles("").is_empty());
+        assert!(wp_capability_roles("not-a-serialized-array").is_empty());
+        assert!(wp_capability_roles("a:0:{}").is_empty());
+    }
+
+    #[test]
+    fn role_names_map_to_capability_set() {
+        let admin = Capabilities::from_role_names(&["administrator".to_string()]);
+        assert!(admin.has(Capability::AccessAdmin));
+
+        let editor = Capabilities::from_role_names(&["editor".to_string(), "author".to_string()]);
+        assert!(!editor.has(Capability::AccessAdmin));
+
+        let empty = Capabilities::from_role_names(&[]);
+        assert!(!empty.has(Capability::AccessAdmin));
+    }
 }

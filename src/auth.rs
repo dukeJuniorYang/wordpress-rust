@@ -24,7 +24,7 @@ use axum::{
 };
 use serde_json::json;
 
-use crate::models::{AdminUser, Capability};
+use crate::models::{AdminUser, Capabilities, Capability, wp_capability_roles};
 use crate::password_hash::{hash_wp_password, password_needs_rehash, verify_wp_password};
 use crate::state::AppState;
 
@@ -82,6 +82,24 @@ impl LoginError {
 }
 
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// 由角色元数据解析会话能力集。
+///
+/// 缺元键、空值或解析不出角色名时回退管理员（保持现状兼容）；解析出角色集合但不含
+/// 管理员角色时挂空能力集。细分能力路由本期不接。
+fn capabilities_from_meta(meta: Option<String>) -> Capabilities {
+    match meta {
+        Some(value) => {
+            let roles = wp_capability_roles(&value);
+            if roles.is_empty() {
+                Capabilities::administrator()
+            } else {
+                Capabilities::from_role_names(&roles)
+            }
+        }
+        None => Capabilities::administrator(),
+    }
+}
 
 /// 生成会话令牌。使用带随机种子的 SipHash 混合计数器与单调时钟，输出 32 位十六进制。
 fn new_token() -> String {
@@ -330,6 +348,18 @@ pub async fn admin_login_submit(
             .into_response();
     };
 
+    let capabilities = match state.repo.user_capabilities_meta(credential.id).await {
+        Ok(meta) => capabilities_from_meta(meta),
+        Err(err) => {
+            error!(error = %err, "admin login role lookup failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html(render_login_page(Some("服务器读取数据失败"))),
+            )
+                .into_response();
+        }
+    };
+
     // 对齐 WP 6.8+：登录成功后若旧哈希需要升级，重算为当前默认 $wp$2y$12$ 并回写；
     // 回写失败只记录日志，不阻断本次登录。
     if password_needs_rehash(&credential.user_pass) {
@@ -349,7 +379,9 @@ pub async fn admin_login_submit(
     }
 
     state.auth.record_success();
-    let token = state.auth.login(credential.into_user());
+    let token = state
+        .auth
+        .login(credential.into_user_with_capabilities(capabilities));
     let mut response = Redirect::to("/admin/posts").into_response();
     if let Some(cookie) = session_cookie(&token, SESSION_TTL.as_secs() as i64) {
         response.headers_mut().insert(header::SET_COOKIE, cookie);

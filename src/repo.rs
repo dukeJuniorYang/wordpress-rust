@@ -14,6 +14,23 @@ use crate::models::{
 };
 use crate::seed::load_seed;
 
+/// 从 usermeta 表名推导前缀，拼出 `wp_capabilities` 元键（多站点为 `{prefix}capabilities`）。
+fn capabilities_meta_key(usermeta_table: &str) -> String {
+    let prefix = usermeta_table.strip_suffix("usermeta").unwrap_or("wp_");
+    format!("{prefix}capabilities")
+}
+
+/// 判断 SQLx 错误是否为「数据表不存在」；样例库可能尚未建 usermeta，按缺角色元数据回退。
+fn is_unknown_table_error(err: &sqlx::Error) -> bool {
+    let Some(db) = err.as_database_error() else {
+        return false;
+    };
+    let message = db.message().to_lowercase();
+    message.contains("doesn't exist")
+        || message.contains("no such table")
+        || message.contains("unknown table")
+}
+
 fn normalize_post_status(status: &str) -> String {
     match status {
         "publish" | "draft" | "pending" | "private" | "future" | "trash" => status.to_string(),
@@ -217,6 +234,8 @@ pub trait Repo: Send + Sync {
     async fn author(&self, author_id: i64) -> RepoResult<Author>;
     async fn author_by_nicename(&self, nicename: &str) -> RepoResult<Option<Author>>;
     async fn admin_credentials_by_login(&self, login: &str) -> RepoResult<Option<AdminCredential>>;
+    /// 读取用户 `wp_capabilities` 元键值（PHP 序列化数组）；缺表/缺键返回 `Ok(None)`。
+    async fn user_capabilities_meta(&self, user_id: i64) -> RepoResult<Option<String>>;
     async fn update_user_password_hash(&self, user_id: i64, password_hash: &str) -> RepoResult<()>;
     async fn list_posts_by_author(
         &self,
@@ -334,6 +353,7 @@ pub struct MysqlRepo {
     term_relationships: String,
     comments: String,
     postmeta: String,
+    usermeta: String,
 }
 
 #[allow(dead_code)]
@@ -355,6 +375,7 @@ impl MysqlRepo {
             term_relationships: config.table("term_relationships"),
             comments: config.table("comments"),
             postmeta: config.table("postmeta"),
+            usermeta: config.table("usermeta"),
         })
     }
 
@@ -388,6 +409,7 @@ pub struct SqliteRepo {
     term_relationships: String,
     comments: String,
     postmeta: String,
+    usermeta: String,
 }
 
 impl SqliteRepo {
@@ -412,6 +434,7 @@ impl SqliteRepo {
             term_relationships: config.table("term_relationships"),
             comments: config.table("comments"),
             postmeta: config.table("postmeta"),
+            usermeta: config.table("usermeta"),
         };
         repo.init_schema().await?;
         repo.seed_from_json().await?;
@@ -514,6 +537,13 @@ impl SqliteRepo {
                 meta_value TEXT NOT NULL DEFAULT ''
             );
 
+            CREATE TABLE IF NOT EXISTS {usermeta} (
+                umeta_id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL DEFAULT 0,
+                meta_key TEXT NOT NULL DEFAULT '',
+                meta_value TEXT NOT NULL DEFAULT ''
+            );
+
             CREATE TABLE IF NOT EXISTS {comments} (
                 comment_ID INTEGER PRIMARY KEY,
                 comment_post_ID INTEGER NOT NULL DEFAULT 0,
@@ -548,6 +578,7 @@ impl SqliteRepo {
             term_relationships = self.term_relationships,
             comments = self.comments,
             postmeta = self.postmeta,
+            usermeta = self.usermeta,
         ))
         .execute(&self.pool)
         .await?;
@@ -616,6 +647,16 @@ impl SqliteRepo {
             .bind(&user.user_url)
             .bind(&user.user_registered)
             .bind(&user.display_name)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(&format!(
+                "INSERT INTO {usermeta} (user_id, meta_key, meta_value) VALUES (?, ?, ?)",
+                usermeta = self.usermeta,
+            ))
+            .bind(user.id)
+            .bind(capabilities_meta_key(&self.usermeta))
+            .bind("a:1:{s:13:\"administrator\";b:1;}")
             .execute(&mut *tx)
             .await?;
         }
@@ -903,6 +944,28 @@ impl Repo for MysqlRepo {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row)
+    }
+
+    async fn user_capabilities_meta(&self, user_id: i64) -> RepoResult<Option<String>> {
+        let meta_key = capabilities_meta_key(&self.usermeta);
+        let result = sqlx::query(&format!(
+            "SELECT meta_value FROM {usermeta} WHERE user_id = ? AND meta_key = ? LIMIT 1",
+            usermeta = self.usermeta,
+        ))
+        .bind(user_id)
+        .bind(meta_key)
+        .fetch_optional(&self.pool)
+        .await;
+
+        let row = match result {
+            Ok(row) => row,
+            Err(err) if is_unknown_table_error(&err) => return Ok(None),
+            Err(err) => return Err(RepoError::from(err)),
+        };
+
+        Ok(row
+            .map(|row| row.try_get::<String, _>("meta_value"))
+            .transpose()?)
     }
 
     async fn update_user_password_hash(&self, user_id: i64, password_hash: &str) -> RepoResult<()> {
@@ -2135,6 +2198,28 @@ impl Repo for SqliteRepo {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row)
+    }
+
+    async fn user_capabilities_meta(&self, user_id: i64) -> RepoResult<Option<String>> {
+        let meta_key = capabilities_meta_key(&self.usermeta);
+        let result = sqlx::query(&format!(
+            "SELECT meta_value FROM {usermeta} WHERE user_id = ? AND meta_key = ? LIMIT 1",
+            usermeta = self.usermeta,
+        ))
+        .bind(user_id)
+        .bind(meta_key)
+        .fetch_optional(&self.pool)
+        .await;
+
+        let row = match result {
+            Ok(row) => row,
+            Err(err) if is_unknown_table_error(&err) => return Ok(None),
+            Err(err) => return Err(RepoError::from(err)),
+        };
+
+        Ok(row
+            .map(|row| row.try_get::<String, _>("meta_value"))
+            .transpose()?)
     }
 
     async fn update_user_password_hash(&self, user_id: i64, password_hash: &str) -> RepoResult<()> {

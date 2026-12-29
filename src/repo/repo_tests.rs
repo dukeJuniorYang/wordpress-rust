@@ -822,6 +822,29 @@ async fn admin_password_hash_can_be_upgraded_after_login() {
 }
 
 #[tokio::test]
+async fn capabilities_meta_seeded_for_admin_and_missing_for_unknown_user() {
+    let repo = sqlite_repo().await;
+    let admin = repo
+        .admin_credentials_by_login("admin")
+        .await
+        .expect("读取登录账号失败")
+        .expect("admin 账号存在");
+
+    let meta = repo
+        .user_capabilities_meta(admin.id)
+        .await
+        .expect("读取角色元键失败");
+    let value = meta.expect("种子用户应带 capabilities 元键");
+    assert!(value.contains("administrator"));
+
+    let unknown = repo
+        .user_capabilities_meta(999_999)
+        .await
+        .expect("未知用户不应报错");
+    assert!(unknown.is_none());
+}
+
+#[tokio::test]
 async fn post_can_be_trashed_and_deleted_permanently() {
     let repo = sqlite_repo().await;
     let before = repo
