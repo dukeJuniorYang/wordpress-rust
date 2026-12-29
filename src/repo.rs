@@ -99,6 +99,13 @@ fn normalize_show_on_front(value: &str) -> String {
     }
 }
 
+fn normalize_comment_status(value: &str) -> String {
+    match value {
+        "open" | "closed" => value.to_string(),
+        _ => "open".to_string(),
+    }
+}
+
 fn normalize_taxonomy(value: &str) -> String {
     match value {
         "category" | "post_tag" => value.to_string(),
@@ -151,6 +158,16 @@ fn options_from_map(map: &HashMap<String, String>) -> SiteOptions {
     // WP `comment_previously_approved` 缺省开启；仅显式 "0" 视为关闭。
     let comment_previously_approved = get("comment_previously_approved") != "0";
     let moderation_keys = get("moderation_keys");
+    let admin_email = get("admin_email");
+    let default_category = get("default_category").parse::<i64>().unwrap_or(1).max(0);
+    let page_for_privacy_policy = get("wp_page_for_privacy_policy")
+        .parse::<i64>()
+        .unwrap_or(0)
+        .max(0);
+    let blog_public = get("blog_public") != "0";
+    let default_comment_status = normalize_comment_status(&get("default_comment_status"));
+    let thumbnail_size_w = get("thumbnail_size_w").parse::<i64>().unwrap_or(150).max(0);
+    let thumbnail_size_h = get("thumbnail_size_h").parse::<i64>().unwrap_or(150).max(0);
 
     SiteOptions {
         title: get("blogname"),
@@ -192,6 +209,13 @@ fn options_from_map(map: &HashMap<String, String>) -> SiteOptions {
         comment_moderation,
         comment_previously_approved,
         moderation_keys,
+        admin_email,
+        default_category,
+        page_for_privacy_policy,
+        blog_public,
+        default_comment_status,
+        thumbnail_size_w,
+        thumbnail_size_h,
     }
 }
 
@@ -934,6 +958,35 @@ impl Repo for MysqlRepo {
             (
                 "moderation_keys",
                 request.moderation_keys.trim().to_string(),
+            ),
+            ("admin_email", request.admin_email.trim().to_string()),
+            (
+                "default_category",
+                request.default_category.max(0).to_string(),
+            ),
+            (
+                "wp_page_for_privacy_policy",
+                request.page_for_privacy_policy.max(0).to_string(),
+            ),
+            (
+                "blog_public",
+                if request.blog_public {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                },
+            ),
+            (
+                "default_comment_status",
+                normalize_comment_status(&request.default_comment_status),
+            ),
+            (
+                "thumbnail_size_w",
+                request.thumbnail_size_w.max(0).to_string(),
+            ),
+            (
+                "thumbnail_size_h",
+                request.thumbnail_size_h.max(0).to_string(),
             ),
         ];
 
@@ -2604,6 +2657,35 @@ impl Repo for SqliteRepo {
             (
                 "moderation_keys",
                 request.moderation_keys.trim().to_string(),
+            ),
+            ("admin_email", request.admin_email.trim().to_string()),
+            (
+                "default_category",
+                request.default_category.max(0).to_string(),
+            ),
+            (
+                "wp_page_for_privacy_policy",
+                request.page_for_privacy_policy.max(0).to_string(),
+            ),
+            (
+                "blog_public",
+                if request.blog_public {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                },
+            ),
+            (
+                "default_comment_status",
+                normalize_comment_status(&request.default_comment_status),
+            ),
+            (
+                "thumbnail_size_w",
+                request.thumbnail_size_w.max(0).to_string(),
+            ),
+            (
+                "thumbnail_size_h",
+                request.thumbnail_size_h.max(0).to_string(),
             ),
         ];
 

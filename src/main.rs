@@ -1509,33 +1509,58 @@ fn render_detail(options: &SiteOptions, detail: &PostDetail, pending_notice: boo
 }
 
 fn render_settings_page(options: &SiteOptions) -> String {
+    let blog_public_checked = if options.blog_public { "checked" } else { "" };
+    let comment_status_open = selected(options.default_comment_status == "open");
+    let comment_status_closed = selected(options.default_comment_status == "closed");
     format!(
         r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>站点设置</title>
-<style>body{{max-width:760px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input,select,textarea{{width:100%}}button{{margin-top:16px}}.note{{color:#666}}</style>
+<style>body{{max-width:760px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input,select,textarea{{width:100%}}button{{margin-top:16px}}.note{{color:#666}}section{{margin-top:24px;border-top:1px solid #eee;padding-top:12px}}h2{{font-size:16px}}</style>
 <body>
 <h1>站点设置</h1>
-<p class="note">最小设置读写：仅覆盖一期已读取的 `wp_options` 字段；站点标题、URL、每页文章数、固定链接、分类/标签基数、时区、日期时间、评论配置和首页展示方式。</p>
+<p class="note">最小设置读写：覆盖一期已读取的 `wp_options` 字段，按常规 / 撰写 / 媒体 / 讨论 / 隐私分组。</p>
 <form method="post" action="/admin/api/settings">
-  <label>站点标题<input name="title" value="{title}"></label>
-  <label>标语<input name="tagline" value="{tagline}"></label>
-  <label>站点首页 URL<input name="home" value="{home}"></label>
-  <label>站点地址 URL<input name="site_url" value="{site_url}"></label>
-  <label>每页文章数<input name="posts_per_page" type="number" min="1" value="{posts_per_page}"></label>
-  <label>固定链接结构<input name="permalink_structure" value="{permalink}"></label>
-  <label>分类基数<input name="category_base" value="{category_base}"></label>
-  <label>标签基数<input name="tag_base" value="{tag_base}"></label>
-  <label>时区字符串<input name="timezone_string" value="{timezone}"></label>
-  <label>GMT 偏移<input name="gmt_offset" type="number" step="0.5" value="{gmt_offset}"></label>
-  <label>日期格式<input name="date_format" value="{date_format}"></label>
-  <label>时间格式<input name="time_format" value="{time_format}"></label>
-  <label>每页评论数<input name="comments_per_page" type="number" min="1" value="{comments_per_page}"></label>
-  <label>评论排序<select name="comment_order"><option value="asc" {asc}>升序</option><option value="desc" {desc}>降序</option></select></label>
-  <label>嵌套评论<input type="checkbox" name="thread_comments" value="1" {thread_checked}></label>
-  <label>嵌套评论深度<input name="thread_comments_depth" type="number" min="1" max="10" value="{thread_depth}"></label>
-  <label>首页展示<select name="show_on_front"><option value="posts" {show_posts}>最新文章</option><option value="page" {show_page}>静态页面</option></select></label>
-  <label>首页页面 ID<input name="page_on_front" type="number" min="0" value="{page_on_front}"></label>
-  <label>文章页 ID<input name="page_for_posts" type="number" min="0" value="{page_for_posts}"></label>
-  <label>允许上传类型（扩展名逗号分隔，留空用默认全集）<input name="allowed_upload_mimes" value="{allowed_mimes}" placeholder="{default_mimes}"></label>
+  <section><h2>常规</h2>
+    <label>站点标题<input name="title" value="{title}"></label>
+    <label>标语<input name="tagline" value="{tagline}"></label>
+    <label>站点首页 URL<input name="home" value="{home}"></label>
+    <label>站点地址 URL<input name="site_url" value="{site_url}"></label>
+    <label>管理员邮箱<input name="admin_email" type="email" value="{admin_email}"></label>
+    <label><input type="checkbox" name="blog_public" value="1" {blog_public_checked}> 允许搜索引擎收录</label>
+  </section>
+  <section><h2>撰写</h2>
+    <label>新文章默认分类 ID<input name="default_category" type="number" min="0" value="{default_category}"></label>
+  </section>
+  <section><h2>媒体</h2>
+    <label>缩略图宽度（像素）<input name="thumbnail_size_w" type="number" min="0" value="{thumb_w}"></label>
+    <label>缩略图高度（像素）<input name="thumbnail_size_h" type="number" min="0" value="{thumb_h}"></label>
+    <label>允许上传类型（扩展名逗号分隔，留空用默认全集）<input name="allowed_upload_mimes" value="{allowed_mimes}" placeholder="{default_mimes}"></label>
+  </section>
+  <section><h2>讨论</h2>
+    <label>每页评论数<input name="comments_per_page" type="number" min="1" value="{comments_per_page}"></label>
+    <label>评论排序<select name="comment_order"><option value="asc" {asc}>升序</option><option value="desc" {desc}>降序</option></select></label>
+    <label>新评论默认状态<select name="default_comment_status"><option value="open" {status_open}>允许评论</option><option value="closed" {status_closed}>关闭评论</option></select></label>
+    <label>嵌套评论<input type="checkbox" name="thread_comments" value="1" {thread_checked}></label>
+    <label>嵌套评论深度<input name="thread_comments_depth" type="number" min="1" max="10" value="{thread_depth}"></label>
+    <label>评论先入待审<input type="checkbox" name="comment_moderation" value="1" {moderation_checked}></label>
+    <label>曾批准作者豁免<input type="checkbox" name="comment_previously_approved" value="1" {previously_checked}></label>
+    <label>审核黑名单关键词（换行 / 空白分隔）<textarea name="moderation_keys" rows="3">{moderation_keys}</textarea></label>
+  </section>
+  <section><h2>隐私</h2>
+    <label>隐私政策页页面 ID<input name="page_for_privacy_policy" type="number" min="0" value="{privacy_page}"></label>
+  </section>
+  <section><h2>展示与链接</h2>
+    <label>每页文章数<input name="posts_per_page" type="number" min="1" value="{posts_per_page}"></label>
+    <label>首页展示<select name="show_on_front"><option value="posts" {show_posts}>最新文章</option><option value="page" {show_page}>静态页面</option></select></label>
+    <label>首页页面 ID<input name="page_on_front" type="number" min="0" value="{page_on_front}"></label>
+    <label>文章页 ID<input name="page_for_posts" type="number" min="0" value="{page_for_posts}"></label>
+    <label>固定链接结构<input name="permalink_structure" value="{permalink}"></label>
+    <label>分类基数<input name="category_base" value="{category_base}"></label>
+    <label>标签基数<input name="tag_base" value="{tag_base}"></label>
+    <label>时区字符串<input name="timezone_string" value="{timezone}"></label>
+    <label>GMT 偏移<input name="gmt_offset" type="number" step="0.5" value="{gmt_offset}"></label>
+    <label>日期格式<input name="date_format" value="{date_format}"></label>
+    <label>时间格式<input name="time_format" value="{time_format}"></label>
+  </section>
   <button type="submit">保存设置</button>
 </form>
 <p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/media">媒体</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
@@ -1544,7 +1569,41 @@ fn render_settings_page(options: &SiteOptions) -> String {
         tagline = html_escape(&options.tagline),
         home = html_escape(&options.home),
         site_url = html_escape(&options.site_url),
+        admin_email = html_escape(&options.admin_email),
+        blog_public_checked = blog_public_checked,
+        default_category = options.default_category,
+        thumb_w = options.thumbnail_size_w,
+        thumb_h = options.thumbnail_size_h,
+        allowed_mimes = html_escape(&options.allowed_upload_mimes),
+        default_mimes = crate::models::DEFAULT_ALLOWED_UPLOAD_MIMES,
+        comments_per_page = options.comments_per_page,
+        asc = selected(options.comment_order == "asc"),
+        desc = selected(options.comment_order == "desc"),
+        status_open = comment_status_open,
+        status_closed = comment_status_closed,
+        thread_checked = if options.thread_comments {
+            "checked"
+        } else {
+            ""
+        },
+        thread_depth = options.thread_comments_depth,
+        moderation_checked = if options.comment_moderation {
+            "checked"
+        } else {
+            ""
+        },
+        previously_checked = if options.comment_previously_approved {
+            "checked"
+        } else {
+            ""
+        },
+        moderation_keys = html_escape(&options.moderation_keys),
+        privacy_page = options.page_for_privacy_policy,
         posts_per_page = options.posts_per_page,
+        show_posts = selected(options.show_on_front == "posts"),
+        show_page = selected(options.show_on_front == "page"),
+        page_on_front = options.page_on_front,
+        page_for_posts = options.page_for_posts,
         permalink = html_escape(&options.permalink_structure),
         category_base = html_escape(&options.category_base),
         tag_base = html_escape(&options.tag_base),
@@ -1552,21 +1611,6 @@ fn render_settings_page(options: &SiteOptions) -> String {
         gmt_offset = options.gmt_offset,
         date_format = html_escape(&options.date_format),
         time_format = html_escape(&options.time_format),
-        comments_per_page = options.comments_per_page,
-        asc = selected(options.comment_order == "asc"),
-        desc = selected(options.comment_order == "desc"),
-        thread_checked = if options.thread_comments {
-            "checked"
-        } else {
-            ""
-        },
-        thread_depth = options.thread_comments_depth,
-        show_posts = selected(options.show_on_front == "posts"),
-        show_page = selected(options.show_on_front == "page"),
-        page_on_front = options.page_on_front,
-        page_for_posts = options.page_for_posts,
-        allowed_mimes = html_escape(&options.allowed_upload_mimes),
-        default_mimes = crate::models::DEFAULT_ALLOWED_UPLOAD_MIMES,
     )
 }
 

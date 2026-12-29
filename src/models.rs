@@ -35,6 +35,19 @@ pub struct SiteOptions {
     pub comment_previously_approved: bool,
     /// 审核黑名单关键词（换行 / 空白分隔）；命中任一即入待审（对齐 WP `moderation_keys`）。
     pub moderation_keys: String,
+    /// 站点管理员邮箱（对齐 WP `admin_email`）。
+    pub admin_email: String,
+    /// 新文章默认分类 ID（对齐 WP `default_category`；缺省 1，即未分类）。
+    pub default_category: i64,
+    /// 隐私政策页页面 ID（对齐 WP `wp_page_for_privacy_policy`；0 表示未设置）。
+    pub page_for_privacy_policy: i64,
+    /// 搜索引擎可见性：关闭时告知搜索引擎不收录（对齐 WP `blog_public`，缺省开启）。
+    pub blog_public: bool,
+    /// 新评论默认状态（对齐 WP `default_comment_status`）：`open` / `closed`。
+    pub default_comment_status: String,
+    /// 缩略图宽 / 高（像素，对齐 WP `thumbnail_size_w` / `thumbnail_size_h`）。
+    pub thumbnail_size_w: i64,
+    pub thumbnail_size_h: i64,
 }
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
@@ -550,6 +563,26 @@ pub struct SettingsWriteRequest {
     /// 审核黑名单关键词（`moderation_keys`）。
     #[serde(default)]
     pub moderation_keys: String,
+    /// 站点管理员邮箱（`admin_email`）。
+    #[serde(default)]
+    pub admin_email: String,
+    /// 新文章默认分类 ID（`default_category`）。
+    #[serde(default)]
+    pub default_category: i64,
+    /// 隐私政策页页面 ID（`wp_page_for_privacy_policy`）。
+    #[serde(default)]
+    pub page_for_privacy_policy: i64,
+    /// 搜索引擎可见性（`blog_public`，缺省开启）。
+    #[serde(default = "default_true")]
+    pub blog_public: bool,
+    /// 新评论默认状态（`default_comment_status`）：`open` / `closed`。
+    #[serde(default)]
+    pub default_comment_status: String,
+    /// 缩略图宽 / 高（像素）。
+    #[serde(default)]
+    pub thumbnail_size_w: i64,
+    #[serde(default)]
+    pub thumbnail_size_h: i64,
 }
 
 /// `comment_previously_approved` 缺省回退值：WP 默认开启豁免。

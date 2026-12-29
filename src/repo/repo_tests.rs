@@ -1351,6 +1351,13 @@ async fn settings_save_and_read_back_persists_minimal_config() {
         comment_moderation: true,
         comment_previously_approved: false,
         moderation_keys: "spam, casino".to_string(),
+        admin_email: "admin@example.test".to_string(),
+        default_category: 2,
+        page_for_privacy_policy: 3,
+        blog_public: false,
+        default_comment_status: "closed".to_string(),
+        thumbnail_size_w: 120,
+        thumbnail_size_h: 90,
     };
 
     repo.save_site_settings(&request)
@@ -1369,6 +1376,40 @@ async fn settings_save_and_read_back_persists_minimal_config() {
     assert!(updated.comment_moderation);
     assert!(!updated.comment_previously_approved);
     assert_eq!(updated.moderation_keys, "spam, casino");
+    assert_eq!(updated.admin_email, "admin@example.test");
+    assert_eq!(updated.default_category, 2);
+    assert_eq!(updated.page_for_privacy_policy, 3);
+    assert!(!updated.blog_public);
+    assert_eq!(updated.default_comment_status, "closed");
+    assert_eq!(updated.thumbnail_size_w, 120);
+    assert_eq!(updated.thumbnail_size_h, 90);
+
+    repo.save_site_settings(&original.into_write_request())
+        .await
+        .expect("恢复原始设置失败");
+}
+
+#[tokio::test]
+async fn settings_options_normalize_invalid_enum_and_negative_sizes() {
+    let repo = sqlite_repo().await;
+    let original = repo.site_options().await.expect("原始设置读取失败");
+    let mut request = original.clone().into_write_request();
+    request.default_comment_status = "bogus".to_string();
+    request.default_category = -5;
+    request.page_for_privacy_policy = -3;
+    request.thumbnail_size_w = -1;
+    request.thumbnail_size_h = -2;
+
+    repo.save_site_settings(&request)
+        .await
+        .expect("保存非法枚举与负值失败");
+    let updated = repo.site_options().await.expect("回读设置失败");
+
+    assert_eq!(updated.default_comment_status, "open");
+    assert_eq!(updated.default_category, 0);
+    assert_eq!(updated.page_for_privacy_policy, 0);
+    assert_eq!(updated.thumbnail_size_w, 0);
+    assert_eq!(updated.thumbnail_size_h, 0);
 
     repo.save_site_settings(&original.into_write_request())
         .await
@@ -1722,6 +1763,13 @@ impl SettingsWriteTestExt for SiteOptions {
             comment_moderation: self.comment_moderation,
             comment_previously_approved: self.comment_previously_approved,
             moderation_keys: self.moderation_keys,
+            admin_email: self.admin_email,
+            default_category: self.default_category,
+            page_for_privacy_policy: self.page_for_privacy_policy,
+            blog_public: self.blog_public,
+            default_comment_status: self.default_comment_status,
+            thumbnail_size_w: self.thumbnail_size_w,
+            thumbnail_size_h: self.thumbnail_size_h,
         }
     }
 }
