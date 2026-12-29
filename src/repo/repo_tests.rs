@@ -1449,6 +1449,61 @@ async fn sticky_post_sorts_to_front_of_front_list() {
 }
 
 #[tokio::test]
+async fn revision_snapshots_persist_list_and_cascade_delete() {
+    let repo = sqlite_repo().await;
+    let mk = |title: &str, content: &str, slug: &str| PostWriteRequest {
+        title: title.to_string(),
+        content: content.to_string(),
+        excerpt: String::new(),
+        slug: slug.to_string(),
+        status: "publish".to_string(),
+        post_type: "post".to_string(),
+        author_id: Some(1),
+        comment_status: "open".to_string(),
+        terms: vec![],
+        parent_id: None,
+        menu_order: None,
+        thumbnail_id: None,
+    };
+    let id = repo
+        .upsert_post(&mk("初版标题", "初版正文", "rev-a"))
+        .await
+        .expect("新建临时文章");
+
+    // 第一次更新：快照保留覆盖前的初版。
+    repo.update_post(id, &mk("第二版标题", "第二版正文", "rev-a"))
+        .await
+        .expect("第一次更新失败");
+    let revs1 = repo.list_revisions(id).await.expect("读取修订列表失败");
+    assert_eq!(revs1.len(), 1);
+    assert_eq!(revs1[0].title, "初版标题");
+    assert_eq!(revs1[0].content, "初版正文");
+    assert_eq!(revs1[0].post_type, "revision");
+    assert_eq!(revs1[0].parent_id, id);
+
+    // 第二次更新：再留一版，累计两条修订。
+    repo.update_post(id, &mk("第三版标题", "第三版正文", "rev-a"))
+        .await
+        .expect("第二次更新失败");
+    let revs2 = repo.list_revisions(id).await.expect("读取修订列表失败");
+    assert_eq!(revs2.len(), 2);
+
+    // 修订不进入前台普通文章列表。
+    let front = repo.list_posts(20, 0).await.expect("前台列表读取失败");
+    assert!(front.iter().all(|p| p.post_type != "revision"));
+
+    // 永久删除主文章，修订快照随主文章级联清理。
+    repo.delete_post_permanently(id)
+        .await
+        .expect("永久删除失败");
+    let revs3 = repo
+        .list_revisions(id)
+        .await
+        .expect("删除后读取修订列表失败");
+    assert!(revs3.is_empty());
+}
+
+#[tokio::test]
 async fn settings_save_and_read_back_persists_minimal_config() {
     let repo = sqlite_repo().await;
     let original = repo.site_options().await.expect("原始设置读取失败");

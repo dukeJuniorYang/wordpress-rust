@@ -62,6 +62,10 @@ async fn main() -> anyhow::Result<()> {
             .route("/admin/posts", get(admin_post_list_page))
             .route("/admin/posts/new", get(admin_post_new_page))
             .route("/admin/posts/{id}/edit", get(admin_post_edit_page))
+            .route(
+                "/admin/posts/{id}/revisions/{rev_id}",
+                get(admin_post_revision_page),
+            )
             .route("/admin/api/posts", get(api_admin_post_list))
             .route("/admin/api/posts/new", post(api_admin_post_create))
             .route("/admin/api/posts/{id}/edit", post(api_admin_post_update))
@@ -579,7 +583,7 @@ async fn admin_post_new_page(
     Query(query): Query<CoverQuery>,
 ) -> Response {
     let cover = list_cover_candidates(&state, &query).await;
-    Html(render_admin_post_form(None, None, None, &cover)).into_response()
+    Html(render_admin_post_form(None, None, None, &cover, &[])).into_response()
 }
 
 async fn admin_post_edit_page(
@@ -595,18 +599,39 @@ async fn admin_post_edit_page(
                 .thumbnail_for_post(post.id)
                 .await
                 .unwrap_or_default();
+            let revisions = state.repo.list_revisions(post.id).await.unwrap_or_default();
             let cover = list_cover_candidates(&state, &query).await;
             Html(render_admin_post_form(
                 Some(&post),
                 Some(terms),
                 thumbnail.as_ref(),
                 &cover,
+                &revisions,
             ))
             .into_response()
         }
         Ok(None) => not_found_html("未找到文章"),
         Err(err) => repo_error_response(err),
     }
+}
+
+async fn admin_post_revision_page(
+    State(state): State<AppState>,
+    Path((id, rev_id)): Path<(i64, i64)>,
+) -> Response {
+    let main = match state.repo.get_post_by_id(id).await {
+        Ok(Some(post)) => post,
+        Ok(None) => return not_found_html("未找到文章"),
+        Err(err) => return repo_error_response(err),
+    };
+    let revisions = match state.repo.list_revisions(id).await {
+        Ok(rows) => rows,
+        Err(err) => return repo_error_response(err),
+    };
+    let Some(revision) = revisions.into_iter().find(|r| r.id == rev_id) else {
+        return not_found_html("未找到修订记录");
+    };
+    Html(render_admin_revision_compare(&main, &revision)).into_response()
 }
 
 async fn api_admin_post_create(
@@ -2556,11 +2581,50 @@ fn render_admin_post_quick_edit_form(
     )
 }
 
+fn render_admin_revision_compare(main: &PostRow, revision: &PostRow) -> String {
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>修订对比</title>
+<style>body{{max-width:900px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}.cols{{display:flex;gap:16px}}.col{{flex:1;border:1px solid #eee;border-radius:8px;padding:16px}}h2{{font-size:15px}}.meta{{color:#666;font-size:13px}}pre{{white-space:pre-wrap;font-family:inherit}}</style>
+<body>
+<h1>修订对比：{main_title}</h1>
+<p><a href="/admin/posts/{main_id}/edit">返回编辑</a> · <a href="/admin/posts">文章列表</a></p>
+<div class="cols">
+  <div class="col">
+    <h2>当前版本</h2>
+    <div class="meta">状态：{main_status} · 修改于 {main_date}</div>
+    <h3>{main_title}</h3>
+    <p><strong>摘要：</strong>{main_excerpt}</p>
+    <pre>{main_content}</pre>
+  </div>
+  <div class="col">
+    <h2>修订快照</h2>
+    <div class="meta">状态：{rev_status} · 保存于 {rev_date}</div>
+    <h3>{rev_title}</h3>
+    <p><strong>摘要：</strong>{rev_excerpt}</p>
+    <pre>{rev_content}</pre>
+  </div>
+</div>
+</body></html>"#,
+        main_id = main.id,
+        main_title = html_escape(&main.title),
+        main_status = html_escape(&main.status),
+        main_date = html_escape(&main.modified),
+        main_excerpt = html_escape(&main.excerpt),
+        main_content = html_escape(&main.content),
+        rev_title = html_escape(&revision.title),
+        rev_status = html_escape(&revision.status),
+        rev_date = html_escape(&revision.modified),
+        rev_excerpt = html_escape(&revision.excerpt),
+        rev_content = html_escape(&revision.content),
+    )
+}
+
 fn render_admin_post_form(
     post: Option<&PostRow>,
     terms: Option<Vec<TermSummary>>,
     thumbnail: Option<&AttachmentSummary>,
     cover: &CoverPickerState,
+    revisions: &[PostRow],
 ) -> String {
     let is_new = post.is_none();
     let id = post.map(|p| p.id).unwrap_or_default();
@@ -2645,6 +2709,29 @@ fn render_admin_post_form(
     } else {
         "/admin/api/posts/1/edit"
     };
+
+    let revision_items = revisions
+        .iter()
+        .map(|revision| {
+            format!(
+                r#"<li><a href="/admin/posts/{id}/revisions/{rid}">{rtitle}</a> <span class="meta">({rdate})</span></li>"#,
+                id = id,
+                rid = revision.id,
+                rtitle = html_escape(&revision.title),
+                rdate = html_escape(&revision.modified),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let revision_section = if is_new || revisions.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<fieldset class="cover-picker"><legend>修订历史（{count}）</legend><ul>{items}</ul></fieldset>"#,
+            count = revisions.len(),
+            items = revision_items,
+        )
+    };
     format!(
         r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>文章编辑</title>
 <style>body{{max-width:760px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input,textarea{{width:100%}}textarea{{min-height:160px}}button{{margin-top:16px}}.cover-picker{{margin:12px 0;border:1px solid #ddd;border-radius:8px;padding:12px}}.cover-preview{{display:flex;align-items:center;gap:8px;margin:8px 0;min-height:80px}}.cover-preview img{{max-width:96px;max-height:80px;border-radius:4px}}.cover-empty{{color:#888}}.cover-title{{font-size:13px}}.cover-actions{{margin:8px 0}}.cover-candidates{{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}}.cover-candidate{{border:2px solid #eee;background:#fff;border-radius:6px;padding:4px;cursor:pointer;margin:0}}.cover-candidate img{{max-width:72px;max-height:60px;display:block}}.cover-candidate span{{display:block;font-size:11px;color:#555;max-width:72px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.cover-candidate.active{{border-color:#2563eb}}.cover-search{{display:flex;gap:8px;align-items:center;margin-bottom:8px}}.cover-search input{{flex:1;margin-top:0}}.cover-search button{{margin-top:0}}.cover-clear{{margin-left:8px}}.cover-clear-filter{{font-size:12px}}.cover-pagination{{margin-top:8px}}.cover-pagination a{{margin-right:12px}}</style>
@@ -2672,6 +2759,7 @@ fn render_admin_post_form(
   </fieldset>
   <button type="submit">保存</button>
 </form>
+{revision_section}
 <fieldset class="cover-picker">
   <form method="get" action="{page_path}" class="cover-search">
     <input type="text" name="q" value="{cover_keyword}" placeholder="搜索封面图片">
@@ -2726,6 +2814,7 @@ fn render_admin_post_form(
         page_path = html_escape(&page_path),
         cover_keyword = cover_keyword,
         cover_clear_link = cover_clear_link,
+        revision_section = revision_section,
         cover_pagination = cover_pagination,
         publish = selected(status == "publish"),
         draft = selected(status == "draft"),
@@ -2981,7 +3070,7 @@ mod tests {
             page: 1,
             total_pages: 1,
         };
-        let html = render_admin_post_form(None, None, None, &cover);
+        let html = render_admin_post_form(None, None, None, &cover, &[]);
         assert!(html.contains("name=\"q\""));
         assert!(html.contains("value=\"旅行\""));
         assert!(html.contains("清除筛选"));

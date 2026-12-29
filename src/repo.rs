@@ -327,6 +327,8 @@ pub trait Repo: Send + Sync {
     async fn get_post_by_id(&self, post_id: i64) -> RepoResult<Option<PostRow>>;
     async fn upsert_post(&self, request: &PostWriteRequest) -> RepoResult<i64>;
     async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> RepoResult<()>;
+    /// 列出某主文章的修订快照（`post_type='revision'`），按修改时间 / ID 倒序。
+    async fn list_revisions(&self, parent_id: i64) -> RepoResult<Vec<PostRow>>;
     async fn trash_post(&self, post_id: i64) -> RepoResult<()>;
     /// 回收站恢复：仅 `trash` 状态文章可恢复，回退为 `publish`；非回收站文章返回 InvalidInput，不存在返回 NotFound。
     async fn restore_post(&self, post_id: i64) -> RepoResult<()>;
@@ -1787,6 +1789,10 @@ impl Repo for MysqlRepo {
     }
 
     async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> RepoResult<()> {
+        let existing = match self.get_post_by_id(post_id).await? {
+            Some(row) => row,
+            None => return Err(RepoError::NotFound("未找到文章".to_string())),
+        };
         let now = chrono_now_string();
         let status = normalize_post_status(&request.status);
         let post_type = normalize_post_type(&request.post_type);
@@ -1799,6 +1805,36 @@ impl Repo for MysqlRepo {
             request.comment_status.clone()
         };
         let mut tx = self.pool.begin().await?;
+
+        // 覆盖前把当前内容存为修订快照（post_type='revision'，post_parent 指向主文章）。
+        sqlx::query(&format!(
+            r#"
+            INSERT INTO {posts} (
+                post_author, post_date, post_date_gmt, post_content, post_title,
+                post_excerpt, post_status, comment_status, post_name,
+                post_modified, post_modified_gmt, post_type,
+                to_ping, pinged, post_content_filtered,
+                comment_count, post_parent, menu_order, post_mime_type
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'revision', '', '', '', ?, ?, ?, '')
+            "#,
+            posts = self.posts,
+        ))
+        .bind(existing.author_id)
+        .bind(&existing.date)
+        .bind(&existing.date)
+        .bind(&existing.content)
+        .bind(&existing.title)
+        .bind(&existing.excerpt)
+        .bind(&existing.status)
+        .bind(&existing.comment_status)
+        .bind(&existing.slug)
+        .bind(&existing.modified)
+        .bind(&existing.modified)
+        .bind(existing.comment_count)
+        .bind(post_id)
+        .bind(existing.menu_order)
+        .execute(&mut *tx)
+        .await?;
 
         sqlx::query(&format!(
             r#"
@@ -1846,6 +1882,23 @@ impl Repo for MysqlRepo {
         self.set_thumbnail(post_id, request.thumbnail_id).await?;
         self.recompute_term_counts().await?;
         Ok(())
+    }
+
+    async fn list_revisions(&self, parent_id: i64) -> RepoResult<Vec<PostRow>> {
+        let rows = sqlx::query_as::<_, PostRow>(&format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE post_type = 'revision' AND post_parent = ?
+            ORDER BY post_modified DESC, ID DESC
+            "#,
+            columns = post_select_columns_mysql(),
+            posts = self.posts,
+        ))
+        .bind(parent_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 
     async fn trash_post(&self, post_id: i64) -> RepoResult<()> {
@@ -1944,6 +1997,30 @@ impl Repo for MysqlRepo {
         sqlx::query(&format!(
             "DELETE FROM {postmeta} WHERE post_id = ?",
             postmeta = self.postmeta,
+        ))
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await?;
+        // 级联清理该主文章的修订快照及其关系 / 元数据。
+        sqlx::query(&format!(
+            "DELETE FROM {term_relationships} WHERE object_id IN (SELECT ID FROM {posts} WHERE post_type = 'revision' AND post_parent = ?)",
+            term_relationships = self.term_relationships,
+            posts = self.posts,
+        ))
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(&format!(
+            "DELETE FROM {postmeta} WHERE post_id IN (SELECT ID FROM {posts} WHERE post_type = 'revision' AND post_parent = ?)",
+            postmeta = self.postmeta,
+            posts = self.posts,
+        ))
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(&format!(
+            "DELETE FROM {posts} WHERE post_type = 'revision' AND post_parent = ?",
+            posts = self.posts,
         ))
         .bind(post_id)
         .execute(&mut *tx)
@@ -3407,6 +3484,10 @@ impl Repo for SqliteRepo {
     }
 
     async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> RepoResult<()> {
+        let existing = match self.get_post_by_id(post_id).await? {
+            Some(row) => row,
+            None => return Err(RepoError::NotFound("未找到文章".to_string())),
+        };
         let now = chrono_now_string();
         let status = normalize_post_status(&request.status);
         let post_type = normalize_post_type(&request.post_type);
@@ -3419,6 +3500,36 @@ impl Repo for SqliteRepo {
             request.comment_status.clone()
         };
         let mut tx = self.pool.begin().await?;
+
+        // 覆盖前把当前内容存为修订快照（post_type='revision'，post_parent 指向主文章）。
+        sqlx::query(&format!(
+            r#"
+            INSERT INTO {posts} (
+                post_author, post_date, post_date_gmt, post_content, post_title,
+                post_excerpt, post_status, comment_status, post_name,
+                post_modified, post_modified_gmt, post_type,
+                to_ping, pinged, post_content_filtered,
+                comment_count, post_parent, menu_order, post_mime_type
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'revision', '', '', '', ?, ?, ?, '')
+            "#,
+            posts = self.posts,
+        ))
+        .bind(existing.author_id)
+        .bind(&existing.date)
+        .bind(&existing.date)
+        .bind(&existing.content)
+        .bind(&existing.title)
+        .bind(&existing.excerpt)
+        .bind(&existing.status)
+        .bind(&existing.comment_status)
+        .bind(&existing.slug)
+        .bind(&existing.modified)
+        .bind(&existing.modified)
+        .bind(existing.comment_count)
+        .bind(post_id)
+        .bind(existing.menu_order)
+        .execute(&mut *tx)
+        .await?;
 
         sqlx::query(&format!(
             r#"
@@ -3464,6 +3575,23 @@ impl Repo for SqliteRepo {
         self.set_thumbnail(post_id, request.thumbnail_id).await?;
         self.recompute_term_counts().await?;
         Ok(())
+    }
+
+    async fn list_revisions(&self, parent_id: i64) -> RepoResult<Vec<PostRow>> {
+        let rows = sqlx::query_as::<_, PostRow>(&format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE post_type = 'revision' AND post_parent = ?
+            ORDER BY post_modified DESC, ID DESC
+            "#,
+            columns = post_select_columns(),
+            posts = self.posts,
+        ))
+        .bind(parent_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 
     async fn trash_post(&self, post_id: i64) -> RepoResult<()> {
@@ -3562,6 +3690,30 @@ impl Repo for SqliteRepo {
         sqlx::query(&format!(
             "DELETE FROM {postmeta} WHERE post_id = ?",
             postmeta = self.postmeta,
+        ))
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await?;
+        // 级联清理该主文章的修订快照及其关系 / 元数据。
+        sqlx::query(&format!(
+            "DELETE FROM {term_relationships} WHERE object_id IN (SELECT ID FROM {posts} WHERE post_type = 'revision' AND post_parent = ?)",
+            term_relationships = self.term_relationships,
+            posts = self.posts,
+        ))
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(&format!(
+            "DELETE FROM {postmeta} WHERE post_id IN (SELECT ID FROM {posts} WHERE post_type = 'revision' AND post_parent = ?)",
+            postmeta = self.postmeta,
+            posts = self.posts,
+        ))
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(&format!(
+            "DELETE FROM {posts} WHERE post_type = 'revision' AND post_parent = ?",
+            posts = self.posts,
         ))
         .bind(post_id)
         .execute(&mut *tx)
