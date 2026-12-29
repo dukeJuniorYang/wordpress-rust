@@ -42,6 +42,34 @@ pub struct Author {
     pub display_name: String,
 }
 
+/// 作者显示名回退链（读取侧等价 WP `the_author()` 口径）：
+/// `display_name` → `nickname` → 名 + 姓 → `user_login`；各段为空时顺延下一段。
+///
+/// 出参均已 trim；名 / 姓拼接时空段自然省略，全空时回退登录名。
+pub fn resolve_author_display(
+    display_name: &str,
+    nickname: &str,
+    first_name: &str,
+    last_name: &str,
+    login: &str,
+) -> String {
+    let display = display_name.trim();
+    if !display.is_empty() {
+        return display.to_string();
+    }
+    let nickname = nickname.trim();
+    if !nickname.is_empty() {
+        return nickname.to_string();
+    }
+    let full = format!("{} {}", first_name.trim(), last_name.trim())
+        .trim()
+        .to_string();
+    if !full.is_empty() {
+        return full;
+    }
+    login.trim().to_string()
+}
+
 /// 后台能力（最小集合）。一期仅落地后台访问基础能力；后续按 WP 角色/能力表从
 /// `wp_usermeta` 解析角色后，在此扩展文章/媒体/术语/设置等细分能力。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -395,8 +423,8 @@ pub struct PostDetail {
     pub url: String,
 }
 
-/// 前台访客评论提交。邮箱、网址、IP 为一期预留采集位（F1 不落库，后续评论采集切片接入）。
-#[derive(Clone, Debug, Default, Deserialize)]
+/// 前台访客评论提交。邮箱、网址、IP、UA 落库但前台 / API 继续去敏，不展示邮箱 / IP。
+#[derive(Clone, Debug, Default, serde::Deserialize)]
 pub struct CommentWriteRequest {
     pub post_id: i64,
     pub author: String,
@@ -407,6 +435,9 @@ pub struct CommentWriteRequest {
     pub url: Option<String>,
     #[serde(default)]
     pub comment_ip: Option<String>,
+    /// 浏览器 User-Agent（`comment_agent`），由服务端从请求头采集。
+    #[serde(default)]
+    pub agent: Option<String>,
 }
 
 /// 后台评论编辑请求：回写作者与内容。
@@ -513,6 +544,27 @@ mod tests {
     fn comment_approval_approves_fresh_visitor_without_history() {
         assert!(decide_comment_approved(false, true, false, false));
         assert!(decide_comment_approved(false, false, false, false));
+    }
+
+    #[test]
+    fn author_display_prefers_display_then_nickname_then_full_name_then_login() {
+        // display_name 非空优先。
+        assert_eq!(
+            resolve_author_display("显示名", "昵称", "名", "姓", "login"),
+            "显示名"
+        );
+        // display_name 为空白 → nickname。
+        assert_eq!(
+            resolve_author_display(" ", "昵称", "名", "姓", "login"),
+            "昵称"
+        );
+        // display / nickname 为空 → 名 + 姓（空格拼接后 trim）。
+        assert_eq!(resolve_author_display("", "", "名", "姓", "login"), "名 姓");
+        // 名 / 姓单边为空时自然省略。
+        assert_eq!(resolve_author_display("", "", " 名 ", "", "login"), "名");
+        assert_eq!(resolve_author_display("", "", "", "姓", "login"), "姓");
+        // 全部为空 → 回退登录名并 trim。
+        assert_eq!(resolve_author_display("", "", "", "", "  login "), "login");
     }
 
     #[test]

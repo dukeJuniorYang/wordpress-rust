@@ -49,6 +49,15 @@ pub struct SeedUser {
     #[serde(default)]
     pub user_registered: String,
     pub display_name: String,
+    /// `wp_usermeta` 昵称（`nickname`），用于显示名回退链。
+    #[serde(default)]
+    pub nickname: String,
+    /// `wp_usermeta` 名（`first_name`），用于显示名回退链。
+    #[serde(default)]
+    pub first_name: String,
+    /// `wp_usermeta` 姓（`last_name`），用于显示名回退链。
+    #[serde(default)]
+    pub last_name: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -102,12 +111,24 @@ pub struct SeedComment {
     pub post_id: i64,
     #[serde(rename = "comment_author")]
     pub author: String,
+    #[serde(rename = "comment_author_email")]
+    #[serde(default)]
+    pub email: String,
+    #[serde(rename = "comment_author_url")]
+    #[serde(default)]
+    pub url: String,
+    #[serde(rename = "comment_author_IP")]
+    #[serde(default)]
+    pub ip: String,
     #[serde(rename = "comment_date")]
     pub date: String,
     #[serde(rename = "comment_content")]
     pub content: String,
     #[serde(rename = "comment_approved")]
     pub approved: String,
+    #[serde(rename = "comment_agent")]
+    #[serde(default)]
+    pub agent: String,
     #[serde(rename = "comment_type")]
     pub comment_type: String,
 }

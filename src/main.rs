@@ -7,8 +7,8 @@ use wordpress_rust::{
 use auth::AdminAuth;
 use axum::{
     Router,
-    extract::{DefaultBodyLimit, Form, Path, Query, State},
-    http::StatusCode,
+    extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, State},
+    http::{HeaderMap, StatusCode},
     middleware::{from_fn, from_fn_with_state},
     response::{Html, IntoResponse, Json, Redirect, Response},
     routing::{get, post},
@@ -151,7 +151,8 @@ async fn main() -> anyhow::Result<()> {
         config.table_prefix
     );
     info!("JSON article list: http://{}/api/posts", config.bind_addr);
-    axum::serve(listener, app).await?;
+    let make_svc = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    axum::serve(listener, make_svc).await?;
     Ok(())
 }
 
@@ -742,6 +743,8 @@ async fn article_detail_page(
 async fn comment_submit(
     State(state): State<AppState>,
     Path(slug): Path<String>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     let post = match state.repo.get_post_by_slug(&slug).await {
@@ -771,13 +774,19 @@ async fn comment_submit(
 
     let email = form.get("email").map(|v| v.trim().to_string());
     let url = form.get("url").map(|v| v.trim().to_string());
+    let agent = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
     let request = CommentWriteRequest {
         post_id: post.id,
         author,
         content,
         email,
         url,
-        comment_ip: None,
+        comment_ip: Some(addr.ip().to_string()),
+        agent,
     };
 
     let options = match state.repo.site_options().await {

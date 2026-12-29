@@ -11,6 +11,7 @@ use crate::models::{
     AdminCredential, AttachmentRecord, AttachmentSummary, AttachmentUpdateRequest,
     AttachmentWriteRequest, Author, CommentRow, CommentSummary, CommentWriteRequest, PostRow,
     PostWriteRequest, SettingsWriteRequest, SiteOptions, TermSummary, TermWriteRequest,
+    resolve_author_display,
 };
 use crate::seed::load_seed;
 
@@ -55,6 +56,14 @@ fn normalize_post_status(status: &str) -> String {
         "publish" | "draft" | "pending" | "private" | "future" | "trash" => status.to_string(),
         _ => "draft".to_string(),
     }
+}
+
+/// 用户名原始行：显示名 / 登录名，用于组装显示名回退链。
+#[derive(sqlx::FromRow)]
+struct UserNameRow {
+    id: i64,
+    display_name: String,
+    user_login: String,
 }
 
 fn normalize_post_type(post_type: &str) -> String {
@@ -242,6 +251,8 @@ pub trait Repo: Send + Sync {
     async fn admin_credentials_by_login(&self, login: &str) -> RepoResult<Option<AdminCredential>>;
     /// 读取用户 `wp_capabilities` 元键值（PHP 序列化数组）；缺表/缺键返回 `Ok(None)`。
     async fn user_capabilities_meta(&self, user_id: i64) -> RepoResult<Option<String>>;
+    /// 读取用户昵称 / 名 / 姓元数据；usermeta 缺表时返回空映射，供显示名回退链使用。
+    async fn author_display_meta(&self, user_id: i64) -> RepoResult<HashMap<String, String>>;
     async fn update_user_password_hash(&self, user_id: i64, password_hash: &str) -> RepoResult<()>;
     async fn list_posts_by_author(
         &self,
@@ -697,6 +708,24 @@ impl SqliteRepo {
             .bind("a:1:{s:13:\"administrator\";b:1;}")
             .execute(&mut *tx)
             .await?;
+
+            for (meta_key, meta_value) in [
+                ("nickname", user.nickname.as_str()),
+                ("first_name", user.first_name.as_str()),
+                ("last_name", user.last_name.as_str()),
+            ] {
+                if !meta_value.is_empty() {
+                    sqlx::query(&format!(
+                        "INSERT INTO {usermeta} (user_id, meta_key, meta_value) VALUES (?, ?, ?)",
+                        usermeta = self.usermeta,
+                    ))
+                    .bind(user.id)
+                    .bind(meta_key)
+                    .bind(meta_value)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
         }
 
         for term in &seed.terms {
@@ -781,18 +810,23 @@ impl SqliteRepo {
             sqlx::query(&format!(
                 r#"
                 INSERT INTO {comments} (
-                    comment_ID, comment_post_ID, comment_author, comment_date,
-                    comment_content, comment_approved, comment_type
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    comment_ID, comment_post_ID, comment_author, comment_author_email,
+                    comment_author_url, comment_author_IP, comment_date,
+                    comment_content, comment_approved, comment_agent, comment_type
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 "#,
                 comments = self.comments,
             ))
             .bind(comment.id)
             .bind(comment.post_id)
             .bind(&comment.author)
+            .bind(&comment.email)
+            .bind(&comment.url)
+            .bind(&comment.ip)
             .bind(&comment.date)
             .bind(&comment.content)
             .bind(&comment.approved)
+            .bind(&comment.agent)
             .bind(&comment.comment_type)
             .execute(&mut *tx)
             .await?;
@@ -986,29 +1020,87 @@ impl Repo for MysqlRepo {
         Ok(pages)
     }
 
+    async fn author_display_meta(&self, user_id: i64) -> RepoResult<HashMap<String, String>> {
+        let result = sqlx::query(&format!(
+            "SELECT meta_key, meta_value FROM {usermeta} WHERE user_id = ?",
+            usermeta = self.usermeta,
+        ))
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await;
+        let rows = match result {
+            Ok(rows) => rows,
+            Err(err) if is_unknown_table_error(&err) => return Ok(HashMap::new()),
+            Err(err) => return Err(RepoError::from(err)),
+        };
+        let mut meta = HashMap::new();
+        for row in rows {
+            let key: String = row.try_get("meta_key")?;
+            let value: String = row.try_get("meta_value")?;
+            meta.insert(key, value);
+        }
+        Ok(meta)
+    }
+
     async fn author(&self, author_id: i64) -> RepoResult<Author> {
-        let row = sqlx::query_as::<_, Author>(&format!(
-            "SELECT CAST(ID AS SIGNED) AS id, display_name FROM {users} WHERE ID = ?",
+        let row = sqlx::query_as::<_, UserNameRow>(&format!(
+            "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login FROM {users} WHERE ID = ?",
             users = self.users,
         ))
         .bind(author_id)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.unwrap_or(Author {
-            id: author_id,
-            display_name: "未命名作者".to_string(),
-        }))
+        let Some(row) = row else {
+            return Ok(Author {
+                id: author_id,
+                display_name: "未命名作者".to_string(),
+            });
+        };
+        let meta = self.author_display_meta(row.id).await?;
+        let display = resolve_author_display(
+            &row.display_name,
+            meta.get("nickname").map(String::as_str).unwrap_or_default(),
+            meta.get("first_name")
+                .map(String::as_str)
+                .unwrap_or_default(),
+            meta.get("last_name")
+                .map(String::as_str)
+                .unwrap_or_default(),
+            &row.user_login,
+        );
+        Ok(Author {
+            id: row.id,
+            display_name: display,
+        })
     }
 
     async fn author_by_nicename(&self, nicename: &str) -> RepoResult<Option<Author>> {
-        let row = sqlx::query_as::<_, Author>(&format!(
-            "SELECT CAST(ID AS SIGNED) AS id, display_name FROM {users} WHERE user_nicename = ? LIMIT 1",
+        let row = sqlx::query_as::<_, UserNameRow>(&format!(
+            "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login FROM {users} WHERE user_nicename = ? LIMIT 1",
             users = self.users,
         ))
         .bind(nicename)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row)
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let meta = self.author_display_meta(row.id).await?;
+        let display = resolve_author_display(
+            &row.display_name,
+            meta.get("nickname").map(String::as_str).unwrap_or_default(),
+            meta.get("first_name")
+                .map(String::as_str)
+                .unwrap_or_default(),
+            meta.get("last_name")
+                .map(String::as_str)
+                .unwrap_or_default(),
+            &row.user_login,
+        );
+        Ok(Some(Author {
+            id: row.id,
+            display_name: display,
+        }))
     }
 
     async fn admin_credentials_by_login(&self, login: &str) -> RepoResult<Option<AdminCredential>> {
@@ -1736,14 +1828,19 @@ impl Repo for MysqlRepo {
         sqlx::query(&format!(
             r#"
             INSERT INTO {comments} (
-                comment_post_ID, comment_author, comment_date, comment_date_gmt,
+                comment_post_ID, comment_author, comment_author_email, comment_author_url,
+                comment_author_IP, comment_agent, comment_date, comment_date_gmt,
                 comment_content, comment_approved, comment_type, comment_parent, user_id
-            ) VALUES (?, ?, ?, ?, ?, ?, 'comment', 0, 0)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'comment', 0, 0)
             "#,
             comments = self.comments,
         ))
         .bind(request.post_id)
         .bind(request.author.trim())
+        .bind(request.email.as_deref().unwrap_or_default())
+        .bind(request.url.as_deref().unwrap_or_default())
+        .bind(request.comment_ip.as_deref().unwrap_or_default())
+        .bind(request.agent.as_deref().unwrap_or_default())
         .bind(&now)
         .bind(&now)
         .bind(&request.content)
@@ -2433,29 +2530,87 @@ impl Repo for SqliteRepo {
         Ok(pages)
     }
 
+    async fn author_display_meta(&self, user_id: i64) -> RepoResult<HashMap<String, String>> {
+        let result = sqlx::query(&format!(
+            "SELECT meta_key, meta_value FROM {usermeta} WHERE user_id = ?",
+            usermeta = self.usermeta,
+        ))
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await;
+        let rows = match result {
+            Ok(rows) => rows,
+            Err(err) if is_unknown_table_error(&err) => return Ok(HashMap::new()),
+            Err(err) => return Err(RepoError::from(err)),
+        };
+        let mut meta = HashMap::new();
+        for row in rows {
+            let key: String = row.try_get("meta_key")?;
+            let value: String = row.try_get("meta_value")?;
+            meta.insert(key, value);
+        }
+        Ok(meta)
+    }
+
     async fn author(&self, author_id: i64) -> RepoResult<Author> {
-        let row = sqlx::query_as::<_, Author>(&format!(
-            "SELECT CAST(ID AS SIGNED) AS id, display_name FROM {users} WHERE ID = ?",
+        let row = sqlx::query_as::<_, UserNameRow>(&format!(
+            "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login FROM {users} WHERE ID = ?",
             users = self.users,
         ))
         .bind(author_id)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.unwrap_or(Author {
-            id: author_id,
-            display_name: "未命名作者".to_string(),
-        }))
+        let Some(row) = row else {
+            return Ok(Author {
+                id: author_id,
+                display_name: "未命名作者".to_string(),
+            });
+        };
+        let meta = self.author_display_meta(row.id).await?;
+        let display = resolve_author_display(
+            &row.display_name,
+            meta.get("nickname").map(String::as_str).unwrap_or_default(),
+            meta.get("first_name")
+                .map(String::as_str)
+                .unwrap_or_default(),
+            meta.get("last_name")
+                .map(String::as_str)
+                .unwrap_or_default(),
+            &row.user_login,
+        );
+        Ok(Author {
+            id: row.id,
+            display_name: display,
+        })
     }
 
     async fn author_by_nicename(&self, nicename: &str) -> RepoResult<Option<Author>> {
-        let row = sqlx::query_as::<_, Author>(&format!(
-            "SELECT CAST(ID AS SIGNED) AS id, display_name FROM {users} WHERE user_nicename = ? LIMIT 1",
+        let row = sqlx::query_as::<_, UserNameRow>(&format!(
+            "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login FROM {users} WHERE user_nicename = ? LIMIT 1",
             users = self.users,
         ))
         .bind(nicename)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row)
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let meta = self.author_display_meta(row.id).await?;
+        let display = resolve_author_display(
+            &row.display_name,
+            meta.get("nickname").map(String::as_str).unwrap_or_default(),
+            meta.get("first_name")
+                .map(String::as_str)
+                .unwrap_or_default(),
+            meta.get("last_name")
+                .map(String::as_str)
+                .unwrap_or_default(),
+            &row.user_login,
+        );
+        Ok(Some(Author {
+            id: row.id,
+            display_name: display,
+        }))
     }
 
     async fn admin_credentials_by_login(&self, login: &str) -> RepoResult<Option<AdminCredential>> {
@@ -3233,14 +3388,19 @@ impl Repo for SqliteRepo {
         sqlx::query(&format!(
             r#"
             INSERT INTO {comments} (
-                comment_post_ID, comment_author, comment_date, comment_date_gmt,
+                comment_post_ID, comment_author, comment_author_email, comment_author_url,
+                comment_author_IP, comment_agent, comment_date, comment_date_gmt,
                 comment_content, comment_approved, comment_type, comment_parent, user_id
-            ) VALUES (?, ?, ?, ?, ?, ?, 'comment', 0, 0)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'comment', 0, 0)
             "#,
             comments = self.comments,
         ))
         .bind(request.post_id)
         .bind(request.author.trim())
+        .bind(request.email.as_deref().unwrap_or_default())
+        .bind(request.url.as_deref().unwrap_or_default())
+        .bind(request.comment_ip.as_deref().unwrap_or_default())
+        .bind(request.agent.as_deref().unwrap_or_default())
         .bind(&now)
         .bind(&now)
         .bind(&request.content)

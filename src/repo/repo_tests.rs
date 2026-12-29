@@ -193,6 +193,7 @@ async fn created_comment_appears_in_approved_list_and_updates_count() {
                 email: None,
                 url: None,
                 comment_ip: None,
+                agent: None,
             },
             true,
         )
@@ -240,6 +241,7 @@ async fn pending_comment_does_not_increment_count_and_history_reflects_approval(
                 email: None,
                 url: None,
                 comment_ip: None,
+                agent: None,
             },
             false,
         )
@@ -482,6 +484,7 @@ async fn update_comment_writes_back_author_and_content() {
                 email: None,
                 url: None,
                 comment_ip: None,
+                agent: None,
             },
             true,
         )
@@ -501,6 +504,93 @@ async fn update_comment_writes_back_author_and_content() {
     assert_eq!(updated.content, "改后内容");
 
     repo.delete_comment(comment_id).await.expect("清理删除失败");
+}
+
+#[tokio::test]
+async fn created_comment_persists_email_url_ip_agent_and_keeps_public_view_desensitized() {
+    let repo = sqlite_repo().await;
+    let post = repo
+        .get_post_by_slug("hello-wordpress-rust")
+        .await
+        .expect("文章详情查询失败")
+        .expect("首篇文章应存在");
+
+    let comment_id = repo
+        .create_comment(
+            &CommentWriteRequest {
+                post_id: post.id,
+                author: " 落库访客 ".to_string(),
+                content: "采集字段落库留言".to_string(),
+                email: Some("visitor@example.test".to_string()),
+                url: Some("https://example.test/~visitor".to_string()),
+                comment_ip: Some("203.0.113.9".to_string()),
+                agent: Some("rust-test-agent/1.0".to_string()),
+            },
+            true,
+        )
+        .await
+        .expect("评论新建失败");
+
+    // 直接读库核对采集字段已落库；前台 / API 摘要结构不暴露邮箱、IP、UA。
+    let row = sqlx::query(&format!(
+        r#"SELECT comment_author_email AS email, comment_author_url AS url,
+                  comment_author_IP AS ip, comment_agent AS agent
+           FROM {comments} WHERE comment_ID = ?"#,
+        comments = repo.comments,
+    ))
+    .bind(comment_id)
+    .fetch_one(&repo.pool)
+    .await
+    .expect("落库行回读失败");
+    assert_eq!(
+        row.try_get::<String, _>("email").unwrap(),
+        "visitor@example.test"
+    );
+    assert_eq!(
+        row.try_get::<String, _>("url").unwrap(),
+        "https://example.test/~visitor"
+    );
+    assert_eq!(row.try_get::<String, _>("ip").unwrap(), "203.0.113.9");
+    assert_eq!(
+        row.try_get::<String, _>("agent").unwrap(),
+        "rust-test-agent/1.0"
+    );
+
+    let public = repo
+        .comments_for_post(post.id, "asc", 50)
+        .await
+        .expect("前台评论读取失败");
+    let created = public
+        .iter()
+        .find(|c| c.id == comment_id)
+        .expect("新评论应在前台列表");
+    assert_eq!(created.author, "落库访客");
+    assert_eq!(created.content, "采集字段落库留言");
+
+    repo.delete_comment(comment_id).await.expect("清理删除失败");
+}
+
+#[tokio::test]
+async fn author_reads_usermeta_for_display_fallback_chain() {
+    let repo = sqlite_repo().await;
+
+    let meta = repo
+        .author_display_meta(1)
+        .await
+        .expect("作者元数据读取失败");
+    assert_eq!(meta.get("nickname").map(String::as_str), Some("站点管理员"));
+    assert_eq!(meta.get("first_name").map(String::as_str), Some("站点"));
+    assert_eq!(meta.get("last_name").map(String::as_str), Some("管理员"));
+
+    let by_id = repo.author(1).await.expect("作者按 ID 查询失败");
+    assert_eq!(by_id.display_name, "站点管理员");
+
+    let by_nicename = repo
+        .author_by_nicename("admin")
+        .await
+        .expect("作者按 nicename 查询失败")
+        .expect("admin 作者应存在");
+    assert_eq!(by_nicename.display_name, "站点管理员");
 }
 
 #[tokio::test]
