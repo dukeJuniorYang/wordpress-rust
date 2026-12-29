@@ -27,6 +27,13 @@ pub struct SiteOptions {
     pub page_for_posts: i64,
     /// 允许上传的扩展名清单（小写，逗号分隔）；空值回退内置默认全集。
     pub allowed_upload_mimes: String,
+    /// 评论审核：开启后新评论一律先入待审（对齐 WP `comment_moderation`）。
+    pub comment_moderation: bool,
+    /// 曾批准作者豁免开关：开启且该作者此前有已批准评论时，新评论直接通过（对齐 WP
+    /// `comment_previously_approved`，缺省视为开启）。
+    pub comment_previously_approved: bool,
+    /// 审核黑名单关键词（换行 / 空白分隔）；命中任一即入待审（对齐 WP `moderation_keys`）。
+    pub moderation_keys: String,
 }
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
@@ -339,6 +346,20 @@ pub struct SettingsWriteRequest {
     pub page_for_posts: i64,
     #[serde(default)]
     pub allowed_upload_mimes: String,
+    /// 评论审核开关（`comment_moderation`）。
+    #[serde(default)]
+    pub comment_moderation: bool,
+    /// 曾批准作者豁免开关（`comment_previously_approved`，缺省视为开启）。
+    #[serde(default = "default_true")]
+    pub comment_previously_approved: bool,
+    /// 审核黑名单关键词（`moderation_keys`）。
+    #[serde(default)]
+    pub moderation_keys: String,
+}
+
+/// `comment_previously_approved` 缺省回退值：WP 默认开启豁免。
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -368,12 +389,18 @@ pub struct PostDetail {
     pub url: String,
 }
 
-/// 前台访客评论提交（最小字段；邮箱、网址、父级回复本期留空）。
-#[derive(Clone, Debug, Deserialize)]
+/// 前台访客评论提交。邮箱、网址、IP 为一期预留采集位（F1 不落库，后续评论采集切片接入）。
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct CommentWriteRequest {
     pub post_id: i64,
     pub author: String,
     pub content: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub comment_ip: Option<String>,
 }
 
 /// 后台评论编辑请求：回写作者与内容。
@@ -381,6 +408,42 @@ pub struct CommentWriteRequest {
 pub struct CommentEditRequest {
     pub author: String,
     pub content: String,
+}
+
+/// 评论审核判定纯函数，对齐 WP `check_comment()` / `wp_check_comment_data()` 的最小口径：
+/// 1. 全局审核开启 → 待审；
+/// 2. 命中黑名单关键词 → 待审；
+/// 3. 豁免开启且作者有已批准历史 → 通过；
+/// 4. 其余 → 通过。
+///
+/// 入参均已由调用方从站点选项与历史查询中取得，本函数不含 SQL / HTTP。
+pub fn decide_comment_approved(
+    moderation: bool,
+    previously_approved: bool,
+    has_approved_history: bool,
+    hits_moderation_key: bool,
+) -> bool {
+    if moderation {
+        return false;
+    }
+    if hits_moderation_key {
+        return false;
+    }
+    if previously_approved && has_approved_history {
+        return true;
+    }
+    true
+}
+
+/// 判断评论作者 / 内容 / 邮箱 / 网址是否命中任一审核黑名单关键词（子串、大小写不敏感）。
+pub fn moderation_key_hit(keys: &str, author: &str, content: &str, email: &str, url: &str) -> bool {
+    let haystack = [author, content, email, url]
+        .join("\n")
+        .to_ascii_lowercase();
+    keys.split(|c: char| c == '\n' || c == ',' || c.is_whitespace())
+        .map(|k| k.trim())
+        .filter(|k| !k.is_empty())
+        .any(|k| haystack.contains(&k.to_ascii_lowercase()))
 }
 
 #[cfg(test)]
@@ -423,5 +486,45 @@ mod tests {
 
         let empty = Capabilities::from_role_names(&[]);
         assert!(!empty.has(Capability::AccessAdmin));
+    }
+
+    #[test]
+    fn comment_approval_moderation_holds_new_comment() {
+        assert!(!decide_comment_approved(true, true, true, false));
+    }
+
+    #[test]
+    fn comment_approval_moderation_key_hit_holds_comment() {
+        assert!(!decide_comment_approved(false, true, true, true));
+    }
+
+    #[test]
+    fn comment_approval_returns_when_previously_approved() {
+        assert!(decide_comment_approved(false, true, true, false));
+    }
+
+    #[test]
+    fn comment_approval_approves_fresh_visitor_without_history() {
+        assert!(decide_comment_approved(false, true, false, false));
+        assert!(decide_comment_approved(false, false, false, false));
+    }
+
+    #[test]
+    fn moderation_key_match_is_case_insensitive_substring() {
+        assert!(moderation_key_hit(
+            "Spam",
+            "Mr Spammer",
+            "hello there",
+            "",
+            ""
+        ));
+        assert!(!moderation_key_hit("spam", "Alice", "fine comment", "", ""));
+        assert!(moderation_key_hit(
+            "viagra, casino",
+            "Bob",
+            "buy viagra now",
+            "",
+            ""
+        ));
     }
 }

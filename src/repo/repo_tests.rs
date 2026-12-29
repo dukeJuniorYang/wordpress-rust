@@ -39,6 +39,9 @@ async fn site_options_returns_wp_defaults_when_missing_values() {
     assert_eq!(options.time_format, "H:i");
     assert!(!options.home.is_empty());
     assert!(!options.site_url.is_empty());
+    assert!(!options.comment_moderation);
+    assert!(options.comment_previously_approved);
+    assert!(options.moderation_keys.is_empty());
 }
 
 #[tokio::test]
@@ -130,11 +133,17 @@ async fn created_comment_appears_in_approved_list_and_updates_count() {
     let before_count = post.comment_count;
 
     let comment_id = repo
-        .create_comment(&CommentWriteRequest {
-            post_id: post.id,
-            author: " 访客用户 ".to_string(),
-            content: "一条测试留言".to_string(),
-        })
+        .create_comment(
+            &CommentWriteRequest {
+                post_id: post.id,
+                author: " 访客用户 ".to_string(),
+                content: "一条测试留言".to_string(),
+                email: None,
+                url: None,
+                comment_ip: None,
+            },
+            true,
+        )
         .await
         .expect("评论新建失败");
     assert!(comment_id > 0);
@@ -158,6 +167,67 @@ async fn created_comment_appears_in_approved_list_and_updates_count() {
         .expect("文章回读失败")
         .expect("文章应存在");
     assert_eq!(updated.comment_count, before_count + 1);
+}
+
+#[tokio::test]
+async fn pending_comment_does_not_increment_count_and_history_reflects_approval() {
+    let repo = sqlite_repo().await;
+    let post = repo
+        .get_post_by_slug("hello-wordpress-rust")
+        .await
+        .expect("文章详情查询失败")
+        .expect("首篇文章应存在");
+    let before_count = post.comment_count;
+
+    let pending_id = repo
+        .create_comment(
+            &CommentWriteRequest {
+                post_id: post.id,
+                author: " 待审访客 ".to_string(),
+                content: "待审留言".to_string(),
+                email: None,
+                url: None,
+                comment_ip: None,
+            },
+            false,
+        )
+        .await
+        .expect("待审评论新建失败");
+
+    let after = repo
+        .get_post_by_id(post.id)
+        .await
+        .expect("文章回读失败")
+        .expect("文章应存在");
+    assert_eq!(
+        after.comment_count, before_count,
+        "待审评论不应增加 comment_count"
+    );
+
+    let pending = repo
+        .comment_admin_by_id(pending_id)
+        .await
+        .expect("评论回读失败")
+        .expect("评论应存在");
+    assert_eq!(pending.approved, "0");
+
+    // 新作者在批准前没有已批准历史。
+    assert!(
+        !repo
+            .has_approved_comment_by_author("待审访客")
+            .await
+            .expect("历史查询失败")
+    );
+
+    // 批准后该作者进入已批准历史，可供后续豁免判定使用。
+    repo.set_comment_approved(pending_id, true)
+        .await
+        .expect("批准失败");
+    assert!(
+        repo.has_approved_comment_by_author("待审访客")
+            .await
+            .expect("历史查询失败")
+    );
 }
 
 #[tokio::test]
@@ -352,11 +422,17 @@ async fn update_comment_writes_back_author_and_content() {
         .expect("文章详情查询失败")
         .expect("首篇文章应存在");
     let comment_id = repo
-        .create_comment(&CommentWriteRequest {
-            post_id: post.id,
-            author: "原作者".to_string(),
-            content: "原始内容".to_string(),
-        })
+        .create_comment(
+            &CommentWriteRequest {
+                post_id: post.id,
+                author: "原作者".to_string(),
+                content: "原始内容".to_string(),
+                email: None,
+                url: None,
+                comment_ip: None,
+            },
+            true,
+        )
         .await
         .expect("评论新建失败");
 
@@ -1095,6 +1171,9 @@ async fn settings_save_and_read_back_persists_minimal_config() {
         page_on_front: 0,
         page_for_posts: 0,
         allowed_upload_mimes: String::new(),
+        comment_moderation: true,
+        comment_previously_approved: false,
+        moderation_keys: "spam, casino".to_string(),
     };
 
     repo.save_site_settings(&request)
@@ -1110,6 +1189,9 @@ async fn settings_save_and_read_back_persists_minimal_config() {
     assert_eq!(updated.thread_comments_depth, 3);
     assert_eq!(updated.timezone_string, request.timezone_string);
     assert_eq!(updated.date_format, request.date_format);
+    assert!(updated.comment_moderation);
+    assert!(!updated.comment_previously_approved);
+    assert_eq!(updated.moderation_keys, "spam, casino");
 
     repo.save_site_settings(&original.into_write_request())
         .await
@@ -1450,6 +1532,9 @@ impl SettingsWriteTestExt for SiteOptions {
             page_on_front: self.page_on_front,
             page_for_posts: self.page_for_posts,
             allowed_upload_mimes: self.allowed_upload_mimes,
+            comment_moderation: self.comment_moderation,
+            comment_previously_approved: self.comment_previously_approved,
+            moderation_keys: self.moderation_keys,
         }
     }
 }

@@ -17,7 +17,7 @@ use config::{AppConfig, DatabaseBackend};
 use models::{
     AttachmentRecord, AttachmentSummary, CommentSummary, CommentWriteRequest, PostDetail,
     PostListItem, PostRow, PostWriteRequest, SettingsWriteRequest, SiteOptions, TermSummary,
-    TermWriteRequest,
+    TermWriteRequest, decide_comment_approved, moderation_key_hit,
 };
 use repo::{MysqlRepo, Repo, SqliteRepo};
 use std::collections::HashMap;
@@ -724,9 +724,15 @@ async fn api_post_detail(State(state): State<AppState>, Path(slug): Path<String>
     }
 }
 
-async fn article_detail_page(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
+async fn article_detail_page(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    Query(notice): Query<CommentNoticeQuery>,
+) -> Response {
     match build_detail(&state, &slug).await {
-        Ok((options, Some(detail))) => Html(render_detail(&options, &detail)).into_response(),
+        Ok((options, Some(detail))) => {
+            Html(render_detail(&options, &detail, notice.is_awaiting())).into_response()
+        }
         Ok((_, None)) => not_found_html("未找到文章"),
         Err(err) => repo_error_response(err),
     }
@@ -763,13 +769,52 @@ async fn comment_submit(
             .into_response();
     }
 
+    let email = form.get("email").map(|v| v.trim().to_string());
+    let url = form.get("url").map(|v| v.trim().to_string());
     let request = CommentWriteRequest {
         post_id: post.id,
         author,
         content,
+        email,
+        url,
+        comment_ip: None,
     };
-    match state.repo.create_comment(&request).await {
-        Ok(_) => Redirect::to(&format!("/posts/{}", slug)).into_response(),
+
+    let options = match state.repo.site_options().await {
+        Ok(options) => options,
+        Err(err) => return repo_error_response(err),
+    };
+    let history = match state
+        .repo
+        .has_approved_comment_by_author(&request.author)
+        .await
+    {
+        Ok(history) => history,
+        Err(err) => return repo_error_response(err),
+    };
+    let hits_key = moderation_key_hit(
+        &options.moderation_keys,
+        &request.author,
+        &request.content,
+        request.email.as_deref().unwrap_or_default(),
+        request.url.as_deref().unwrap_or_default(),
+    );
+    let approved = decide_comment_approved(
+        options.comment_moderation,
+        options.comment_previously_approved,
+        history,
+        hits_key,
+    );
+
+    match state.repo.create_comment(&request, approved).await {
+        Ok(_) => {
+            let target = if approved {
+                format!("/posts/{}", slug)
+            } else {
+                format!("/posts/{}?comment=awaiting", slug)
+            };
+            Redirect::to(&target).into_response()
+        }
         Err(err) => repo_error_response(err),
     }
 }
@@ -779,6 +824,18 @@ struct ListQuery {
     page: Option<i64>,
     #[serde(rename = "s")]
     search: Option<String>,
+}
+
+/// 评论提交后回跳携带的待审提示查询参数。
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+struct CommentNoticeQuery {
+    comment: Option<String>,
+}
+
+impl CommentNoticeQuery {
+    fn is_awaiting(&self) -> bool {
+        self.comment.as_deref() == Some("awaiting")
+    }
 }
 
 async fn build_page(state: &AppState, slug: &str) -> RepoResult<Option<PostRow>> {
@@ -1183,7 +1240,7 @@ fn render_term_list(payload: &serde_json::Value) -> String {
     )
 }
 
-fn render_detail(options: &SiteOptions, detail: &PostDetail) -> String {
+fn render_detail(options: &SiteOptions, detail: &PostDetail, pending_notice: bool) -> String {
     let formatted_date =
         date_fmt::format_datetime(&detail.date, &options.date_format, &options.time_format);
     let formatted_modified =
@@ -1248,6 +1305,12 @@ fn render_detail(options: &SiteOptions, detail: &PostDetail) -> String {
         "<p>评论已关闭。</p>".to_string()
     };
 
+    let notice = if pending_notice {
+        r#"<p class="comment-notice">评论已提交，等待站点审核通过后显示。</p>"#
+    } else {
+        ""
+    };
+
     format!(
         r#"<!doctype html>
 <html lang="zh-CN">
@@ -1262,6 +1325,7 @@ fn render_detail(options: &SiteOptions, detail: &PostDetail) -> String {
     .comment-form label {{ display: block; margin: 10px 0; }}
     .comment-form input, .comment-form textarea {{ width: 100%; }}
     .comment-form button {{ margin-top: 8px; }}
+    .comment-notice {{ color: #8a6d00; background: #fff8e6; padding: 8px 12px; border-radius: 6px; }}
   </style>
 </head>
 <body>
@@ -1271,6 +1335,7 @@ fn render_detail(options: &SiteOptions, detail: &PostDetail) -> String {
     <p class="meta">{author} · {date} · 最后更新 {modified}</p>
     <div class="content">{content}</div>
     <p class="terms">分类/标签：{terms}</p>
+    {notice}
     {comments_block}
     <p><a href="/">返回文章列表</a></p>
   </article>
@@ -1282,6 +1347,7 @@ fn render_detail(options: &SiteOptions, detail: &PostDetail) -> String {
         modified = html_escape(&formatted_modified),
         content = detail.content,
         terms = term_links.join(" "),
+        notice = notice,
         comments_block = comments_block,
         thumbnail_block = thumbnail_block
     )

@@ -135,6 +135,10 @@ fn options_from_map(map: &HashMap<String, String>) -> SiteOptions {
     let page_on_front = get("page_on_front").parse::<i64>().unwrap_or(0);
     let page_for_posts = get("page_for_posts").parse::<i64>().unwrap_or(0);
     let allowed_upload_mimes = normalize_upload_mimes(&get("upload_mimes"));
+    let comment_moderation = get("comment_moderation") == "1";
+    // WP `comment_previously_approved` 缺省开启；仅显式 "0" 视为关闭。
+    let comment_previously_approved = get("comment_previously_approved") != "0";
+    let moderation_keys = get("moderation_keys");
 
     SiteOptions {
         title: get("blogname"),
@@ -173,6 +177,9 @@ fn options_from_map(map: &HashMap<String, String>) -> SiteOptions {
         page_on_front,
         page_for_posts,
         allowed_upload_mimes,
+        comment_moderation,
+        comment_previously_approved,
+        moderation_keys,
     }
 }
 
@@ -314,7 +321,14 @@ pub trait Repo: Send + Sync {
         order: &str,
         limit: i64,
     ) -> RepoResult<Vec<CommentRow>>;
-    async fn create_comment(&self, request: &CommentWriteRequest) -> RepoResult<i64>;
+    /// 新建评论；`approved` 为审核判定结果，仅已批准评论计入文章 `comment_count`。
+    async fn create_comment(
+        &self,
+        request: &CommentWriteRequest,
+        approved: bool,
+    ) -> RepoResult<i64>;
+    /// 判断指定作者此前是否存在已批准评论（曾批准作者豁免查询）。
+    async fn has_approved_comment_by_author(&self, author: &str) -> RepoResult<bool>;
     /// 后台评论列表；`approved` 为 Some("1") 已审、Some("0") 待审，None 不过滤状态；`limit`/`offset` 分页。
     async fn list_admin_comments(
         &self,
@@ -848,6 +862,26 @@ impl Repo for MysqlRepo {
             (
                 "upload_mimes",
                 normalize_upload_mimes(&request.allowed_upload_mimes),
+            ),
+            (
+                "comment_moderation",
+                if request.comment_moderation {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                },
+            ),
+            (
+                "comment_previously_approved",
+                if request.comment_previously_approved {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                },
+            ),
+            (
+                "moderation_keys",
+                request.moderation_keys.trim().to_string(),
             ),
         ];
 
@@ -1668,15 +1702,20 @@ impl Repo for MysqlRepo {
         Ok(comments)
     }
 
-    async fn create_comment(&self, request: &CommentWriteRequest) -> RepoResult<i64> {
+    async fn create_comment(
+        &self,
+        request: &CommentWriteRequest,
+        approved: bool,
+    ) -> RepoResult<i64> {
         let now = chrono_now_string();
+        let approved_flag = if approved { "1" } else { "0" };
         let mut tx = self.pool.begin().await?;
         sqlx::query(&format!(
             r#"
             INSERT INTO {comments} (
                 comment_post_ID, comment_author, comment_date, comment_date_gmt,
                 comment_content, comment_approved, comment_type, comment_parent, user_id
-            ) VALUES (?, ?, ?, ?, ?, '1', 'comment', 0, 0)
+            ) VALUES (?, ?, ?, ?, ?, ?, 'comment', 0, 0)
             "#,
             comments = self.comments,
         ))
@@ -1685,6 +1724,7 @@ impl Repo for MysqlRepo {
         .bind(&now)
         .bind(&now)
         .bind(&request.content)
+        .bind(approved_flag)
         .execute(&mut *tx)
         .await?;
 
@@ -1693,16 +1733,29 @@ impl Repo for MysqlRepo {
             .await?;
         let comment_id: i64 = id_row.try_get("id")?;
 
-        sqlx::query(&format!(
-            "UPDATE {posts} SET comment_count = comment_count + 1 WHERE ID = ?",
-            posts = self.posts,
-        ))
-        .bind(request.post_id)
-        .execute(&mut *tx)
-        .await?;
+        if approved {
+            sqlx::query(&format!(
+                "UPDATE {posts} SET comment_count = comment_count + 1 WHERE ID = ?",
+                posts = self.posts,
+            ))
+            .bind(request.post_id)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         tx.commit().await?;
         Ok(comment_id)
+    }
+
+    async fn has_approved_comment_by_author(&self, author: &str) -> RepoResult<bool> {
+        let row = sqlx::query(&format!(
+            r#"SELECT 1 FROM {comments} WHERE comment_author = ? AND comment_approved = '1' AND comment_type = 'comment' LIMIT 1"#,
+            comments = self.comments,
+        ))
+        .bind(author.trim())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
     }
 
     async fn list_admin_comments(
@@ -2191,72 +2244,7 @@ impl Repo for SqliteRepo {
             map.insert(name, value);
         }
 
-        let get = |key: &str| map.get(key).cloned().unwrap_or_default();
-        let posts_per_page = get("posts_per_page").parse::<i64>().unwrap_or(10);
-
-        let home = get("home");
-        let site_url = get("siteurl");
-        let home = if home.is_empty() {
-            site_url.clone()
-        } else {
-            home
-        };
-        let site_url = if site_url.is_empty() {
-            home.clone()
-        } else {
-            site_url
-        };
-        let gmt_offset = get("gmt_offset").parse::<f64>().unwrap_or(0.0);
-        let comments_per_page = get("comments_per_page").parse::<i64>().unwrap_or(50).max(1);
-        let comment_order = get("comment_order");
-        let thread_comments = get("thread_comments") == "1";
-        let thread_comments_depth = get("thread_comments_depth")
-            .parse::<i64>()
-            .unwrap_or(5)
-            .max(1);
-        let show_on_front = get("show_on_front");
-        let page_on_front = get("page_on_front").parse::<i64>().unwrap_or(0);
-        let page_for_posts = get("page_for_posts").parse::<i64>().unwrap_or(0);
-        let allowed_upload_mimes = normalize_upload_mimes(&get("upload_mimes"));
-
-        Ok(SiteOptions {
-            title: get("blogname"),
-            tagline: get("blogdescription"),
-            home,
-            site_url,
-            posts_per_page,
-            permalink_structure: get("permalink_structure"),
-            category_base: normalize_base(&get("category_base"), "category"),
-            tag_base: normalize_base(&get("tag_base"), "tag"),
-            timezone_string: get("timezone_string"),
-            gmt_offset,
-            date_format: if get("date_format").is_empty() {
-                "F j, Y".to_string()
-            } else {
-                get("date_format")
-            },
-            time_format: if get("time_format").is_empty() {
-                "g:i a".to_string()
-            } else {
-                get("time_format")
-            },
-            comments_per_page,
-            comment_order: if comment_order.is_empty() {
-                "asc".to_string()
-            } else {
-                comment_order
-            },
-            thread_comments,
-            thread_comments_depth,
-            show_on_front: if show_on_front.is_empty() {
-                "posts".to_string()
-            } else {
-                show_on_front
-            },
-            page_on_front,
-            page_for_posts,
-            allowed_upload_mimes,
-        })
+        Ok(options_from_map(&map))
     }
 
     async fn save_site_settings(&self, request: &SettingsWriteRequest) -> RepoResult<()> {
@@ -2301,6 +2289,26 @@ impl Repo for SqliteRepo {
             (
                 "upload_mimes",
                 normalize_upload_mimes(&request.allowed_upload_mimes),
+            ),
+            (
+                "comment_moderation",
+                if request.comment_moderation {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                },
+            ),
+            (
+                "comment_previously_approved",
+                if request.comment_previously_approved {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                },
+            ),
+            (
+                "moderation_keys",
+                request.moderation_keys.trim().to_string(),
             ),
         ];
 
@@ -3171,15 +3179,20 @@ impl Repo for SqliteRepo {
         Ok(comments)
     }
 
-    async fn create_comment(&self, request: &CommentWriteRequest) -> RepoResult<i64> {
+    async fn create_comment(
+        &self,
+        request: &CommentWriteRequest,
+        approved: bool,
+    ) -> RepoResult<i64> {
         let now = chrono_now_string();
+        let approved_flag = if approved { "1" } else { "0" };
         let mut tx = self.pool.begin().await?;
         sqlx::query(&format!(
             r#"
             INSERT INTO {comments} (
                 comment_post_ID, comment_author, comment_date, comment_date_gmt,
                 comment_content, comment_approved, comment_type, comment_parent, user_id
-            ) VALUES (?, ?, ?, ?, ?, '1', 'comment', 0, 0)
+            ) VALUES (?, ?, ?, ?, ?, ?, 'comment', 0, 0)
             "#,
             comments = self.comments,
         ))
@@ -3188,6 +3201,7 @@ impl Repo for SqliteRepo {
         .bind(&now)
         .bind(&now)
         .bind(&request.content)
+        .bind(approved_flag)
         .execute(&mut *tx)
         .await?;
 
@@ -3196,16 +3210,29 @@ impl Repo for SqliteRepo {
             .await?;
         let comment_id: i64 = id.try_get("id")?;
 
-        sqlx::query(&format!(
-            "UPDATE {posts} SET comment_count = comment_count + 1 WHERE ID = ?",
-            posts = self.posts,
-        ))
-        .bind(request.post_id)
-        .execute(&mut *tx)
-        .await?;
+        if approved {
+            sqlx::query(&format!(
+                "UPDATE {posts} SET comment_count = comment_count + 1 WHERE ID = ?",
+                posts = self.posts,
+            ))
+            .bind(request.post_id)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         tx.commit().await?;
         Ok(comment_id)
+    }
+
+    async fn has_approved_comment_by_author(&self, author: &str) -> RepoResult<bool> {
+        let row = sqlx::query(&format!(
+            r#"SELECT 1 FROM {comments} WHERE comment_author = ? AND comment_approved = '1' AND comment_type = 'comment' LIMIT 1"#,
+            comments = self.comments,
+        ))
+        .bind(author.trim())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
     }
 
     async fn list_admin_comments(
