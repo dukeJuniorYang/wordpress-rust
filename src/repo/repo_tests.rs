@@ -228,6 +228,115 @@ async fn admin_comment_list_paginates_by_limit_and_offset() {
 }
 
 #[tokio::test]
+async fn approve_pending_comment_increments_post_count() {
+    let repo = sqlite_repo().await;
+    let pending = repo
+        .list_admin_comments(Some("0"), 10, 0)
+        .await
+        .expect("待审列表读取失败");
+    let target = pending.first().expect("样例库应有一条待审评论");
+    let post_before = repo
+        .get_post_by_id(target.post_id)
+        .await
+        .expect("文章回读失败")
+        .expect("文章应存在");
+    let count_before = post_before.comment_count;
+
+    repo.set_comment_approved(target.id, true)
+        .await
+        .expect("批准评论失败");
+
+    let approved = repo
+        .list_admin_comments(Some("1"), 50, 0)
+        .await
+        .expect("已审列表读取失败");
+    let after = approved
+        .iter()
+        .find(|c| c.id == target.id)
+        .expect("批准后应进入已审列表");
+    assert_eq!(after.approved, "1");
+    let post_after = repo
+        .get_post_by_id(target.post_id)
+        .await
+        .expect("文章回读失败")
+        .expect("文章应存在");
+    assert_eq!(post_after.comment_count, count_before + 1);
+}
+
+#[tokio::test]
+async fn unapprove_approved_comment_decrements_post_count() {
+    let repo = sqlite_repo().await;
+    let approved = repo
+        .list_admin_comments(Some("1"), 10, 0)
+        .await
+        .expect("已审列表读取失败");
+    let target = approved.first().expect("样例库应有已审评论");
+    let post_before = repo
+        .get_post_by_id(target.post_id)
+        .await
+        .expect("文章回读失败")
+        .expect("文章应存在");
+    let count_before = post_before.comment_count;
+
+    repo.set_comment_approved(target.id, false)
+        .await
+        .expect("驳回评论失败");
+
+    let pending = repo
+        .list_admin_comments(Some("0"), 50, 0)
+        .await
+        .expect("待审列表读取失败");
+    let after = pending
+        .iter()
+        .find(|c| c.id == target.id)
+        .expect("驳回后应进入待审列表");
+    assert_eq!(after.approved, "0");
+    let post_after = repo
+        .get_post_by_id(target.post_id)
+        .await
+        .expect("文章回读失败")
+        .expect("文章应存在");
+    assert_eq!(post_after.comment_count, count_before - 1);
+}
+
+#[tokio::test]
+async fn approve_is_idempotent_when_already_approved() {
+    let repo = sqlite_repo().await;
+    let approved = repo
+        .list_admin_comments(Some("1"), 10, 0)
+        .await
+        .expect("已审列表读取失败");
+    let target = approved.first().expect("样例库应有已审评论");
+    let post_before = repo
+        .get_post_by_id(target.post_id)
+        .await
+        .expect("文章回读失败")
+        .expect("文章应存在");
+    let count_before = post_before.comment_count;
+
+    repo.set_comment_approved(target.id, true)
+        .await
+        .expect("重复批准失败");
+
+    let post_after = repo
+        .get_post_by_id(target.post_id)
+        .await
+        .expect("文章回读失败")
+        .expect("文章应存在");
+    assert_eq!(
+        post_after.comment_count, count_before,
+        "幂等操作不应重复计数"
+    );
+}
+
+#[tokio::test]
+async fn approve_missing_comment_returns_not_found() {
+    let repo = sqlite_repo().await;
+    let result = repo.set_comment_approved(999999, true).await;
+    assert!(matches!(result, Err(RepoError::NotFound(_))));
+}
+
+#[tokio::test]
 async fn attachment_can_be_created_and_listed_with_metadata() {
     let repo = sqlite_repo().await;
     let before = repo

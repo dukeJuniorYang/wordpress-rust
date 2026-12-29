@@ -75,6 +75,14 @@ async fn main() -> anyhow::Result<()> {
         .route("/admin/api/settings", post(api_admin_settings_save))
         .route("/admin/comments", get(admin_comment_list_page))
         .route("/admin/api/comments", get(api_admin_comment_list))
+        .route(
+            "/admin/api/comments/{id}/approve",
+            post(api_admin_comment_approve),
+        )
+        .route(
+            "/admin/api/comments/{id}/unapprove",
+            post(api_admin_comment_unapprove),
+        )
         .route("/admin/media", get(media::admin_media_page))
         .route(
             "/admin/media/upload",
@@ -336,6 +344,23 @@ async fn api_admin_comment_list(
             )
                 .into_response()
         }
+    }
+}
+
+async fn api_admin_comment_approve(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.repo.set_comment_approved(id, true).await {
+        Ok(()) => Json(serde_json::json!({ "id": id, "status": "approved" })).into_response(),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+async fn api_admin_comment_unapprove(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    match state.repo.set_comment_approved(id, false).await {
+        Ok(()) => Json(serde_json::json!({ "id": id, "status": "unapproved" })).into_response(),
+        Err(err) => repo_error_response(err),
     }
 }
 
@@ -1478,6 +1503,17 @@ fn render_admin_comment_list(
                 "—".to_string()
             };
             let badge = comment_status_badge(&c.approved);
+            let action = if c.approved == "1" {
+                format!(
+                    r#"<form method="post" action="/admin/api/comments/{id}/unapprove" style="display:inline" onsubmit="return confirm('确认驳回该评论？')"><button type="submit">驳回</button></form>"#,
+                    id = c.id,
+                )
+            } else {
+                format!(
+                    r#"<form method="post" action="/admin/api/comments/{id}/approve" style="display:inline"><button type="submit">批准</button></form>"#,
+                    id = c.id,
+                )
+            };
             format!(
                 r#"<tr>
 <td>{id}</td>
@@ -1486,6 +1522,7 @@ fn render_admin_comment_list(
 <td>{date}</td>
 <td>{content}</td>
 <td>{badge}</td>
+<td>{action}</td>
 </tr>"#,
                 id = c.id,
                 post = post_link,
@@ -1493,11 +1530,12 @@ fn render_admin_comment_list(
                 date = html_escape(&c.date),
                 content = html_escape(&c.content),
                 badge = badge,
+                action = action,
             )
         })
         .collect();
     let rows_html = if rows.is_empty() {
-        "<tr><td colspan=\"6\">暂无评论。</td></tr>".to_string()
+        "<tr><td colspan=\"7\">暂无评论。</td></tr>".to_string()
     } else {
         rows.join("\n")
     };
@@ -1519,7 +1557,7 @@ fn render_admin_comment_list(
   <button type="submit">筛选</button>
 </form>
 <table>
-<thead><tr><th>ID</th><th>文章</th><th>作者</th><th>日期</th><th>内容</th><th>状态</th></tr></thead>
+<thead><tr><th>ID</th><th>文章</th><th>作者</th><th>日期</th><th>内容</th><th>状态</th><th>操作</th></tr></thead>
 <tbody>{rows_html}</tbody>
 </table>
 {pagination}

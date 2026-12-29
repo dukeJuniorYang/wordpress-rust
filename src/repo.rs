@@ -337,6 +337,9 @@ pub trait Repo: Send + Sync {
     ) -> RepoResult<Vec<CommentSummary>>;
     /// 后台评论计数，过滤口径与 [`Self::list_admin_comments`] 一致。
     async fn count_admin_comments(&self, approved: Option<&str>) -> RepoResult<i64>;
+    /// 后台审核评论：`approved=true` 批准（待审→已审，文章计数 +1），`false` 驳回（已审→待审，计数 -1）；
+    /// 状态未变时幂等不重复计数；仅作用于普通评论（`comment_type='comment'`），不存在返回 404。
+    async fn set_comment_approved(&self, comment_id: i64, approved: bool) -> RepoResult<()>;
     async fn attachment_by_id(&self, attachment_id: i64) -> RepoResult<Option<AttachmentSummary>>;
     async fn thumbnail_for_post(&self, post_id: i64) -> RepoResult<Option<AttachmentSummary>>;
     /// 媒体列表；`query` 为 Some 时按标题、slug、文件名做模糊匹配，`limit`/`offset` 分页。
@@ -1748,6 +1751,64 @@ impl Repo for MysqlRepo {
         Ok(total)
     }
 
+    async fn set_comment_approved(&self, comment_id: i64, approved: bool) -> RepoResult<()> {
+        let target = if approved { "1" } else { "0" };
+        let row = sqlx::query(&format!(
+            r#"
+            SELECT CAST(c.comment_post_ID AS SIGNED) AS post_id, c.comment_approved AS approved,
+                   c.comment_type AS comment_type
+            FROM {comments} c
+            WHERE c.comment_ID = ?
+            "#,
+            comments = self.comments,
+        ))
+        .bind(comment_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let row = match row {
+            Some(row) => row,
+            None => return Err(RepoError::NotFound("未找到评论".to_string())),
+        };
+        let post_id: i64 = row.try_get("post_id")?;
+        let current: String = row.try_get("approved")?;
+        let comment_type: String = row.try_get("comment_type")?;
+        if comment_type != "comment" {
+            return Err(RepoError::InvalidInput("仅支持普通评论审核".to_string()));
+        }
+        if current == target {
+            return Ok(());
+        }
+
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&format!(
+            "UPDATE {comments} SET comment_approved = ? WHERE comment_ID = ?",
+            comments = self.comments,
+        ))
+        .bind(target)
+        .bind(comment_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let count_sql = if approved {
+            format!(
+                "UPDATE {posts} SET comment_count = comment_count + 1 WHERE ID = ?",
+                posts = self.posts
+            )
+        } else {
+            format!(
+                "UPDATE {posts} SET comment_count = comment_count - 1 WHERE ID = ?",
+                posts = self.posts
+            )
+        };
+        sqlx::query(&count_sql)
+            .bind(post_id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn attachment_by_id(&self, attachment_id: i64) -> RepoResult<Option<AttachmentSummary>> {
         let row = sqlx::query(&format!(
             r#"
@@ -3099,6 +3160,64 @@ impl Repo for SqliteRepo {
         .await?;
         let total: i64 = row.try_get("total")?;
         Ok(total)
+    }
+
+    async fn set_comment_approved(&self, comment_id: i64, approved: bool) -> RepoResult<()> {
+        let target = if approved { "1" } else { "0" };
+        let row = sqlx::query(&format!(
+            r#"
+            SELECT CAST(c.comment_post_ID AS SIGNED) AS post_id, c.comment_approved AS approved,
+                   c.comment_type AS comment_type
+            FROM {comments} c
+            WHERE c.comment_ID = ?
+            "#,
+            comments = self.comments,
+        ))
+        .bind(comment_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let row = match row {
+            Some(row) => row,
+            None => return Err(RepoError::NotFound("未找到评论".to_string())),
+        };
+        let post_id: i64 = row.try_get("post_id")?;
+        let current: String = row.try_get("approved")?;
+        let comment_type: String = row.try_get("comment_type")?;
+        if comment_type != "comment" {
+            return Err(RepoError::InvalidInput("仅支持普通评论审核".to_string()));
+        }
+        if current == target {
+            return Ok(());
+        }
+
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&format!(
+            "UPDATE {comments} SET comment_approved = ? WHERE comment_ID = ?",
+            comments = self.comments,
+        ))
+        .bind(target)
+        .bind(comment_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let count_sql = if approved {
+            format!(
+                "UPDATE {posts} SET comment_count = comment_count + 1 WHERE ID = ?",
+                posts = self.posts
+            )
+        } else {
+            format!(
+                "UPDATE {posts} SET comment_count = comment_count - 1 WHERE ID = ?",
+                posts = self.posts
+            )
+        };
+        sqlx::query(&count_sql)
+            .bind(post_id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn list_attachments(
