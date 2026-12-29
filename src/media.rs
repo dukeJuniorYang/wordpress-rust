@@ -70,6 +70,26 @@ fn upload_url(file_path: &str) -> String {
     )
 }
 
+/// 取文件扩展名（大写，用于类型徽章）；无扩展名返回空串。
+fn file_extension(file_path: &str) -> String {
+    let name = file_path.rsplit('/').next().unwrap_or(file_path);
+    match name.rsplit_once('.') {
+        Some((_, ext)) if !ext.is_empty() => ext.to_uppercase(),
+        _ => String::new(),
+    }
+}
+
+/// 非图片附件的类型徽章占位：优先显示扩展名，无扩展名时回退 MIME 子类型。
+fn type_badge(file_path: &str, mime_type: &str) -> String {
+    let ext = file_extension(file_path);
+    let label = if ext.is_empty() {
+        mime_type.rsplit('/').next().unwrap_or("文件").to_string()
+    } else {
+        ext
+    };
+    format!(r#"<span class="type-badge">{}</span>"#, html_escape(&label))
+}
+
 fn join_relative(dir: &str, file_name: &str) -> String {
     if dir.is_empty() {
         file_name.to_string()
@@ -927,12 +947,17 @@ fn render_media_edit_page(summary: &AttachmentSummary) -> String {
     let alt = html_escape(&summary.alt);
     let parent_id = summary.parent_id;
     let file = html_escape(&summary.file_path);
+    let badge = if summary.mime_type.starts_with("image/") {
+        String::new()
+    } else {
+        type_badge(&summary.file_path, &summary.mime_type)
+    };
     format!(
         r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>编辑附件</title>
-<style>body{{max-width:720px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input[type=text],input[type=number]{{width:100%}}.meta{{color:#666;font-size:14px}}</style>
+<style>body{{max-width:720px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input[type=text],input[type=number]{{width:100%}}.meta{{color:#666;font-size:14px}}.type-badge{{display:inline-block;padding:2px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#f1f5f9;color:#334155;font-size:12px;letter-spacing:.03em}}</style>
 <body>
 <h1>编辑附件</h1>
-<p class="meta">文件：{file}（{mime}）</p>
+<p class="meta">{badge} 文件：{file}（{mime}）</p>
 <form method="post" action="/admin/media/{id}/edit">
   <label>标题 <input type="text" name="title" value="{title}" required></label>
   <label>替代文本 <input type="text" name="alt" value="{alt}"></label>
@@ -941,6 +966,7 @@ fn render_media_edit_page(summary: &AttachmentSummary) -> String {
   <a href="/admin/media" style="margin-left:12px">取消</a>
 </form>
 </body></html>"#,
+        badge = badge,
         file = file,
         mime = html_escape(&summary.mime_type),
         id = summary.id,
@@ -977,15 +1003,20 @@ fn render_media_page(
         .iter()
         .map(|item| {
             let preview_src = item.thumbnail_url.as_deref().unwrap_or(&item.url);
-            let preview = if preview_src.is_empty() {
-                "—".to_string()
+            let preview = if item.mime_type.starts_with("image/") {
+                if preview_src.is_empty() {
+                    "—".to_string()
+                } else {
+                    format!(
+                        r#"<a href="{url}" target="_blank" rel="noopener"><img src="{src}" alt="{alt}" style="max-width:120px;max-height:120px"></a>"#,
+                        url = html_escape(&item.url),
+                        src = html_escape(preview_src),
+                        alt = html_escape(&item.alt),
+                    )
+                }
             } else {
-                format!(
-                    r#"<a href="{url}" target="_blank" rel="noopener"><img src="{src}" alt="{alt}" style="max-width:120px;max-height:120px"></a>"#,
-                    url = html_escape(&item.url),
-                    src = html_escape(preview_src),
-                    alt = html_escape(&item.alt),
-                )
+                // 受控文档不生成缩略图，以类型徽章占位，不渲染 <img>。
+                type_badge(&item.file_path, &item.mime_type)
             };
             let dimensions = match (item.width, item.height) {
                 (Some(width), Some(height)) => format!("{width} × {height}"),
@@ -1049,7 +1080,7 @@ fn render_media_page(
 
     format!(
         r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>媒体库后台</title>
-<style>body{{max-width:1100px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #eee;padding:10px;text-align:left;vertical-align:top}}form.upload{{margin:16px 0 24px;padding:16px;border:1px solid #ddd;border-radius:6px}}form.upload label{{display:inline-block;margin-right:16px}}</style>
+<style>body{{max-width:1100px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #eee;padding:10px;text-align:left;vertical-align:top}}form.upload{{margin:16px 0 24px;padding:16px;border:1px solid #ddd;border-radius:6px}}form.upload label{{display:inline-block;margin-right:16px}}.type-badge{{display:inline-block;padding:2px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#f1f5f9;color:#334155;font-size:12px;letter-spacing:.03em}}</style>
 <body>
 <h1>媒体库后台</h1>
 {error_html}
@@ -1418,5 +1449,56 @@ mod tests {
                     .is_none()
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn sample_media_item(mime: &str, file_path: &str) -> MediaItem {
+        MediaItem {
+            id: 1,
+            title: "示例附件".to_string(),
+            slug: "sample".to_string(),
+            mime_type: mime.to_string(),
+            parent_id: 0,
+            file_path: file_path.to_string(),
+            url: upload_url(file_path),
+            alt: String::new(),
+            date: "2026-12-29 10:00".to_string(),
+            width: None,
+            height: None,
+            filesize: Some(12),
+            thumbnail_file: None,
+            thumbnail_url: None,
+            thumbnail_width: None,
+            thumbnail_height: None,
+        }
+    }
+
+    #[test]
+    fn file_extension_extracts_uppercase_suffix() {
+        assert_eq!(file_extension("2026/12/report.pdf"), "PDF");
+        assert_eq!(file_extension("note.DOCX"), "DOCX");
+        assert_eq!(file_extension("archive.tar.gz"), "GZ");
+        assert_eq!(file_extension("no-extension"), "");
+        assert_eq!(file_extension(""), "");
+    }
+
+    #[test]
+    fn type_badge_falls_back_to_mime_subtype_without_extension() {
+        assert!(type_badge("2026/12/report.pdf", "application/pdf").contains("PDF"));
+        let fallback = type_badge("mystery", "application/octet-stream");
+        assert!(fallback.contains("octet-stream"));
+    }
+
+    #[test]
+    fn media_page_shows_badge_for_document_and_img_for_image() {
+        let document = sample_media_item("application/pdf", "2026/12/report.pdf");
+        let image = sample_media_item("image/png", "2026/12/cover.png");
+
+        let doc_html = render_media_page(&[document], None, None, 1, 1);
+        assert!(doc_html.contains("type-badge"));
+        assert!(doc_html.contains("PDF"));
+        assert!(!doc_html.contains("<img"), "受控文档不应渲染 img 预览");
+
+        let img_html = render_media_page(&[image], None, None, 1, 1);
+        assert!(img_html.contains("<img"), "图片附件应保留 img 预览");
     }
 }
