@@ -75,7 +75,15 @@ async fn main() -> anyhow::Result<()> {
                 "/admin/api/posts/{id}/unsticky",
                 post(api_admin_post_unsticky),
             )
-            .route("/admin/api/posts/{id}/delete", post(api_admin_post_delete)),
+            .route("/admin/api/posts/{id}/delete", post(api_admin_post_delete))
+            .route(
+                "/admin/posts/{id}/quick-edit",
+                get(admin_post_quick_edit_page),
+            )
+            .route(
+                "/admin/api/posts/{id}/quick-edit",
+                post(api_admin_post_quick_edit),
+            ),
         &state,
         Capability::ManagePosts,
     );
@@ -626,6 +634,81 @@ async fn api_admin_post_update(
             Err(err) => repo_error_response(err),
         },
         Ok(None) => not_found_json("未找到文章"),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+/// 快速编辑入参：只回写标题 / slug / 状态 / 归属分类标签，其余字段沿用既有文章。
+#[derive(serde::Deserialize)]
+struct QuickEditRequest {
+    title: String,
+    slug: String,
+    status: String,
+    #[serde(default)]
+    terms: Vec<i64>,
+}
+
+/// 由既有文章与快速编辑输入拼装更新请求；保留正文、摘要、作者、评论开关、父级 / 排序与封面。
+/// 纯函数，不含 SQL / HTTP，便于单测。
+fn build_post_write_from_quick(existing: &PostRow, input: &QuickEditRequest) -> PostWriteRequest {
+    PostWriteRequest {
+        title: input.title.trim().to_string(),
+        content: existing.content.clone(),
+        excerpt: existing.excerpt.clone(),
+        slug: input.slug.trim().to_string(),
+        status: input.status.clone(),
+        post_type: existing.post_type.clone(),
+        author_id: Some(existing.author_id),
+        comment_status: existing.comment_status.clone(),
+        terms: input.terms.clone(),
+        parent_id: Some(existing.parent_id),
+        menu_order: Some(existing.menu_order),
+        thumbnail_id: None,
+    }
+}
+
+async fn admin_post_quick_edit_page(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+) -> Response {
+    match state.repo.get_post_by_id(id).await {
+        Ok(Some(post)) => {
+            let terms = state.repo.terms_for_post(post.id).await.unwrap_or_default();
+            let all_terms = state.repo.list_admin_terms(None).await.unwrap_or_default();
+            Html(render_admin_post_quick_edit_form(&post, &terms, &all_terms)).into_response()
+        }
+        Ok(None) => not_found_html("未找到文章"),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+async fn api_admin_post_quick_edit(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<QuickEditRequest>,
+) -> Response {
+    let existing = match state.repo.get_post_by_id(id).await {
+        Ok(Some(post)) => post,
+        Ok(None) => return not_found_json("未找到文章"),
+        Err(err) => return repo_error_response(err),
+    };
+    // 归属分类 / 标签必须存在，避免写入孤儿关系。
+    for term_id in &input.terms {
+        match state.repo.get_term_by_id(*term_id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "归属分类或标签不存在" })),
+                )
+                    .into_response();
+            }
+            Err(err) => return repo_error_response(err),
+        }
+    }
+    let request = build_post_write_from_quick(&existing, &input);
+    match state.repo.update_post(id, &request).await {
+        Ok(()) => Json(serde_json::json!({ "id": id, "status": "quick-edited" })).into_response(),
         Err(err) => repo_error_response(err),
     }
 }
@@ -2017,6 +2100,7 @@ fn render_admin_post_list(
   <td>{type_}</td>
   <td>{date}</td>
   <td><a href="/admin/posts/{id}/edit">编辑</a>
+  · <a href="/admin/posts/{id}/quick-edit">快速编辑</a>
   {sticky_form}
   {actions}</td>
 </tr>"#,
@@ -2372,6 +2456,106 @@ fn cover_pagination_links(base: &str, page: i64, total_pages: i64, q: &str) -> S
     }
 }
 
+fn render_term_checkbox(term: &TermSummary, checked: bool) -> String {
+    let checked_attr = if checked { "checked" } else { "" };
+    format!(
+        r#"<label class="term-check"><input type="checkbox" name="terms" value="{id}" {checked}> {name}</label>"#,
+        id = term.id,
+        checked = checked_attr,
+        name = html_escape(&term.name),
+    )
+}
+
+fn render_admin_post_quick_edit_form(
+    post: &PostRow,
+    selected: &[TermSummary],
+    all_terms: &[TermSummary],
+) -> String {
+    let selected_ids: std::collections::HashSet<i64> = selected.iter().map(|t| t.id).collect();
+    let categories: Vec<&TermSummary> = all_terms
+        .iter()
+        .filter(|t| t.taxonomy == "category")
+        .collect();
+    let tags: Vec<&TermSummary> = all_terms
+        .iter()
+        .filter(|t| t.taxonomy != "category")
+        .collect();
+
+    let category_boxes = categories
+        .iter()
+        .map(|t| render_term_checkbox(t, selected_ids.contains(&t.id)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tag_boxes = tags
+        .iter()
+        .map(|t| render_term_checkbox(t, selected_ids.contains(&t.id)))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let opt = |value: &str| -> &str { if post.status == value { "selected" } else { "" } };
+    let title = html_escape(&post.title);
+    let slug = html_escape(&post.slug);
+
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>快速编辑文章</title>
+<style>body{{max-width:720px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:10px 0}}input,select{{width:100%}}.term-check{{display:inline-block;margin:4px 12px 4px 0}}fieldset{{margin:12px 0}}button{{margin-top:16px}}</style>
+<body>
+<h1>快速编辑：{title}</h1>
+<form id="quick-edit-form" data-id="{id}">
+  <label>标题<input name="title" value="{title}"></label>
+  <label>Slug<input name="slug" value="{slug}"></label>
+  <label>状态<select name="status">
+    <option value="publish" {publish}>已发布</option>
+    <option value="draft" {draft}>草稿</option>
+    <option value="pending" {pending}>待审</option>
+  </select></label>
+  <fieldset><legend>分类</legend>
+    {category_boxes}
+  </fieldset>
+  <fieldset><legend>标签</legend>
+    {tag_boxes}
+  </fieldset>
+  <button type="submit">保存</button>
+  <a href="/admin/posts">取消</a>
+</form>
+<p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/media">媒体</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
+<script>
+(function(){{
+  var form = document.getElementById('quick-edit-form');
+  form.addEventListener('submit', function(e){{
+    e.preventDefault();
+    var data = new FormData(form);
+    var terms = [];
+    data.getAll('terms').forEach(function(v){{ terms.push(Number(v)); }});
+    var body = {{
+      title: data.get('title') || '',
+      slug: data.get('slug') || '',
+      status: data.get('status') || 'draft',
+      terms: terms
+    }};
+    fetch('/admin/api/posts/' + form.dataset.id + '/quick-edit', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify(body)
+    }}).then(function(r){{
+      if (r.ok) {{ window.location.href = '/admin/posts'; }}
+      else {{ return r.json().then(function(j){{ alert(j.error || '保存失败'); }}); }}
+    }});
+  }});
+}})();
+</script>
+</body></html>"#,
+        id = post.id,
+        title = title,
+        slug = slug,
+        publish = opt("publish"),
+        draft = opt("draft"),
+        pending = opt("pending"),
+        category_boxes = category_boxes,
+        tag_boxes = tag_boxes,
+    )
+}
+
 fn render_admin_post_form(
     post: Option<&PostRow>,
     terms: Option<Vec<TermSummary>>,
@@ -2710,6 +2894,46 @@ mod tests {
         assert!(summary.recent_posts.is_empty());
         assert!(summary.recent_comments.is_empty());
         assert!(summary.recent_attachments.is_empty());
+    }
+
+    #[test]
+    fn quick_edit_preserves_existing_fields_and_overrides_editable() {
+        let existing = PostRow {
+            id: 7,
+            author_id: 3,
+            date: "2026-01-01 10:00:00".to_string(),
+            title: "旧标题".to_string(),
+            excerpt: "摘要".to_string(),
+            slug: "old-slug".to_string(),
+            status: "publish".to_string(),
+            post_type: "post".to_string(),
+            comment_count: 2,
+            modified: "2026-01-01 10:00:00".to_string(),
+            content: "正文保留".to_string(),
+            comment_status: "closed".to_string(),
+            parent_id: 0,
+            menu_order: 0,
+            mime_type: String::new(),
+        };
+        let input = QuickEditRequest {
+            title: "  新标题  ".to_string(),
+            slug: "new-slug".to_string(),
+            status: "draft".to_string(),
+            terms: vec![2],
+        };
+        let req = build_post_write_from_quick(&existing, &input);
+
+        assert_eq!(req.title, "新标题");
+        assert_eq!(req.slug, "new-slug");
+        assert_eq!(req.status, "draft");
+        assert_eq!(req.terms, vec![2]);
+        // 既有字段保留，不改写正文 / 摘要 / 封面 / 归属。
+        assert_eq!(req.content, "正文保留");
+        assert_eq!(req.excerpt, "摘要");
+        assert_eq!(req.author_id, Some(3));
+        assert_eq!(req.comment_status, "closed");
+        assert_eq!(req.parent_id, Some(0));
+        assert_eq!(req.thumbnail_id, None);
     }
 
     #[test]
