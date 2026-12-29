@@ -95,6 +95,13 @@ function New-SettingsPatch($baseline, [string]$allowedMimes) {
         show_on_front         = $baseline.show_on_front
         page_on_front         = $baseline.page_on_front
         page_for_posts        = $baseline.page_for_posts
+        admin_email           = $baseline.admin_email
+        default_category      = $baseline.default_category
+        page_for_privacy_policy = $baseline.page_for_privacy_policy
+        blog_public           = $baseline.blog_public
+        default_comment_status = $baseline.default_comment_status
+        thumbnail_size_w      = $baseline.thumbnail_size_w
+        thumbnail_size_h      = $baseline.thumbnail_size_h
         allowed_upload_mimes  = $allowedMimes
     }
 }

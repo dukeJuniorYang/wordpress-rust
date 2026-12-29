@@ -1375,6 +1375,80 @@ async fn default_category_cannot_be_deleted() {
 }
 
 #[tokio::test]
+async fn sticky_post_sorts_to_front_of_front_list() {
+    let repo = sqlite_repo().await;
+    let mk = |slug: &str, title: &str| PostWriteRequest {
+        title: title.to_string(),
+        content: "临时正文".to_string(),
+        excerpt: String::new(),
+        slug: slug.to_string(),
+        status: "publish".to_string(),
+        post_type: "post".to_string(),
+        author_id: Some(1),
+        comment_status: "open".to_string(),
+        terms: vec![],
+        parent_id: None,
+        menu_order: None,
+        thumbnail_id: None,
+    };
+    let id_a = repo
+        .upsert_post(&mk("reg-sticky-a", "置顶 A"))
+        .await
+        .expect("新建临时文章 A");
+    let id_b = repo
+        .upsert_post(&mk("reg-sticky-b", "普通 B"))
+        .await
+        .expect("新建临时文章 B");
+
+    // 未置顶：默认日期 / ID 倒序，后建的 B 在 A 之前。
+    let before = repo.list_posts(20, 0).await.expect("置顶前列表读取失败");
+    let ia = before
+        .iter()
+        .position(|p| p.id == id_a)
+        .expect("A 应在列表");
+    let ib = before
+        .iter()
+        .position(|p| p.id == id_b)
+        .expect("B 应在列表");
+    assert!(ib <= ia, "置顶前 B 不应排在 A 之后");
+
+    repo.set_sticky(id_a, true).await.expect("置顶 A 失败");
+    assert_eq!(
+        repo.sticky_post_ids().await.expect("读取置顶列表失败"),
+        vec![id_a]
+    );
+
+    let after = repo.list_posts(20, 0).await.expect("置顶后列表读取失败");
+    let ia2 = after.iter().position(|p| p.id == id_a).expect("A 应在列表");
+    let ib2 = after.iter().position(|p| p.id == id_b).expect("B 应在列表");
+    assert!(ia2 < ib2, "置顶后 A 应排在 B 之前");
+
+    repo.set_sticky(id_a, false).await.expect("取消置顶失败");
+    assert!(
+        repo.sticky_post_ids()
+            .await
+            .expect("取消后读取置顶列表失败")
+            .is_empty()
+    );
+    let after2 = repo.list_posts(20, 0).await.expect("取消后列表读取失败");
+    let ia3 = after2
+        .iter()
+        .position(|p| p.id == id_a)
+        .expect("A 应在列表");
+    let ib3 = after2
+        .iter()
+        .position(|p| p.id == id_b)
+        .expect("B 应在列表");
+    assert!(ib3 <= ia3, "取消置顶后顺序应恢复日期 / ID 倒序");
+
+    let missing = repo.set_sticky(999999, true).await;
+    assert!(
+        matches!(missing, Err(RepoError::NotFound(_))),
+        "不存在文章置顶应返回 NotFound"
+    );
+}
+
+#[tokio::test]
 async fn settings_save_and_read_back_persists_minimal_config() {
     let repo = sqlite_repo().await;
     let original = repo.site_options().await.expect("原始设置读取失败");

@@ -70,6 +70,11 @@ async fn main() -> anyhow::Result<()> {
                 "/admin/api/posts/{id}/restore",
                 post(api_admin_post_restore),
             )
+            .route("/admin/api/posts/{id}/sticky", post(api_admin_post_sticky))
+            .route(
+                "/admin/api/posts/{id}/unsticky",
+                post(api_admin_post_unsticky),
+            )
             .route("/admin/api/posts/{id}/delete", post(api_admin_post_delete)),
         &state,
         Capability::ManagePosts,
@@ -294,6 +299,10 @@ async fn admin_post_list_page(
         .clone()
         .unwrap_or_else(|| "post".to_string());
     let status = query.status.clone();
+    let sticky = match state.repo.sticky_post_ids().await {
+        Ok(sticky) => sticky,
+        Err(err) => return repo_error_response(err),
+    };
     match state
         .repo
         .list_admin_posts(&post_type, status.as_deref())
@@ -303,6 +312,7 @@ async fn admin_post_list_page(
             &post_type,
             status.as_deref(),
             &posts,
+            &sticky,
         ))
         .into_response(),
         Err(err) => repo_error_response(err),
@@ -547,6 +557,20 @@ async fn api_admin_post_trash(State(state): State<AppState>, Path(id): Path<i64>
 async fn api_admin_post_restore(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     match state.repo.restore_post(id).await {
         Ok(()) => Json(serde_json::json!({ "id": id, "status": "restored" })).into_response(),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+async fn api_admin_post_sticky(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.repo.set_sticky(id, true).await {
+        Ok(()) => Json(serde_json::json!({ "id": id, "status": "sticky" })).into_response(),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+async fn api_admin_post_unsticky(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.repo.set_sticky(id, false).await {
+        Ok(()) => Json(serde_json::json!({ "id": id, "status": "unsticky" })).into_response(),
         Err(err) => repo_error_response(err),
     }
 }
@@ -1716,10 +1740,35 @@ fn render_admin_term_form(term: Option<&TermSummary>, parent: Option<&TermSummar
     )
 }
 
-fn render_admin_post_list(post_type: &str, status: Option<&str>, posts: &[PostRow]) -> String {
+fn render_admin_post_list(
+    post_type: &str,
+    status: Option<&str>,
+    posts: &[PostRow],
+    sticky: &[i64],
+) -> String {
     let status_label = status.unwrap_or("all");
     let mut rows = String::new();
     for post in posts {
+        let is_sticky = sticky.contains(&post.id);
+        let sticky_form = if post.post_type == "post" && post.status != "trash" {
+            if is_sticky {
+                format!(
+                    r#"<form method="post" action="/admin/api/posts/{id}/unsticky" style="display:inline">
+    <button type="submit">取消置顶</button>
+  </form>"#,
+                    id = post.id,
+                )
+            } else {
+                format!(
+                    r#"<form method="post" action="/admin/api/posts/{id}/sticky" style="display:inline">
+    <button type="submit">置顶</button>
+  </form>"#,
+                    id = post.id,
+                )
+            }
+        } else {
+            String::new()
+        };
         let actions = if post.status == "trash" {
             format!(
                 r#"<form method="post" action="/admin/api/posts/{id}/restore" style="display:inline">
@@ -1738,20 +1787,24 @@ fn render_admin_post_list(post_type: &str, status: Option<&str>, posts: &[PostRo
                 id = post.id,
             )
         };
+        let sticky_badge = if is_sticky { " · 置顶" } else { "" };
         rows.push_str(&format!(
             r#"<tr>
-  <td><a href="/admin/posts/{id}/edit">{title}</a></td>
+  <td><a href="/admin/posts/{id}/edit">{title}</a>{badge}</td>
   <td>{status}</td>
   <td>{type_}</td>
   <td>{date}</td>
   <td><a href="/admin/posts/{id}/edit">编辑</a>
+  {sticky_form}
   {actions}</td>
 </tr>"#,
             id = post.id,
             title = html_escape(&post.title),
+            badge = sticky_badge,
             status = html_escape(&post.status),
             type_ = html_escape(&post.post_type),
             date = html_escape(&post.modified),
+            sticky_form = sticky_form,
             actions = actions,
         ));
     }

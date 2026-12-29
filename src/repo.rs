@@ -238,6 +238,22 @@ fn normalize_upload_mimes(raw: &str) -> String {
     out.join(",")
 }
 
+/// 解析逗号分隔的整数 ID 列表；去空、去重、保序。
+fn parse_id_list(raw: &str) -> Vec<i64> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for token in raw.split(',') {
+        let id = match token.trim().parse::<i64>() {
+            Ok(id) if id > 0 => id,
+            _ => continue,
+        };
+        if seen.insert(id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
 fn post_select_columns() -> &'static str {
     r#"
     ID AS id, post_author AS author_id, post_date AS date, post_title AS title,
@@ -314,6 +330,10 @@ pub trait Repo: Send + Sync {
     async fn trash_post(&self, post_id: i64) -> RepoResult<()>;
     /// 回收站恢复：仅 `trash` 状态文章可恢复，回退为 `publish`；非回收站文章返回 InvalidInput，不存在返回 NotFound。
     async fn restore_post(&self, post_id: i64) -> RepoResult<()>;
+    /// 读取粘性（置顶）文章 ID 列表（选项 `sticky_posts`，逗号分隔存储）。
+    async fn sticky_post_ids(&self) -> RepoResult<Vec<i64>>;
+    /// 置顶 / 取消置顶文章；不存在返回 NotFound。
+    async fn set_sticky(&self, post_id: i64, sticky: bool) -> RepoResult<()>;
     async fn delete_post_permanently(&self, post_id: i64) -> RepoResult<()>;
     async fn slug_exists(&self, post_type: &str, slug: &str, exclude_id: i64) -> RepoResult<bool>;
 
@@ -1016,21 +1036,36 @@ impl Repo for MysqlRepo {
     }
 
     async fn list_posts(&self, limit: i64, offset: i64) -> RepoResult<Vec<PostRow>> {
-        let posts = sqlx::query_as::<_, PostRow>(&format!(
+        let sticky = self.sticky_post_ids().await?;
+        let (order, sticky_binds) = if sticky.is_empty() {
+            ("ORDER BY post_date DESC, ID DESC".to_string(), Vec::new())
+        } else {
+            let placeholders = sticky.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+            (
+                format!(
+                    "ORDER BY CASE WHEN ID IN ({placeholders}) THEN 0 ELSE 1 END, post_date DESC, ID DESC"
+                ),
+                sticky,
+            )
+        };
+        let sql = format!(
             r#"
             SELECT {columns}
             FROM {posts}
             WHERE post_type = 'post' AND post_status = 'publish'
-            ORDER BY post_date DESC, ID DESC
+            {order}
             LIMIT ? OFFSET ?
             "#,
             columns = post_select_columns_mysql(),
             posts = self.posts,
-        ))
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&self.pool)
-        .await?;
+            order = order,
+        );
+        let mut query = sqlx::query_as::<_, PostRow>(&sql);
+        for id in &sticky_binds {
+            query = query.bind(*id);
+        }
+        query = query.bind(limit).bind(offset);
+        let posts = query.fetch_all(&self.pool).await?;
         Ok(posts)
     }
 
@@ -1847,6 +1882,48 @@ impl Repo for MysqlRepo {
         .bind(&now)
         .bind(&now)
         .bind(post_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn sticky_post_ids(&self) -> RepoResult<Vec<i64>> {
+        let row = sqlx::query(&format!(
+            "SELECT option_value FROM {options} WHERE option_name = 'sticky_posts'",
+            options = self.options,
+        ))
+        .fetch_optional(&self.pool)
+        .await?;
+        let raw: Option<String> = match row {
+            Some(r) => Some(r.try_get("option_value")?),
+            None => None,
+        };
+        Ok(raw.as_deref().map(parse_id_list).unwrap_or_default())
+    }
+
+    async fn set_sticky(&self, post_id: i64, sticky: bool) -> RepoResult<()> {
+        if self.get_post_by_id(post_id).await?.is_none() {
+            return Err(RepoError::NotFound("未找到文章".to_string()));
+        }
+        let mut ids = self.sticky_post_ids().await?;
+        if sticky {
+            if !ids.contains(&post_id) {
+                ids.push(post_id);
+            }
+        } else {
+            ids.retain(|&id| id != post_id);
+        }
+        let value = ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        sqlx::query(&format!(
+            "INSERT INTO {options} (option_name, option_value, autoload) VALUES ('sticky_posts', ?, 'yes')
+             ON DUPLICATE KEY UPDATE option_value = VALUES(option_value)",
+            options = self.options,
+        ))
+        .bind(&value)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -2790,21 +2867,36 @@ impl Repo for SqliteRepo {
     }
 
     async fn list_posts(&self, limit: i64, offset: i64) -> RepoResult<Vec<PostRow>> {
-        let posts = sqlx::query_as::<_, PostRow>(&format!(
+        let sticky = self.sticky_post_ids().await?;
+        let (order, sticky_binds) = if sticky.is_empty() {
+            ("ORDER BY post_date DESC, ID DESC".to_string(), Vec::new())
+        } else {
+            let placeholders = sticky.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+            (
+                format!(
+                    "ORDER BY CASE WHEN ID IN ({placeholders}) THEN 0 ELSE 1 END, post_date DESC, ID DESC"
+                ),
+                sticky,
+            )
+        };
+        let sql = format!(
             r#"
             SELECT {columns}
             FROM {posts}
             WHERE post_type = 'post' AND post_status = 'publish'
-            ORDER BY post_date DESC, ID DESC
+            {order}
             LIMIT ? OFFSET ?
             "#,
             columns = post_select_columns(),
             posts = self.posts,
-        ))
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&self.pool)
-        .await?;
+            order = order,
+        );
+        let mut query = sqlx::query_as::<_, PostRow>(&sql);
+        for id in &sticky_binds {
+            query = query.bind(*id);
+        }
+        query = query.bind(limit).bind(offset);
+        let posts = query.fetch_all(&self.pool).await?;
         Ok(posts)
     }
 
@@ -3408,6 +3500,48 @@ impl Repo for SqliteRepo {
         .bind(&now)
         .bind(&now)
         .bind(post_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn sticky_post_ids(&self) -> RepoResult<Vec<i64>> {
+        let row = sqlx::query(&format!(
+            "SELECT option_value FROM {options} WHERE option_name = 'sticky_posts'",
+            options = self.options,
+        ))
+        .fetch_optional(&self.pool)
+        .await?;
+        let raw: Option<String> = match row {
+            Some(r) => Some(r.try_get("option_value")?),
+            None => None,
+        };
+        Ok(raw.as_deref().map(parse_id_list).unwrap_or_default())
+    }
+
+    async fn set_sticky(&self, post_id: i64, sticky: bool) -> RepoResult<()> {
+        if self.get_post_by_id(post_id).await?.is_none() {
+            return Err(RepoError::NotFound("未找到文章".to_string()));
+        }
+        let mut ids = self.sticky_post_ids().await?;
+        if sticky {
+            if !ids.contains(&post_id) {
+                ids.push(post_id);
+            }
+        } else {
+            ids.retain(|&id| id != post_id);
+        }
+        let value = ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        sqlx::query(&format!(
+            "INSERT INTO {options} (option_name, option_value, autoload) VALUES ('sticky_posts', ?, 'yes')
+             ON CONFLICT(option_name) DO UPDATE SET option_value = excluded.option_value",
+            options = self.options,
+        ))
+        .bind(&value)
         .execute(&self.pool)
         .await?;
         Ok(())
