@@ -156,6 +156,10 @@ fn detect_image_type(bytes: &[u8]) -> Result<(ImageFormat, &'static str, &'stati
 }
 
 fn sanitize_stem(input: &str) -> String {
+    sanitize_stem_with(input, "image")
+}
+
+fn sanitize_stem_with(input: &str, fallback: &str) -> String {
     let mut out = String::new();
     let mut pending_dash = false;
     for ch in input.chars() {
@@ -173,7 +177,7 @@ fn sanitize_stem(input: &str) -> String {
     }
     let trimmed = out.trim_matches('-').to_string();
     if trimmed.is_empty() {
-        "image".to_string()
+        fallback.to_string()
     } else {
         trimmed
     }
@@ -198,17 +202,35 @@ fn sanitize_relative_path(input: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+/// 受控文档类型扩展名（小写）→ MIME；返回 None 表示非受控文档类型。
+fn document_mime(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "pdf" => Some("application/pdf"),
+        "txt" => Some("text/plain"),
+        "csv" => Some("text/csv"),
+        "doc" => Some("application/msword"),
+        "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "xls" => Some("application/vnd.ms-excel"),
+        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "ppt" => Some("application/vnd.ms-powerpoint"),
+        "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        "zip" => Some("application/zip"),
+        _ => None,
+    }
+}
+
+fn ext_of(filename: &str) -> &str {
+    filename.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("")
+}
+
 fn mime_for_extension(path: &str) -> &'static str {
-    let ext = path
-        .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase())
-        .unwrap_or_default();
+    let ext = ext_of(path).to_ascii_lowercase();
     match ext.as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
-        _ => "application/octet-stream",
+        _ => document_mime(&ext).unwrap_or("application/octet-stream"),
     }
 }
 
@@ -269,11 +291,24 @@ async fn store_media(
     }
     if bytes.len() > MAX_UPLOAD_BYTES {
         return Err(format!(
-            "图片超过大小上限（最大 {} MB）",
+            "文件超过大小上限（最大 {} MB）",
             MAX_UPLOAD_BYTES / 1024 / 1024
         ));
     }
 
+    let ext = ext_of(original_filename);
+    if let Some(doc_mime) = document_mime(ext) {
+        store_document(upload_dir, original_filename, ext, doc_mime, bytes).await
+    } else {
+        store_image(upload_dir, original_filename, bytes).await
+    }
+}
+
+async fn store_image(
+    upload_dir: &FsPath,
+    original_filename: &str,
+    bytes: &[u8],
+) -> Result<StoredMedia, String> {
     let (format, mime_type, ext) = detect_image_type(bytes)?;
     let img = image::load_from_memory_with_format(bytes, format)
         .map_err(|err| format!("图片解码失败：{err}"))?;
@@ -352,6 +387,57 @@ async fn store_media(
         metadata,
         file_abs,
         derived,
+    })
+}
+
+/// 受控文档旁路：不解码图片、不生成宽高与派生档，仅按扩展名落库记录与原文件。
+async fn store_document(
+    upload_dir: &FsPath,
+    original_filename: &str,
+    ext: &str,
+    mime_type: &'static str,
+    bytes: &[u8],
+) -> Result<StoredMedia, String> {
+    let original_stem = FsPath::new(original_filename)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    let stem = sanitize_stem_with(original_stem, "document");
+    let year_month = chrono::Local::now().format("%Y/%m").to_string();
+    let target_dir = upload_dir.join(&year_month);
+    tokio::fs::create_dir_all(&target_dir)
+        .await
+        .map_err(|err| format!("创建上传目录失败：{err}"))?;
+
+    let mut base = stem.clone();
+    let mut suffix = 1u32;
+    let mut file_abs = target_dir.join(format!("{base}.{ext}"));
+    while file_abs.exists() {
+        suffix += 1;
+        base = format!("{stem}-{suffix}");
+        file_abs = target_dir.join(format!("{base}.{ext}"));
+    }
+
+    let relative_file = format!("{year_month}/{base}.{ext}");
+    if let Err(err) = tokio::fs::write(&file_abs, bytes).await {
+        return Err(format!("写入上传文件失败：{err}"));
+    }
+
+    let metadata = AttachmentMetadata {
+        file: relative_file.clone(),
+        width: 0,
+        height: 0,
+        filesize: bytes.len() as u64,
+        sizes: BTreeMap::new(),
+    };
+
+    Ok(StoredMedia {
+        base,
+        file_path: relative_file,
+        mime_type,
+        metadata,
+        file_abs,
+        derived: Vec::new(),
     })
 }
 
@@ -892,12 +978,12 @@ fn render_media_page(
 <h1>媒体库后台</h1>
 {error_html}
 <form class="upload" method="post" action="/admin/media/upload" enctype="multipart/form-data">
-  <label>图片文件 <input type="file" name="file" accept="image/png,image/jpeg,image/gif,image/webp" required></label>
+  <label>文件 <input type="file" name="file" accept="image/png,image/jpeg,image/gif,image/webp,.pdf,.txt,.csv,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip" required></label>
   <label>标题 <input name="title" placeholder="默认使用文件名"></label>
   <label>替代文本 <input name="alt"></label>
   <label>归属文章 ID <input name="parent_id" type="number" min="0" placeholder="留空则无归属"></label>
   <button type="submit">上传媒体</button>
-  <p><small>支持 PNG、JPEG、GIF、WebP，单文件最大 10 MB；大于 150 像素的图片自动生成 thumbnail 缩略图。</small></p>
+  <p><small>支持 PNG、JPEG、GIF、WebP 图片及 PDF、Office 文档、TXT/CSV、ZIP，单文件最大 10 MB；图片大于 150 像素自动生成 thumbnail 缩略图，文档不生成派生尺寸。</small></p>
 </form>
 <form method="get" action="/admin/media" style="margin:0 0 16px">
   <label>关键词 <input name="q" value="{keyword_escaped}" placeholder="按标题、slug、文件名搜索"></label>
@@ -1062,6 +1148,56 @@ mod tests {
                     .next()
                     .is_none()
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn document_mime_maps_controlled_extensions_case_insensitively() {
+        assert_eq!(document_mime("pdf"), Some("application/pdf"));
+        assert_eq!(document_mime("PDF"), Some("application/pdf"));
+        assert_eq!(
+            document_mime("docx"),
+            Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        );
+        assert_eq!(document_mime("zip"), Some("application/zip"));
+        assert_eq!(document_mime("exe"), None);
+        assert_eq!(document_mime(""), None);
+        assert_eq!(ext_of("report.pdf"), "pdf");
+        assert_eq!(ext_of("archive.tar.gz"), "gz");
+        assert_eq!(ext_of("noext"), "");
+    }
+
+    #[tokio::test]
+    async fn store_document_writes_file_without_derivatives() {
+        let dir = test_upload_dir("document");
+        let bytes = b"%PDF-1.7 minimal placeholder".to_vec();
+        let stored = store_media(&dir, "Quarterly Report.pdf", &bytes)
+            .await
+            .expect("受控 PDF 文档应能存储");
+
+        assert_eq!(stored.mime_type, "application/pdf");
+        assert_eq!(stored.base, "quarterly-report");
+        assert_eq!(stored.metadata.width, 0);
+        assert_eq!(stored.metadata.height, 0);
+        assert_eq!(stored.metadata.filesize, bytes.len() as u64);
+        assert!(stored.metadata.sizes.is_empty());
+        assert!(stored.derived.is_empty());
+        assert!(stored.file_abs.exists());
+        assert_eq!(
+            std::fs::read(&stored.file_abs).expect("应能读回文档字节"),
+            bytes
+        );
+
+        std::fs::remove_dir_all(&dir).expect("应能清理测试目录");
+    }
+
+    #[tokio::test]
+    async fn store_media_rejects_unsupported_extension() {
+        let dir = test_upload_dir("reject-ext");
+        let err = store_media(&dir, "payload.exe", b"MZ\x00\x00 payload")
+            .await
+            .expect_err("不受控扩展名应被拒绝");
+        assert!(err.contains("无法识别") || err.contains("仅支持"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }
