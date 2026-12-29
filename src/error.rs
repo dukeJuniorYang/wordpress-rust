@@ -1,4 +1,12 @@
 //! 领域存储层错误类型，按 HTTP 状态族归类。
+//!
+//! 错误按域拆分，状态码映射集中在各自域内，避免 handler 散落硬编码：
+//! - 存储域 [`RepoError`]（本文件，`thiserror`）：参数非法 400、资源不存在 404、内部错误 500；
+//!   根因消息只写入日志，对外文案由 handler 既有响应函数产出，保持不变。
+//! - 鉴权域 `LoginError`（`auth.rs`）：锁定 429、凭据无效 401，轻量枚举无嵌套根因。
+//! - 媒体域 `UploadFailure`（`media.rs`）：上传前置校验 400、内部保存失败 500，保留独立结构。
+//!
+//! 本期不暴露机器可读错误码字段；如需扩展，先在各域枚举内补状态族，再调整 handler 映射。
 
 use axum::http::StatusCode;
 use thiserror::Error;
@@ -53,3 +61,32 @@ impl From<serde_json::Error> for RepoError {
 
 /// 仓库层方法的返回类型别名。
 pub type RepoResult<T> = std::result::Result<T, RepoError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    #[test]
+    fn status_code_maps_each_variant_to_its_family() {
+        let invalid = RepoError::InvalidInput("参数非法".to_string());
+        let not_found = RepoError::NotFound("未找到记录".to_string());
+        let internal = RepoError::Internal(anyhow::anyhow!("boom"));
+
+        assert_eq!(invalid.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(not_found.status_code(), StatusCode::NOT_FOUND);
+        assert_eq!(internal.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn external_errors_are_wrapped_as_internal() {
+        let sqlx_err = RepoError::from(sqlx::Error::RowNotFound);
+        let io_err = RepoError::from(std::io::Error::other("io failed"));
+        let json_err = RepoError::from(serde_json::from_str::<serde_json::Value>("{").unwrap_err());
+
+        assert!(matches!(sqlx_err, RepoError::Internal(_)));
+        assert!(matches!(io_err, RepoError::Internal(_)));
+        assert!(matches!(json_err, RepoError::Internal(_)));
+        assert_eq!(sqlx_err.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+}

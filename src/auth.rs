@@ -69,6 +69,16 @@ impl LoginError {
             LoginError::Invalid => "登录名或密码错误",
         }
     }
+
+    /// 对应 HTTP 状态码：时间窗内锁定 → 429，凭据无效 → 401。
+    ///
+    /// 鉴权域轻量枚举，不嵌套根因；文案与状态码均为静态口径，对外响应文案保持不变。
+    fn status_code(&self) -> StatusCode {
+        match self {
+            LoginError::Locked => StatusCode::TOO_MANY_REQUESTS,
+            LoginError::Invalid => StatusCode::UNAUTHORIZED,
+        }
+    }
 }
 
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -277,7 +287,7 @@ pub async fn admin_login_submit(
     if let Err(err) = state.auth.check_throttle() {
         warn!(error = ?err, "admin login rejected: throttled");
         return (
-            StatusCode::TOO_MANY_REQUESTS,
+            err.status_code(),
             Html(render_login_page(Some(err.message()))),
         )
             .into_response();
@@ -314,7 +324,7 @@ pub async fn admin_login_submit(
         state.auth.record_failure();
         warn!("admin login rejected: invalid credential");
         return (
-            StatusCode::UNAUTHORIZED,
+            LoginError::Invalid.status_code(),
             Html(render_login_page(Some(LoginError::Invalid.message()))),
         )
             .into_response();
@@ -448,5 +458,16 @@ mod tests {
         let b = new_token();
         assert_ne!(a, b);
         assert_eq!(a.len(), 32);
+    }
+
+    #[test]
+    fn login_error_status_code_and_message_are_stable() {
+        assert_eq!(
+            LoginError::Locked.status_code(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(LoginError::Locked.message(), "登录失败次数过多，请稍后再试");
+        assert_eq!(LoginError::Invalid.status_code(), StatusCode::UNAUTHORIZED);
+        assert_eq!(LoginError::Invalid.message(), "登录名或密码错误");
     }
 }
