@@ -15,6 +15,7 @@ use crate::models::{
 };
 use crate::state::AppState;
 use crate::util::html_escape;
+use tracing::error;
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 pub struct MediaQuery {
@@ -613,7 +614,7 @@ async fn process_upload(
             for derived in &stored.derived {
                 let _ = tokio::fs::remove_file(derived).await;
             }
-            eprintln!("保存附件记录失败：{err:#}");
+            error!(error = %err, "保存附件记录失败");
             match err {
                 RepoError::InvalidInput(message) => Err(UploadFailure::bad_request(message)),
                 RepoError::NotFound(message) => Err(UploadFailure::bad_request(message)),
@@ -638,7 +639,7 @@ pub async fn admin_media_page(
     let total = match state.repo.count_attachments(keyword).await {
         Ok(total) => total,
         Err(err) => {
-            eprintln!("读取媒体库总数失败：{err:#}");
+            error!(error = %err, "读取媒体库总数失败");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Html(render_media_page(
@@ -659,7 +660,7 @@ pub async fn admin_media_page(
             Html(render_media_page(&items, None, keyword, page, total_pages)).into_response()
         }
         Err(err) => {
-            eprintln!("读取媒体库失败：{err:#}");
+            error!(error = %err, "读取媒体库失败");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Html(render_media_page(
@@ -695,7 +696,7 @@ pub async fn api_admin_media_list(
     let total = match state.repo.count_attachments(keyword).await {
         Ok(total) => total,
         Err(err) => {
-            eprintln!("读取媒体列表总数失败：{err:#}");
+            error!(error = %err, "读取媒体列表总数失败");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": "服务器读取媒体数据失败" })),
@@ -718,7 +719,7 @@ pub async fn api_admin_media_list(
             .into_response()
         }
         Err(err) => {
-            eprintln!("读取媒体列表失败：{err:#}");
+            error!(error = %err, "读取媒体列表失败");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": "服务器读取媒体数据失败" })),
@@ -745,7 +746,7 @@ pub async fn api_admin_media_delete(
         )
             .into_response(),
         Err(RepoError::Internal(err)) => {
-            eprintln!("删除附件失败：{err:#}");
+            error!(error = %err, "删除附件失败");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": "服务器处理附件失败" })),
@@ -785,7 +786,7 @@ pub async fn api_admin_media_update(
         )
             .into_response(),
         Err(RepoError::Internal(err)) => {
-            eprintln!("更新附件失败：{err:#}");
+            error!(error = %err, "更新附件失败");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": "服务器处理附件失败" })),
@@ -807,7 +808,7 @@ pub async fn admin_media_edit_page(State(state): State<AppState>, Path(id): Path
         )
             .into_response(),
         Err(err) => {
-            eprintln!("读取附件失败：{err:#}");
+            error!(error = %err, "读取附件失败");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Html("服务器读取附件失败"),
@@ -852,7 +853,7 @@ pub async fn admin_media_edit_submit(
             render_upload_error(StatusCode::BAD_REQUEST, &message)
         }
         Err(RepoError::Internal(err)) => {
-            eprintln!("更新附件失败：{err:#}");
+            error!(error = %err, "更新附件失败");
             render_upload_error(StatusCode::INTERNAL_SERVER_ERROR, "保存附件失败")
         }
     }

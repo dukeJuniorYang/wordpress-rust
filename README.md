@@ -64,7 +64,7 @@
 │   ├── docker-compose.yml       # MySQL 8.4 容器（凭据来自 .env，已忽略）
 │   └── init/                   # 初始化 SQL 与 README（SQL 已忽略，勿提交样例数据）
 ├── docs/                        # 数据字典、后台清单、行为对照表、未确定项、任务清单、Docker 方案
-├── scripts/                     # 真实库可复跑回归脚本（PowerShell）
+├── scripts/                     # 真实库回归脚本（PowerShell）+ 门禁入口 Invoke-Gate.ps1 / 启动脚本 Start-DevServer.ps1
 ├── tests/                      # 集成测试（从外部 crate 视角调用公开 API）
 └── src/
     ├── lib.rs                   # 库出口：模块声明，供 main.rs 装配与 tests/ 引用
@@ -124,13 +124,27 @@ cargo run
 
 ## 测试与回归
 
+本地门禁一键入口（默认串跑格式检查、clippy、测试，任一步失败非零退出）：
+
 ```powershell
+pwsh -File scripts/Invoke-Gate.ps1
+```
+
+也可直接分步执行：
+
+```powershell
+cargo fmt --check
+cargo clippy --all-targets
 cargo test
 ```
 
 仓库层、鉴权哈希、媒体存储、评论新建与计数、回收站/永久删除、slug 唯一性编号、特色封面挂接解绑与编辑页候选挑选、附件删除与关键词筛选、附件归属校验与列表分页、附件编辑回写 / 404 / 非法归属、多尺寸派生档、受控文档旁路落库、文档魔数校验、上传类型清单配置化与规范化等单元测试共 59 项，默认在每用例独立的临时 SQLite 库上运行；`tests/` 为跨模块集成测试骨架（纯函数与模型映射），不依赖真实库。
 
-真实库 HTTP 回归脚本位于 `scripts/`，需先启动数据库容器并带真实库环境变量启动服务：
+日志经 `tracing` 结构化输出到 stderr：级别可由 `RUST_LOG` 环境变量覆盖，未设置时兜底 INFO；启动横幅为 info，读取/写入失败与内部错误为 error（错误经结构化字段 `error` 携带，不进入响应），限流/口令无效/rehash 失败为 warn，超长口令跳过 rehash 为 debug。日志不打印连接串、SQL 或凭据明文。
+
+真实库 HTTP 回归脚本位于 `scripts/`，需先启动数据库容器并带真实库环境变量启动服务（`scripts/Start-DevServer.ps1` 已固化本地基线环境变量并启动）：
+
+- 可选一键串跑全部真实库回归（需服务已起）：`pwsh -File scripts/Invoke-Gate.ps1 -Regression`。
 
 - `scripts/Invoke-MediaAuthAcceptance.ps1`：未登录拦截、登录会话、媒体上传、列表回读、缩略图、静态访问，验收后自动清理附件与会话基线。
 - `scripts/Invoke-BackendWriteAcceptance.ps1`：文章 / 术语 / 设置写链路与 404、计数回退，验收后清理回退基线。

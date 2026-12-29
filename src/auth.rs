@@ -12,6 +12,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use tracing::{debug, error, warn};
 
 use axum::{
     Router,
@@ -263,7 +264,7 @@ pub async fn admin_login_submit(
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     if let Err(err) = state.auth.check_throttle() {
-        eprintln!("admin login rejected: {err:?}");
+        warn!(error = ?err, "admin login rejected: throttled");
         return (
             StatusCode::TOO_MANY_REQUESTS,
             Html(render_login_page(Some(err.message()))),
@@ -280,7 +281,7 @@ pub async fn admin_login_submit(
     let credential = match state.repo.admin_credentials_by_login(&username).await {
         Ok(found) => found,
         Err(err) => {
-            eprintln!("admin login lookup failed: {err:#}");
+            error!(error = %err, "admin login lookup failed");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Html(render_login_page(Some("服务器读取数据失败"))),
@@ -300,7 +301,7 @@ pub async fn admin_login_submit(
 
     let Some(mut credential) = credential.filter(|_| matched) else {
         state.auth.record_failure();
-        eprintln!("admin login rejected: Invalid");
+        warn!("admin login rejected: invalid credential");
         return (
             StatusCode::UNAUTHORIZED,
             Html(render_login_page(Some(LoginError::Invalid.message()))),
@@ -319,10 +320,10 @@ pub async fn admin_login_submit(
                     .await
                 {
                     Ok(()) => credential.user_pass = new_hash,
-                    Err(err) => eprintln!("admin password rehash failed: {err:#}"),
+                    Err(err) => warn!(error = %err, "admin password rehash failed"),
                 }
             }
-            None => eprintln!("admin password rehash skipped: password exceeds supported length"),
+            None => debug!("admin password rehash skipped: password exceeds supported length"),
         }
     }
 

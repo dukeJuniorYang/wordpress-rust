@@ -23,10 +23,20 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use state::AppState;
+use tracing::{error, info};
 use util::html_escape;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("RUST_LOG")
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .init();
+
     let config = AppConfig::load()?;
     let repo: Arc<dyn Repo> = match config.backend {
         DatabaseBackend::Sqlite => Arc::new(SqliteRepo::new(&config).await?),
@@ -113,13 +123,13 @@ async fn main() -> anyhow::Result<()> {
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;
-    println!(
+    info!(
         "WordPress Rust demo listening on http://{}/ (backend: {}, table prefix: {})",
         config.bind_addr,
         config.backend.as_str(),
         config.table_prefix
     );
-    println!("JSON article list: http://{}/api/posts", config.bind_addr);
+    info!("JSON article list: http://{}/api/posts", config.bind_addr);
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -1443,7 +1453,7 @@ fn not_found_json(message: &str) -> Response {
 
 fn internal_error(err: anyhow::Error) -> Response {
     // 详细错误只写入日志，前台统一返回通用文案；避免泄露 SQL、堆栈、连接串或凭据。
-    eprintln!("internal error: {err:#}");
+    error!(error = %err, "internal error");
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(serde_json::json!({ "error": "服务器读取数据失败" })),
