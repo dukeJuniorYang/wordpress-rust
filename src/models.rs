@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+/// 内置默认允许上传的扩展名全集（小写，逗号分隔）：图片 + 受控文档。
+pub const DEFAULT_ALLOWED_UPLOAD_MIMES: &str =
+    "png,jpg,jpeg,gif,webp,pdf,txt,csv,doc,docx,xls,xlsx,ppt,pptx,zip";
+
 #[derive(Clone, Debug, Serialize)]
 pub struct SiteOptions {
     pub title: String,
@@ -21,6 +25,8 @@ pub struct SiteOptions {
     pub show_on_front: String,
     pub page_on_front: i64,
     pub page_for_posts: i64,
+    /// 允许上传的扩展名清单（小写，逗号分隔）；空值回退内置默认全集。
+    pub allowed_upload_mimes: String,
 }
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
@@ -244,6 +250,8 @@ pub struct SettingsWriteRequest {
     pub show_on_front: String,
     pub page_on_front: i64,
     pub page_for_posts: i64,
+    #[serde(default)]
+    pub allowed_upload_mimes: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]

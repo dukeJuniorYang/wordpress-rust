@@ -744,6 +744,7 @@ async fn settings_save_and_read_back_persists_minimal_config() {
         show_on_front: "posts".to_string(),
         page_on_front: 0,
         page_for_posts: 0,
+        allowed_upload_mimes: String::new(),
     };
 
     repo.save_site_settings(&request)
@@ -759,6 +760,37 @@ async fn settings_save_and_read_back_persists_minimal_config() {
     assert_eq!(updated.thread_comments_depth, 3);
     assert_eq!(updated.timezone_string, request.timezone_string);
     assert_eq!(updated.date_format, request.date_format);
+
+    repo.save_site_settings(&original.into_write_request())
+        .await
+        .expect("恢复原始设置失败");
+}
+
+#[tokio::test]
+async fn allowed_upload_mimes_persist_normalized_and_default_when_empty() {
+    let repo = sqlite_repo().await;
+    let original = repo.site_options().await.expect("原始设置读取失败");
+
+    // 自定义清单：混入大写、空白与重复扩展名，回读应规范化为小写逗号分隔去重。
+    let mut request = original.clone().into_write_request();
+    request.allowed_upload_mimes = "PDF, txt , TXT, DOCX  ".to_string();
+    repo.save_site_settings(&request)
+        .await
+        .expect("自定义类型清单保存失败");
+    let updated = repo.site_options().await.expect("回读设置失败");
+    assert_eq!(updated.allowed_upload_mimes, "pdf,txt,docx");
+
+    // 空清单回退内置默认全集。
+    let mut empty_request = original.clone().into_write_request();
+    empty_request.allowed_upload_mimes = String::new();
+    repo.save_site_settings(&empty_request)
+        .await
+        .expect("空类型清单保存失败");
+    let reset = repo.site_options().await.expect("回读设置失败");
+    assert_eq!(
+        reset.allowed_upload_mimes,
+        crate::models::DEFAULT_ALLOWED_UPLOAD_MIMES
+    );
 
     repo.save_site_settings(&original.into_write_request())
         .await
@@ -1019,6 +1051,7 @@ impl SettingsWriteTestExt for SiteOptions {
             show_on_front: self.show_on_front,
             page_on_front: self.page_on_front,
             page_for_posts: self.page_for_posts,
+            allowed_upload_mimes: self.allowed_upload_mimes,
         }
     }
 }

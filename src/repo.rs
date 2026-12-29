@@ -121,6 +121,7 @@ fn options_from_map(map: &HashMap<String, String>) -> SiteOptions {
     let show_on_front = get("show_on_front");
     let page_on_front = get("page_on_front").parse::<i64>().unwrap_or(0);
     let page_for_posts = get("page_for_posts").parse::<i64>().unwrap_or(0);
+    let allowed_upload_mimes = normalize_upload_mimes(&get("upload_mimes"));
 
     SiteOptions {
         title: get("blogname"),
@@ -158,7 +159,27 @@ fn options_from_map(map: &HashMap<String, String>) -> SiteOptions {
         },
         page_on_front,
         page_for_posts,
+        allowed_upload_mimes,
     }
+}
+
+/// 规范化上传类型清单：按逗号/空白分隔、小写、去空去重；空值回退内置默认全集。
+fn normalize_upload_mimes(raw: &str) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    for token in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let ext = token.trim().to_ascii_lowercase();
+        if ext.is_empty() {
+            continue;
+        }
+        if seen.insert(ext.clone()) {
+            out.push(ext);
+        }
+    }
+    if out.is_empty() {
+        return crate::models::DEFAULT_ALLOWED_UPLOAD_MIMES.to_string();
+    }
+    out.join(",")
 }
 
 fn post_select_columns() -> &'static str {
@@ -762,6 +783,10 @@ impl Repo for MysqlRepo {
             ("show_on_front", show_on_front),
             ("page_on_front", request.page_on_front.max(0).to_string()),
             ("page_for_posts", request.page_for_posts.max(0).to_string()),
+            (
+                "upload_mimes",
+                normalize_upload_mimes(&request.allowed_upload_mimes),
+            ),
         ];
 
         for (name, value) in settings {
@@ -1909,6 +1934,7 @@ impl Repo for SqliteRepo {
         let show_on_front = get("show_on_front");
         let page_on_front = get("page_on_front").parse::<i64>().unwrap_or(0);
         let page_for_posts = get("page_for_posts").parse::<i64>().unwrap_or(0);
+        let allowed_upload_mimes = normalize_upload_mimes(&get("upload_mimes"));
 
         Ok(SiteOptions {
             title: get("blogname"),
@@ -1946,6 +1972,7 @@ impl Repo for SqliteRepo {
             },
             page_on_front,
             page_for_posts,
+            allowed_upload_mimes,
         })
     }
 
@@ -1988,6 +2015,10 @@ impl Repo for SqliteRepo {
             ("show_on_front", show_on_front),
             ("page_on_front", request.page_on_front.max(0).to_string()),
             ("page_for_posts", request.page_for_posts.max(0).to_string()),
+            (
+                "upload_mimes",
+                normalize_upload_mimes(&request.allowed_upload_mimes),
+            ),
         ];
 
         for (name, value) in settings {

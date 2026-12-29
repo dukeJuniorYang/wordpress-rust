@@ -285,6 +285,7 @@ async fn store_media(
     upload_dir: &FsPath,
     original_filename: &str,
     bytes: &[u8],
+    allowed: &[String],
 ) -> Result<StoredMedia, String> {
     if bytes.is_empty() {
         return Err("上传文件为空".to_string());
@@ -297,11 +298,20 @@ async fn store_media(
     }
 
     let ext = ext_of(original_filename);
+    if !ext_allowed(ext, allowed) {
+        return Err(format!("文件类型 .{ext} 不在允许上传的类型清单内"));
+    }
+
     if let Some(doc_mime) = document_mime(ext) {
         store_document(upload_dir, original_filename, ext, doc_mime, bytes).await
     } else {
         store_image(upload_dir, original_filename, bytes).await
     }
+}
+
+fn ext_allowed(ext: &str, allowed: &[String]) -> bool {
+    let ext = ext.to_ascii_lowercase();
+    allowed.iter().any(|item| item == &ext)
 }
 
 async fn store_image(
@@ -495,13 +505,31 @@ async fn process_upload(
         return Err(UploadFailure::bad_request("请选择要上传的图片文件"));
     };
 
+    let options = state
+        .repo
+        .site_options()
+        .await
+        .map_err(|err| UploadFailure::internal(format!("读取站点设置失败：{err}")))?;
+    let mut allowed: Vec<String> = options
+        .allowed_upload_mimes
+        .split(',')
+        .map(|token| token.trim().to_ascii_lowercase())
+        .filter(|token| !token.is_empty())
+        .collect();
+    if allowed.is_empty() {
+        allowed = crate::models::DEFAULT_ALLOWED_UPLOAD_MIMES
+            .split(',')
+            .map(|s| s.to_string())
+            .collect();
+    }
+
     let original_stem = FsPath::new(&original_filename)
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or("")
         .trim()
         .to_string();
-    let stored = store_media(&state.upload_dir, &original_filename, &bytes)
+    let stored = store_media(&state.upload_dir, &original_filename, &bytes, &allowed)
         .await
         .map_err(UploadFailure::bad_request)?;
 
@@ -1045,6 +1073,13 @@ mod tests {
         dir
     }
 
+    fn default_allowed() -> Vec<String> {
+        crate::models::DEFAULT_ALLOWED_UPLOAD_MIMES
+            .split(',')
+            .map(|s| s.to_string())
+            .collect()
+    }
+
     fn png_bytes(width: u32, height: u32) -> Vec<u8> {
         let image = DynamicImage::ImageRgb8(RgbImage::from_fn(width, height, |x, y| {
             Rgb([(x * 3 % 256) as u8, (y * 5 % 256) as u8, 128])
@@ -1060,7 +1095,7 @@ mod tests {
     async fn store_media_writes_original_and_thumbnail_metadata() {
         let dir = test_upload_dir("store");
         let bytes = png_bytes(300, 200);
-        let stored = store_media(&dir, "My Photo.png", &bytes)
+        let stored = store_media(&dir, "My Photo.png", &bytes, &default_allowed())
             .await
             .expect("存储测试图片失败");
 
@@ -1088,7 +1123,7 @@ mod tests {
             "300 宽原图不放大，不生成 large"
         );
 
-        let second = store_media(&dir, "My Photo.png", &bytes)
+        let second = store_media(&dir, "My Photo.png", &bytes, &default_allowed())
             .await
             .expect("重复文件名应自动追加后缀");
         assert_eq!(second.base, "my-photo-2");
@@ -1101,7 +1136,7 @@ mod tests {
     async fn store_media_generates_medium_and_large_for_large_original() {
         let dir = test_upload_dir("large");
         let bytes = png_bytes(1600, 1000);
-        let stored = store_media(&dir, "Big Photo.png", &bytes)
+        let stored = store_media(&dir, "Big Photo.png", &bytes, &default_allowed())
             .await
             .expect("大图存储失败");
 
@@ -1137,7 +1172,7 @@ mod tests {
     #[tokio::test]
     async fn store_media_rejects_non_image_bytes() {
         let dir = test_upload_dir("reject");
-        let err = store_media(&dir, "fake.png", b"not an image")
+        let err = store_media(&dir, "fake.png", b"not an image", &default_allowed())
             .await
             .expect_err("伪造图片应被拒绝");
         assert!(err.contains("无法识别"));
@@ -1171,7 +1206,7 @@ mod tests {
     async fn store_document_writes_file_without_derivatives() {
         let dir = test_upload_dir("document");
         let bytes = b"%PDF-1.7 minimal placeholder".to_vec();
-        let stored = store_media(&dir, "Quarterly Report.pdf", &bytes)
+        let stored = store_media(&dir, "Quarterly Report.pdf", &bytes, &default_allowed())
             .await
             .expect("受控 PDF 文档应能存储");
 
@@ -1194,10 +1229,38 @@ mod tests {
     #[tokio::test]
     async fn store_media_rejects_unsupported_extension() {
         let dir = test_upload_dir("reject-ext");
-        let err = store_media(&dir, "payload.exe", b"MZ\x00\x00 payload")
-            .await
-            .expect_err("不受控扩展名应被拒绝");
-        assert!(err.contains("无法识别") || err.contains("仅支持"));
+        let err = store_media(
+            &dir,
+            "payload.exe",
+            b"MZ\x00\x00 payload",
+            &default_allowed(),
+        )
+        .await
+        .expect_err("不受控扩展名应被拒绝");
+        assert!(err.contains("不在允许上传") || err.contains("无法识别") || err.contains("仅支持"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn store_media_respects_configured_allowed_list() {
+        let dir = test_upload_dir("configured");
+        let bytes = b"plain text body".to_vec();
+
+        // 清单收窄为仅图片：受控文档扩展名应被前置拒绝。
+        let image_only: Vec<String> = vec!["png".to_string(), "jpg".to_string()];
+        let err = store_media(&dir, "note.txt", &bytes, &image_only)
+            .await
+            .expect_err("清单不含文档时应拒绝");
+        assert!(err.contains("不在允许上传"));
+
+        // 清单显式包含 txt 后可落库。
+        let txt_allowed: Vec<String> = vec!["txt".to_string()];
+        let stored = store_media(&dir, "note.txt", &bytes, &txt_allowed)
+            .await
+            .expect("清单含 txt 时应允许落库");
+        assert_eq!(stored.mime_type, "text/plain");
+        assert!(stored.file_abs.exists());
+
+        std::fs::remove_dir_all(&dir).expect("应能清理测试目录");
     }
 }

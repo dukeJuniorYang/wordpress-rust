@@ -1060,6 +1060,7 @@ fn render_settings_page(options: &SiteOptions) -> String {
   <label>首页展示<select name="show_on_front"><option value="posts" {show_posts}>最新文章</option><option value="page" {show_page}>静态页面</option></select></label>
   <label>首页页面 ID<input name="page_on_front" type="number" min="0" value="{page_on_front}"></label>
   <label>文章页 ID<input name="page_for_posts" type="number" min="0" value="{page_for_posts}"></label>
+  <label>允许上传类型（扩展名逗号分隔，留空用默认全集）<input name="allowed_upload_mimes" value="{allowed_mimes}" placeholder="{default_mimes}"></label>
   <button type="submit">保存设置</button>
 </form>
 <p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/media">媒体</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
@@ -1089,6 +1090,8 @@ fn render_settings_page(options: &SiteOptions) -> String {
         show_page = selected(options.show_on_front == "page"),
         page_on_front = options.page_on_front,
         page_for_posts = options.page_for_posts,
+        allowed_mimes = html_escape(&options.allowed_upload_mimes),
+        default_mimes = crate::models::DEFAULT_ALLOWED_UPLOAD_MIMES,
     )
 }
 
