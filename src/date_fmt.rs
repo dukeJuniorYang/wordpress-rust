@@ -1,7 +1,9 @@
 //! 按 WordPress 日期/时间格式串渲染本地时间。
 //!
-//! 数据库 `post_date` 存的是站点本地时间（非 GMT），本期只做格式本地化渲染，
-//! 不按 `gmt_offset` / `timezone_string` 做时区换算。解析失败时回退原始字符串。
+//! 数据库 `post_date` 存的是站点本地时间（非 GMT）；WP 读取侧经
+//! `mysql2date()` / `date_i18n()` 处理后，展示结果与 `post_date` 原值一致，
+//! 因此这里直接按本地值做格式本地化渲染，不做 `post_date_gmt` → 本地时区换算，
+//! 与 WP 口径一致（非待办项）。解析失败时回退原始字符串。
 
 use chrono::{Datelike, NaiveDateTime, Timelike};
 
