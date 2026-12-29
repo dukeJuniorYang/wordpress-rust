@@ -147,6 +147,7 @@ cargo test
 真实库 HTTP 回归脚本位于 `scripts/`，需先启动数据库容器并带真实库环境变量启动服务（`scripts/Start-DevServer.ps1` 已固化本地基线环境变量并启动）：
 
 - 可选一键串跑全部真实库回归（需服务已起）：`pwsh -File scripts/Invoke-Gate.ps1 -Regression`。
+- 本地只读性能基线（不落库、不设阈值，需服务已起）：`pwsh -File scripts/Invoke-PerfBaseline.ps1`，输出只读路径串行延迟分布与并发吞吐；命名不含 `Acceptance`，不被 `-Regression` 串跑。
 
 - `scripts/Invoke-MediaAuthAcceptance.ps1`：未登录拦截、登录会话、媒体上传、列表回读、缩略图、静态访问，验收后自动清理附件与会话基线。
 - `scripts/Invoke-BackendWriteAcceptance.ps1`：文章 / 术语 / 设置写链路与 404、计数回退，验收后清理回退基线。
