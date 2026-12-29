@@ -1649,13 +1649,58 @@ fn render_settings_page(options: &SiteOptions) -> String {
     )
 }
 
+/// 把术语按分类层级排成树序：分类（`category`）按 `parent_id` 递归缩进，标签保持扁平。
+/// 父级缺失的孤儿分类按顶层处理；一期不检测循环引用。
+fn build_term_tree(terms: &[TermSummary]) -> Vec<(i32, &TermSummary)> {
+    let mut categories: Vec<&TermSummary> =
+        terms.iter().filter(|t| t.taxonomy == "category").collect();
+    categories.sort_by(|a, b| a.name.cmp(&b.name));
+    let tags: Vec<&TermSummary> = terms.iter().filter(|t| t.taxonomy != "category").collect();
+    let ids: std::collections::HashSet<i64> = categories.iter().map(|t| t.id).collect();
+    let mut out: Vec<(i32, &TermSummary)> = Vec::new();
+
+    fn walk<'a>(
+        parent: i64,
+        depth: i32,
+        cats: &[&'a TermSummary],
+        out: &mut Vec<(i32, &'a TermSummary)>,
+    ) {
+        let mut children: Vec<&&TermSummary> =
+            cats.iter().filter(|t| t.parent_id == parent).collect();
+        children.sort_by(|a, b| a.name.cmp(&b.name));
+        for child in children {
+            out.push((depth, *child));
+            walk(child.id, depth + 1, cats, out);
+        }
+    }
+
+    let roots: Vec<&&TermSummary> = categories
+        .iter()
+        .filter(|t| t.parent_id == 0 || !ids.contains(&t.parent_id))
+        .collect();
+    for root in roots {
+        out.push((0, *root));
+        walk(root.id, 1, &categories, &mut out);
+    }
+    for tag in tags {
+        out.push((0, tag));
+    }
+    out
+}
+
 fn render_admin_term_list(taxonomy: Option<&str>, terms: &[TermSummary]) -> String {
     let taxonomy_label = taxonomy.unwrap_or("all");
+    let tree = build_term_tree(terms);
     let mut rows = String::new();
-    for term in terms {
+    for (depth, term) in &tree {
+        let indent = if *depth > 0 {
+            format!("{}└ ", "&nbsp;".repeat((*depth as usize) * 2))
+        } else {
+            String::new()
+        };
         rows.push_str(&format!(
             r#"<tr>
-  <td><a href="/admin/terms/{id}/edit">{name}</a></td>
+  <td>{indent}<a href="/admin/terms/{id}/edit">{name}</a></td>
   <td>{taxonomy}</td>
   <td>{slug}</td>
   <td>{description}</td>
@@ -1665,6 +1710,7 @@ fn render_admin_term_list(taxonomy: Option<&str>, terms: &[TermSummary]) -> Stri
     <button type="submit">删除</button>
   </form></td>
 </tr>"#,
+            indent = indent,
             id = term.id,
             name = html_escape(&term.name),
             taxonomy = html_escape(&term.taxonomy),
@@ -2407,6 +2453,32 @@ mod tests {
         let records = vec![record(1, "image/png", "", "无文件附件")];
         let candidates = build_cover_candidates(&records);
         assert_eq!(candidates[0].url, "");
+    }
+
+    fn term_row(id: i64, name: &str, taxonomy: &str, parent_id: i64) -> TermSummary {
+        TermSummary {
+            id,
+            name: name.to_string(),
+            slug: name.to_string(),
+            taxonomy: taxonomy.to_string(),
+            description: String::new(),
+            parent_id,
+            count: 0,
+        }
+    }
+
+    #[test]
+    fn term_tree_nests_category_children_and_keeps_tags_flat() {
+        let terms = vec![
+            term_row(3, "标签", "post_tag", 0),
+            term_row(2, "子分类", "category", 1),
+            term_row(1, "父分类", "category", 0),
+            term_row(4, "另一根分类", "category", 0),
+        ];
+        let tree = build_term_tree(&terms);
+        let order: Vec<(i32, i64)> = tree.iter().map(|(d, t)| (*d, t.id)).collect();
+        // 根分类按名称排序：另一根分类 → 父分类；父分类的子分类紧随其后；标签最后扁平。
+        assert_eq!(order, vec![(0, 4), (0, 1), (1, 2), (0, 3),]);
     }
 
     #[test]
