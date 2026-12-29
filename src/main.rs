@@ -130,8 +130,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/posts/{slug}/comments", post(comment_submit))
         .route("/category/{slug}", get(category_page))
         .route("/tag/{slug}", get(tag_page))
+        .route("/{base}/{slug}", get(term_archive_by_base))
         .route("/api/category/{slug}", get(api_category))
         .route("/api/tag/{slug}", get(api_tag))
+        .route("/api/{base}/{slug}", get(api_term_by_base))
         .route("/author/{nicename}", get(author_page))
         .route("/api/author/{nicename}", get(api_author))
         .route("/{slug}", get(page_page))
@@ -1059,7 +1061,7 @@ fn to_list_item(
         slug: post.slug.clone(),
         comment_count: post.comment_count,
         modified: post.modified.clone(),
-        url: post_url(options, &post.slug, post.id),
+        url: post_url(options, post),
         terms,
         thumbnail,
     }
@@ -1091,7 +1093,7 @@ fn to_detail(
         comment_page,
         comment_total_pages,
         thumbnail,
-        url: post_url(options, &post.slug, post.id),
+        url: post_url(options, post),
     }
 }
 
@@ -1219,12 +1221,62 @@ async fn tag_page(
     }
 }
 
-fn post_url(options: &SiteOptions, slug: &str, post_id: i64) -> String {
-    let home = options.home.trim_end_matches('/');
-    match options.permalink_structure.as_str() {
-        "/%postname%/" if !slug.is_empty() => format!("{home}/{slug}"),
-        _ => format!("{home}?p={post_id}"),
+/// 按配置的 `category_base` / `tag_base` 解析归档前缀；自定义基数下的前台归档入口。
+async fn term_archive_by_base(
+    State(state): State<AppState>,
+    Path((base, slug)): Path<(String, String)>,
+    Query(page): Query<ListQuery>,
+) -> Response {
+    let options = match state.repo.site_options().await {
+        Ok(options) => options,
+        Err(err) => return repo_error_response(err),
+    };
+    let taxonomy = if base == options.category_base {
+        "category"
+    } else if base == options.tag_base {
+        "post_tag"
+    } else {
+        return not_found_html("未找到分类或标签");
+    };
+    match build_term_list(&state, taxonomy, &slug, page).await {
+        Ok(Some(payload)) => Html(render_term_list(&payload)).into_response(),
+        Ok(None) => not_found_html("未找到分类或标签"),
+        Err(err) => repo_error_response(err),
     }
+}
+
+/// 按配置基数解析的归档 JSON 入口。
+async fn api_term_by_base(
+    State(state): State<AppState>,
+    Path((base, slug)): Path<(String, String)>,
+    Query(page): Query<ListQuery>,
+) -> Response {
+    let options = match state.repo.site_options().await {
+        Ok(options) => options,
+        Err(err) => return repo_error_response(err),
+    };
+    let taxonomy = if base == options.category_base {
+        "category"
+    } else if base == options.tag_base {
+        "post_tag"
+    } else {
+        return not_found_json("未找到分类或标签");
+    };
+    match build_term_list(&state, taxonomy, &slug, page).await {
+        Ok(Some(payload)) => Json(payload).into_response(),
+        Ok(None) => not_found_json("未找到分类或标签"),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+fn post_url(options: &SiteOptions, post: &PostRow) -> String {
+    util::build_post_permalink(
+        &options.permalink_structure,
+        &options.home,
+        post.id,
+        &post.slug,
+        &post.date,
+    )
 }
 
 fn term_url(options: &SiteOptions, taxonomy: &str, slug: &str) -> String {

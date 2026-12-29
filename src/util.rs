@@ -131,6 +131,61 @@ pub fn normalize_path_slug(input: &str) -> String {
     sanitize_slug(input)
 }
 
+/// 从 `YYYY-MM-DD HH:MM:SS` 取年 / 月 / 日；月、日去前导零（对齐 WP `monthnum` / `day`）。
+fn split_post_date(date: &str) -> (String, String, String) {
+    let parts: Vec<&str> = date.split('-').collect();
+    let year = parts.first().unwrap_or(&"").trim().to_string();
+    let month = parts
+        .get(1)
+        .unwrap_or(&"")
+        .trim_start_matches('0')
+        .to_string();
+    let day = parts
+        .get(2)
+        .map(|d| d.split(' ').next().unwrap_or("").trim_start_matches('0'))
+        .unwrap_or_default()
+        .to_string();
+    (year, month, day)
+}
+
+/// 按 `permalink_structure` 展开文章固定链接。
+///
+/// 支持标签：`%postname%` / `%pagename%`（slug，空 slug 回退文章 ID）、`%post_id%`、
+/// `%year%`、`%monthnum%`、`%day%`。结构为空或不含标签时按 Plain 模式生成 `?p=ID`。
+/// 对齐 WP `get_permalink()` / `get_post_format_link()` 的标签展开口径。
+pub fn build_post_permalink(
+    structure: &str,
+    home: &str,
+    post_id: i64,
+    slug: &str,
+    date: &str,
+) -> String {
+    let home = home.trim_end_matches('/');
+    let structure = structure.trim();
+    if structure.is_empty() || !structure.contains('%') {
+        return format!("{home}?p={post_id}");
+    }
+    let (year, month, day) = split_post_date(date);
+    let postname = if slug.is_empty() {
+        post_id.to_string()
+    } else {
+        slug.to_string()
+    };
+    let path = structure
+        .replace("%postname%", &postname)
+        .replace("%pagename%", &postname)
+        .replace("%post_id%", &post_id.to_string())
+        .replace("%year%", &year)
+        .replace("%monthnum%", &month)
+        .replace("%day%", &day);
+    let path = path.trim_matches('/');
+    if path.is_empty() {
+        format!("{home}?p={post_id}")
+    } else {
+        format!("{home}/{path}")
+    }
+}
+
 /// 列表分页导航；仅一页时返回空串。`base_path` 为分页链接前缀（不含查询串），`query_key` 为筛选关键词参数名。
 pub fn render_pagination(
     page: i64,
@@ -212,7 +267,7 @@ pub fn excerpt_text(excerpt: &str, content: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod slug_tests {
-    use super::{SLUG_MAX_LEN, normalize_path_slug, sanitize_slug};
+    use super::{SLUG_MAX_LEN, build_post_permalink, normalize_path_slug, sanitize_slug};
 
     #[test]
     fn ascii_alphanumerics_lowercase_and_punctuation_becomes_dash() {
@@ -284,5 +339,77 @@ mod slug_tests {
     fn already_encoded_slug_is_preserved_and_lowercased() {
         assert_eq!(sanitize_slug("%E4%B8%AD%E6%96%87"), "%e4%b8%ad%e6%96%87");
         assert_eq!(sanitize_slug("a%ZZb"), "a-b");
+    }
+
+    #[test]
+    fn permalink_postname_structure_uses_slug() {
+        let url = build_post_permalink(
+            "/%postname%/",
+            "http://localhost",
+            7,
+            "hello-world",
+            "2026-01-05 10:00:00",
+        );
+        assert_eq!(url, "http://localhost/hello-world");
+    }
+
+    #[test]
+    fn permalink_plain_structure_uses_query_id() {
+        assert_eq!(
+            build_post_permalink(
+                "",
+                "http://localhost",
+                7,
+                "hello-world",
+                "2026-01-05 10:00:00"
+            ),
+            "http://localhost?p=7"
+        );
+        assert_eq!(
+            build_post_permalink(
+                "?p=ID",
+                "http://localhost",
+                7,
+                "hello-world",
+                "2026-01-05 10:00:00"
+            ),
+            "http://localhost?p=7"
+        );
+    }
+
+    #[test]
+    fn permalink_date_structure_expands_year_month_day_without_padding() {
+        let url = build_post_permalink(
+            "/%year%/%monthnum%/%day%/%postname%/",
+            "http://localhost",
+            7,
+            "hello-world",
+            "2026-01-05 10:00:00",
+        );
+        assert_eq!(url, "http://localhost/2026/1/5/hello-world");
+    }
+
+    #[test]
+    fn permalink_empty_slug_falls_back_to_post_id() {
+        let url = build_post_permalink(
+            "/%postname%/",
+            "http://localhost",
+            9,
+            "",
+            "2026-01-05 10:00:00",
+        );
+        assert_eq!(url, "http://localhost/9");
+    }
+
+    #[test]
+    fn permalink_custom_year_postname_structure() {
+        let url = build_post_permalink(
+            "/%year%/%postname%/",
+            "http://localhost/",
+            3,
+            "foo-bar",
+            "2026-12-20 09:30:00",
+        );
+        assert_eq!(url, "http://localhost/2026/foo-bar");
     }
 }
