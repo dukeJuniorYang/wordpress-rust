@@ -24,7 +24,7 @@ use axum::{
 };
 use serde_json::json;
 
-use crate::models::AdminUser;
+use crate::models::{AdminUser, Capability};
 use crate::password_hash::{hash_wp_password, password_needs_rehash, verify_wp_password};
 use crate::state::AppState;
 
@@ -201,12 +201,23 @@ fn bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
 /// 后台保护中间件：未登录时 API 返回 401 JSON，页面跳转登录页。
 pub async fn require_admin(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let token = bearer_token(req.headers());
-    if let Some(user) = token.as_deref().and_then(|token| state.auth.current(token)) {
-        let mut req = req;
-        req.extensions_mut().insert(user);
-        return next.run(req).await;
+    let Some(user) = token.as_deref().and_then(|token| state.auth.current(token)) else {
+        return unauthorized_response(&req);
+    };
+
+    // 能力校验接缝：一期登录用户等价管理员，持有后台全部基础能力；
+    // 能力不足时沿用既有未登录口径（API 401 JSON，页面跳登录），不区分错误文案。
+    if !user.capabilities.has(Capability::AccessAdmin) {
+        return unauthorized_response(&req);
     }
 
+    let mut req = req;
+    req.extensions_mut().insert(user);
+    next.run(req).await
+}
+
+/// 未登录 / 能力不足的统一响应口径：后台 API 返回 401 JSON，其余页面跳登录页。
+fn unauthorized_response(req: &Request) -> Response {
     if req.uri().path().starts_with("/admin/api/") {
         return (
             StatusCode::UNAUTHORIZED,
@@ -353,12 +364,14 @@ pub async fn admin_logout(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::Capabilities;
 
     fn user() -> AdminUser {
         AdminUser {
             id: 1,
             user_login: "admin".to_string(),
             display_name: "站点管理员".to_string(),
+            capabilities: Capabilities::administrator(),
         }
     }
 

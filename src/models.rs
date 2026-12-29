@@ -35,12 +35,46 @@ pub struct Author {
     pub display_name: String,
 }
 
+/// 后台能力（最小集合）。一期仅落地后台访问基础能力；后续按 WP 角色/能力表从
+/// `wp_usermeta` 解析角色后，在此扩展文章/媒体/术语/设置等细分能力。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Capability {
+    /// 访问后台页面与 API 的基础能力。
+    AccessAdmin,
+}
+
+/// 会话用户持有的能力集合（位标记）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Capabilities {
+    bits: u8,
+}
+
+impl Capabilities {
+    /// 当前一期登录用户等价管理员，持有后台全部基础能力。
+    pub fn administrator() -> Self {
+        Self { bits: 0b1111_1111 }
+    }
+
+    /// 空能力集（用于后续无权限/订阅者等场景）。
+    pub fn empty() -> Self {
+        Self { bits: 0 }
+    }
+
+    pub fn has(&self, capability: Capability) -> bool {
+        let mask = match capability {
+            Capability::AccessAdmin => 1 << 0,
+        };
+        (self.bits & mask) != 0
+    }
+}
+
 /// 后台登录账号的最小只读视图；不含邮箱、密码哈希等敏感列。
-#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+#[derive(Clone, Debug, Serialize)]
 pub struct AdminUser {
     pub id: i64,
     pub user_login: String,
     pub display_name: String,
+    pub capabilities: Capabilities,
 }
 
 /// 登录校验专用的凭据视图；`user_pass` 不参与序列化，验证后立即丢弃。
@@ -58,6 +92,7 @@ impl AdminCredential {
             id: self.id,
             user_login: self.user_login,
             display_name: self.display_name,
+            capabilities: Capabilities::administrator(),
         }
     }
 }

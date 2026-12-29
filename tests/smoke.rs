@@ -7,7 +7,7 @@
 use axum::http::StatusCode;
 use wordpress_rust::auth::LoginError;
 use wordpress_rust::error::RepoError;
-use wordpress_rust::models::{AdminCredential, AdminUser};
+use wordpress_rust::models::{AdminCredential, AdminUser, Capabilities, Capability};
 use wordpress_rust::util::{
     EXCERPT_MAX_CHARS, excerpt_text, html_escape, is_published_page, render_pagination, url_encode,
 };
@@ -67,6 +67,27 @@ fn login_error_carries_no_password_material() {
         assert!(!debug.contains("$P$"));
         assert!(!debug.contains("$wp$"));
     }
+}
+
+#[test]
+fn administrator_capabilities_hold_admin_access_and_empty_does_not() {
+    let admin = Capabilities::administrator();
+    assert!(admin.has(Capability::AccessAdmin));
+
+    let empty = Capabilities::empty();
+    assert!(!empty.has(Capability::AccessAdmin));
+}
+
+#[test]
+fn admin_user_from_credential_carries_administrator_capability() {
+    let credential = AdminCredential {
+        id: 3,
+        user_login: "editor".to_string(),
+        display_name: "编辑".to_string(),
+        user_pass: "irrelevant-hash".to_string(),
+    };
+    let user: AdminUser = credential.into_user();
+    assert!(user.capabilities.has(Capability::AccessAdmin));
 }
 
 #[test]
