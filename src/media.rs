@@ -1101,11 +1101,54 @@ mod tests {
 
     #[test]
     fn sanitize_relative_path_rejects_traversal() {
-        assert!(sanitize_relative_path("2026/12/a.png").is_some());
-        assert!(sanitize_relative_path("../secret").is_none());
-        assert!(sanitize_relative_path("2026/../../secret").is_none());
-        assert!(sanitize_relative_path("/etc/passwd").is_none());
-        assert!(sanitize_relative_path("2026\\12\\a.png").is_none());
+        let accepted = [
+            "2026/12/a.png",
+            "cover-image.png",
+            "2026/12/cover-image.png",
+        ];
+        for path in accepted {
+            assert!(
+                sanitize_relative_path(path).is_some(),
+                "合法相对路径应放行：{path}"
+            );
+        }
+
+        let rejected = [
+            "",
+            "..",
+            "../secret",
+            "a/../b",
+            "2026/../../secret",
+            "/etc/passwd",
+            "2026\\12\\a.png",
+            "..\\..\\x",
+            "C:secret",
+            "./x",
+            "2026/./a.png",
+            "a:b",
+            "secret:data",
+        ];
+        for path in rejected {
+            assert!(
+                sanitize_relative_path(path).is_none(),
+                "穿越/绝对路径/盘符/反斜杠应被拒绝：{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepted_upload_path_stays_under_upload_dir() {
+        let dir = test_upload_dir("traversal");
+        let relative =
+            sanitize_relative_path("2026/12/cover-image.png").expect("合法相对路径应放行");
+        let full = dir.join(&relative);
+
+        assert!(
+            full.components()
+                .all(|component| { !matches!(component, std::path::Component::ParentDir) }),
+            "拼接后路径不得包含父目录回退段"
+        );
+        assert!(full.starts_with(&dir), "拼接后路径必须仍位于上传目录内");
     }
 
     fn test_upload_dir(name: &str) -> PathBuf {

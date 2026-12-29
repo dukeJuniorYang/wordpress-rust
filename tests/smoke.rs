@@ -5,6 +5,7 @@
 //! 用例（仓库层读写、处理器路由、媒体上传）在对应切片阶段补到本目录，不走单元测试。
 
 use axum::http::StatusCode;
+use wordpress_rust::auth::LoginError;
 use wordpress_rust::error::RepoError;
 use wordpress_rust::models::{AdminCredential, AdminUser};
 use wordpress_rust::util::{
@@ -29,6 +30,51 @@ fn credential_into_user_drops_password_field() {
     assert_eq!(user.id, 7);
     assert_eq!(user.user_login, "admin");
     assert_eq!(user.display_name, "站点管理员");
+}
+
+#[test]
+fn admin_user_serialization_exposes_no_secret_fields() {
+    let credential = AdminCredential {
+        id: 7,
+        user_login: "admin".to_string(),
+        display_name: "站点管理员".to_string(),
+        user_pass: "$2y$04$L5HAbgr8bHu0of2l9MYVvOH9zTUqBKxDwx".to_string(),
+    };
+    let user: AdminUser = credential.into_user();
+    let json = serde_json::to_string(&user).expect("AdminUser 应可序列化");
+
+    for forbidden in [
+        "user_pass",
+        "password",
+        "user_email",
+        "email",
+        "$2y$",
+        "$P$",
+        "$wp$",
+    ] {
+        assert!(
+            !json.contains(forbidden),
+            "对外序列化不应包含敏感字段或哈希形态：{forbidden}"
+        );
+    }
+}
+
+#[test]
+fn login_error_carries_no_password_material() {
+    for err in [LoginError::Locked, LoginError::Invalid] {
+        let debug = format!("{err:?}");
+        assert!(!debug.contains("$2y$"));
+        assert!(!debug.contains("$P$"));
+        assert!(!debug.contains("$wp$"));
+    }
+}
+
+#[test]
+fn html_escape_neutralizes_script_injection() {
+    let escaped = html_escape(r#"<script>alert("x")</script>"#);
+    assert!(!escaped.contains("<script>"));
+    assert!(!escaped.contains("</script>"));
+    assert!(escaped.contains("&lt;script&gt;"));
 }
 
 #[test]

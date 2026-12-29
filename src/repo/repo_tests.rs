@@ -1055,3 +1055,88 @@ impl SettingsWriteTestExt for SiteOptions {
         }
     }
 }
+
+#[tokio::test]
+async fn search_keyword_with_injection_vector_is_treated_as_literal() {
+    let repo = sqlite_repo().await;
+    let title_vector = "injection' OR '1'='1";
+    let content_vector = "<script>alert(1)</script>";
+
+    let req = PostWriteRequest {
+        title: title_vector.to_string(),
+        content: content_vector.to_string(),
+        excerpt: String::new(),
+        slug: "injection-vector".to_string(),
+        status: "publish".to_string(),
+        post_type: "post".to_string(),
+        author_id: Some(1),
+        comment_status: "open".to_string(),
+        terms: vec![],
+        thumbnail_id: None,
+    };
+    let id = repo
+        .upsert_post(&req)
+        .await
+        .expect("含注入向量的文章应能正常落库，不被 SQL 语法破坏");
+
+    let results = repo
+        .search_posts(title_vector, 100, 0)
+        .await
+        .expect("注入向量作为搜索关键词不应报错");
+    assert!(
+        results.iter().any(|p| p.id == id),
+        "整体向量作为字面量应命中新建文章"
+    );
+
+    // 未被 `; DROP` / 注释类向量破坏：基线已发布文章仍在，总数 = 基线 3 + 新建 1。
+    let total = repo.count_published_posts().await.expect("发布计数失败");
+    assert_eq!(total, 4, "注入向量不应删除或篡改既有文章");
+
+    let missing = repo
+        .search_posts("bogus-no-match-zzz", 100, 0)
+        .await
+        .expect("不匹配关键词搜索失败");
+    assert!(missing.is_empty(), "不匹配向量不应返回任何文章");
+
+    repo.delete_post_permanently(id)
+        .await
+        .expect("临时文章清理失败");
+}
+
+#[tokio::test]
+async fn attachment_filter_with_injection_vector_is_treated_as_literal() {
+    let repo = sqlite_repo().await;
+    let title_vector = "<script>alert(1)</script>";
+
+    let created = repo
+        .create_attachment(&AttachmentWriteRequest {
+            author_id: 1,
+            title: title_vector.to_string(),
+            slug: "inject-att".to_string(),
+            mime_type: "image/png".to_string(),
+            parent_id: 0,
+            file_path: "2026/12/inject-att.png".to_string(),
+            alt: String::new(),
+            metadata_json: String::new(),
+        })
+        .await
+        .expect("含注入向量的附件应能正常落库");
+
+    let by_vector = repo
+        .list_attachments(Some(title_vector), 100, 0)
+        .await
+        .expect("注入向量作为筛选关键词不应报错");
+    assert!(
+        by_vector.iter().any(|r| r.id == created),
+        "整体向量作为字面量应命中新建附件"
+    );
+
+    let missing = repo
+        .list_attachments(Some("bogus-no-match-zzz"), 100, 0)
+        .await
+        .expect("不匹配关键词筛选失败");
+    assert!(
+        !missing.iter().any(|r| r.id == created),
+        "不匹配向量不应返回新建附件"
+    );
+}
