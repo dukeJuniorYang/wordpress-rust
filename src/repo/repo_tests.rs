@@ -85,6 +85,58 @@ async fn draft_and_page_are_not_public_posts() {
 }
 
 #[tokio::test]
+async fn list_pages_orders_by_parent_menu_order_id() {
+    let repo = sqlite_repo().await;
+
+    let make = |slug: &str, parent_id: Option<i64>, menu_order: i64| {
+        let slug = slug.to_string();
+        PostWriteRequest {
+            title: format!("层级 {slug}"),
+            content: "正文".to_string(),
+            excerpt: String::new(),
+            slug,
+            status: "publish".to_string(),
+            post_type: "page".to_string(),
+            author_id: Some(1),
+            comment_status: "open".to_string(),
+            terms: vec![],
+            parent_id,
+            menu_order: Some(menu_order),
+            thumbnail_id: None,
+        }
+    };
+
+    let a = repo
+        .upsert_post(&make("reg-page-a", Some(0), 5))
+        .await
+        .expect("页面 A 新建失败");
+    let c = repo
+        .upsert_post(&make("reg-page-c", Some(0), 2))
+        .await
+        .expect("页面 C 新建失败");
+    let b = repo
+        .upsert_post(&make("reg-page-b", Some(a), 0))
+        .await
+        .expect("页面 B 新建失败");
+
+    let pages = repo.list_pages().await.expect("页面列表读取失败");
+    let keys: Vec<(i64, i64, i64)> = pages
+        .iter()
+        .map(|p| (p.parent_id, p.menu_order, p.id))
+        .collect();
+    let mut sorted = keys.clone();
+    sorted.sort();
+    assert_eq!(keys, sorted, "页面应按 post_parent、menu_order、ID 升序");
+
+    let ids: Vec<i64> = pages.iter().map(|p| p.id).collect();
+    assert!(ids.contains(&a) && ids.contains(&b) && ids.contains(&c));
+    assert!(
+        ids.iter().position(|&i| i == a).unwrap() < ids.iter().position(|&i| i == b).unwrap(),
+        "子页面 B 应排在其父级 A 之后"
+    );
+}
+
+#[tokio::test]
 async fn detail_returns_published_post_with_terms_comments_and_thumbnail() {
     let repo = sqlite_repo().await;
     let post = repo
@@ -750,6 +802,8 @@ async fn attachment_parent_must_exist_when_nonzero() {
             author_id: Some(1),
             comment_status: "open".to_string(),
             terms: vec![],
+            parent_id: None,
+            menu_order: None,
             thumbnail_id: None,
         })
         .await
@@ -863,6 +917,8 @@ async fn attachment_update_rewrites_title_alt_and_parent() {
             author_id: Some(1),
             comment_status: "open".to_string(),
             terms: vec![],
+            parent_id: None,
+            menu_order: None,
             thumbnail_id: None,
         })
         .await
@@ -1295,6 +1351,8 @@ async fn post_can_be_trashed_and_deleted_permanently() {
         author_id: Some(1),
         comment_status: "open".to_string(),
         terms: vec![],
+        parent_id: None,
+        menu_order: None,
         thumbnail_id: None,
     };
     let id = repo.upsert_post(&req).await.expect("临时文章新建失败");
@@ -1349,6 +1407,8 @@ async fn post_slug_gets_unique_suffix_on_conflict() {
         author_id: Some(1),
         comment_status: "open".to_string(),
         terms: vec![],
+        parent_id: None,
+        menu_order: None,
         thumbnail_id: None,
     };
 
@@ -1390,6 +1450,8 @@ async fn post_slug_gets_unique_suffix_on_conflict() {
         author_id: Some(1),
         comment_status: "open".to_string(),
         terms: vec![],
+        parent_id: None,
+        menu_order: None,
         thumbnail_id: None,
     };
     let id_chinese = repo.upsert_post(&chinese).await.expect("中文标题新建失败");
@@ -1415,6 +1477,8 @@ async fn post_slug_gets_unique_suffix_on_conflict() {
         author_id: Some(1),
         comment_status: "open".to_string(),
         terms: vec![],
+        parent_id: None,
+        menu_order: None,
         thumbnail_id: None,
     };
     let id_empty = repo.upsert_post(&punct).await.expect("纯标点标题新建失败");
@@ -1447,6 +1511,8 @@ async fn post_thumbnail_can_be_attached_replaced_unbound_and_rejected() {
         author_id: Some(1),
         comment_status: "open".to_string(),
         terms: vec![],
+        parent_id: None,
+        menu_order: None,
         thumbnail_id,
     };
 
@@ -1555,6 +1621,8 @@ async fn search_keyword_with_injection_vector_is_treated_as_literal() {
         author_id: Some(1),
         comment_status: "open".to_string(),
         terms: vec![],
+        parent_id: None,
+        menu_order: None,
         thumbnail_id: None,
     };
     let id = repo

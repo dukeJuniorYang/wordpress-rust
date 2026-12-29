@@ -838,6 +838,13 @@ impl CommentNoticeQuery {
     }
 }
 
+/// 该页面是否为配置的「博客文章页」（`show_on_front=page` 且命中 `page_for_posts`）。
+fn is_posts_page(options: &SiteOptions, page_id: i64) -> bool {
+    options.show_on_front == "page"
+        && options.page_for_posts > 0
+        && page_id == options.page_for_posts
+}
+
 async fn build_page(state: &AppState, slug: &str) -> RepoResult<Option<PostRow>> {
     let page = state.repo.get_page_by_slug(slug).await?;
     Ok(page)
@@ -1071,17 +1078,43 @@ async fn api_distribution(State(state): State<AppState>) -> Response {
     }
 }
 
-async fn api_page(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
+async fn api_page(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    Query(query): Query<ListQuery>,
+) -> Response {
     match build_page(&state, &slug).await {
-        Ok(Some(page)) => Json(page).into_response(),
+        Ok(Some(page)) => {
+            let options = match state.repo.site_options().await {
+                Ok(options) => options,
+                Err(err) => return repo_error_response(err),
+            };
+            if is_posts_page(&options, page.id) {
+                return api_post_list(State(state), Query(query)).await;
+            }
+            Json(page).into_response()
+        }
         Ok(None) => not_found_json("未找到页面"),
         Err(err) => repo_error_response(err),
     }
 }
 
-async fn page_page(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
+async fn page_page(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    Query(query): Query<ListQuery>,
+) -> Response {
     match build_page(&state, &slug).await {
-        Ok(Some(page)) => Html(render_page(&page)).into_response(),
+        Ok(Some(page)) => {
+            let options = match state.repo.site_options().await {
+                Ok(options) => options,
+                Err(err) => return repo_error_response(err),
+            };
+            if is_posts_page(&options, page.id) {
+                return article_list_page(State(state), Query(query)).await;
+            }
+            Html(render_page(&page)).into_response()
+        }
         Ok(None) => not_found_html("未找到页面"),
         Err(err) => repo_error_response(err),
     }
@@ -2191,5 +2224,33 @@ mod tests {
         assert!(html.contains("读者甲"));
         assert!(html.contains("第一条留言"));
         assert!(html.contains("/admin/api/comments/7/edit"));
+    }
+
+    #[test]
+    fn posts_page_guard_only_matches_configured_id_when_front_is_static_page() {
+        let posts_mode = SiteOptions {
+            show_on_front: "posts".to_string(),
+            page_for_posts: 5,
+            ..Default::default()
+        };
+        assert!(!is_posts_page(&posts_mode, 5), "文章列表模式下不拦截页面");
+
+        let static_page = SiteOptions {
+            show_on_front: "page".to_string(),
+            page_for_posts: 5,
+            ..Default::default()
+        };
+        assert!(
+            is_posts_page(&static_page, 5),
+            "静态首页模式下命中文章页 ID 应渲染列表"
+        );
+        assert!(!is_posts_page(&static_page, 6), "其他页面 ID 不拦截");
+
+        let unset = SiteOptions {
+            show_on_front: "page".to_string(),
+            page_for_posts: 0,
+            ..Default::default()
+        };
+        assert!(!is_posts_page(&unset, 5), "未配置文章页时不拦截");
     }
 }

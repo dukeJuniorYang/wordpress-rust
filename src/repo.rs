@@ -234,6 +234,9 @@ pub trait Repo: Send + Sync {
     async fn count_published_posts(&self) -> RepoResult<i64>;
     async fn get_post_by_slug(&self, slug: &str) -> RepoResult<Option<PostRow>>;
     async fn get_page_by_slug(&self, slug: &str) -> RepoResult<Option<PostRow>>;
+    /// 列出可公开页面，按层级排序：父级升序、同级 `menu_order` 升序、再按 ID 升序。
+    /// 父级缺失按顶层处理（`post_parent=0`），循环引用一期不检测。
+    async fn list_pages(&self) -> RepoResult<Vec<PostRow>>;
     async fn author(&self, author_id: i64) -> RepoResult<Author>;
     async fn author_by_nicename(&self, nicename: &str) -> RepoResult<Option<Author>>;
     async fn admin_credentials_by_login(&self, login: &str) -> RepoResult<Option<AdminCredential>>;
@@ -967,6 +970,22 @@ impl Repo for MysqlRepo {
         Ok(post)
     }
 
+    async fn list_pages(&self) -> RepoResult<Vec<PostRow>> {
+        let pages = sqlx::query_as::<_, PostRow>(&format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE post_type = 'page' AND post_status = 'publish'
+            ORDER BY post_parent ASC, menu_order ASC, ID ASC
+            "#,
+            columns = post_select_columns_mysql(),
+            posts = self.posts,
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(pages)
+    }
+
     async fn author(&self, author_id: i64) -> RepoResult<Author> {
         let row = sqlx::query_as::<_, Author>(&format!(
             "SELECT CAST(ID AS SIGNED) AS id, display_name FROM {users} WHERE ID = ?",
@@ -1355,6 +1374,8 @@ impl Repo for MysqlRepo {
         };
         let status = normalize_post_status(&request.status);
         let post_type = normalize_post_type(&request.post_type);
+        let parent_id = request.parent_id.unwrap_or(0).max(0);
+        let menu_order = request.menu_order.unwrap_or(0);
         let slug = self
             .unique_post_slug(&post_type, &request.slug, &request.title, 0)
             .await?;
@@ -1368,7 +1389,7 @@ impl Repo for MysqlRepo {
                 post_modified, post_modified_gmt, post_type,
                 to_ping, pinged, post_content_filtered,
                 comment_count, post_parent, menu_order, post_mime_type
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 0, 0, 0, '')
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 0, ?, ?, '')
             "#,
             posts = self.posts,
         ))
@@ -1384,6 +1405,8 @@ impl Repo for MysqlRepo {
         .bind(&now)
         .bind(&now)
         .bind(&post_type)
+        .bind(parent_id)
+        .bind(menu_order)
         .execute(&mut *tx)
         .await?;
 
@@ -2394,6 +2417,22 @@ impl Repo for SqliteRepo {
         Ok(post)
     }
 
+    async fn list_pages(&self) -> RepoResult<Vec<PostRow>> {
+        let pages = sqlx::query_as::<_, PostRow>(&format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE post_type = 'page' AND post_status = 'publish'
+            ORDER BY post_parent ASC, menu_order ASC, ID ASC
+            "#,
+            columns = post_select_columns(),
+            posts = self.posts,
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(pages)
+    }
+
     async fn author(&self, author_id: i64) -> RepoResult<Author> {
         let row = sqlx::query_as::<_, Author>(&format!(
             "SELECT CAST(ID AS SIGNED) AS id, display_name FROM {users} WHERE ID = ?",
@@ -2584,6 +2623,8 @@ impl Repo for SqliteRepo {
         };
         let status = normalize_post_status(&request.status);
         let post_type = normalize_post_type(&request.post_type);
+        let parent_id = request.parent_id.unwrap_or(0).max(0);
+        let menu_order = request.menu_order.unwrap_or(0);
         let slug = self
             .unique_post_slug(&post_type, &request.slug, &request.title, 0)
             .await?;
@@ -2595,7 +2636,7 @@ impl Repo for SqliteRepo {
                 post_author, post_date, post_content, post_title, post_excerpt,
                 post_status, comment_status, post_name, post_modified, post_type, comment_count,
                 post_parent, menu_order, post_mime_type
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, '')
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '')
             "#,
             posts = self.posts,
         ))
@@ -2609,6 +2650,8 @@ impl Repo for SqliteRepo {
         .bind(&slug)
         .bind(&now)
         .bind(&post_type)
+        .bind(parent_id)
+        .bind(menu_order)
         .execute(&mut *tx)
         .await?;
 

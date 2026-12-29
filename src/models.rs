@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_ALLOWED_UPLOAD_MIMES: &str =
     "png,jpg,jpeg,gif,webp,pdf,txt,csv,doc,docx,xls,xlsx,ppt,pptx,zip";
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct SiteOptions {
     pub title: String,
     pub tagline: String,
@@ -317,6 +317,12 @@ pub struct PostWriteRequest {
     pub comment_status: String,
     #[serde(default)]
     pub terms: Vec<i64>,
+    /// 父级页面 ID（`post_parent`）；`None` / `0` 为顶层。
+    #[serde(default)]
+    pub parent_id: Option<i64>,
+    /// 页面同级排序权重（`menu_order`）；缺省 `0`。
+    #[serde(default)]
+    pub menu_order: Option<i64>,
     /// 特色封面附件 ID。`None` 表示未提交该字段（更新时保留既有封面）；
     /// `Some(0)` 表示解绑封面；`Some(n>0)` 挂到对应附件（须为 attachment 类型）。
     #[serde(default)]
