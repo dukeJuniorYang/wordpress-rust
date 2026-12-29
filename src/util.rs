@@ -24,6 +24,113 @@ pub fn url_encode(input: &str) -> String {
     out
 }
 
+/// WP `post_name` slug 最大长度（编码后字符串长度，对齐 `_truncate_post_slug` 默认值）。
+pub const SLUG_MAX_LEN: usize = 200;
+
+/// 拉丁-1 及常见重音字符去重音，转写为 ASCII 等价字母串；无法转写返回 `None`。
+/// 对齐 WP `remove_accents()` 的拉丁字符集；西里尔 / 希腊转写暂未覆盖。
+fn remove_accent(ch: char) -> Option<&'static str> {
+    match ch {
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => {
+            Some("a")
+        }
+        'È' | 'É' | 'Ê' | 'Ë' | 'è' | 'é' | 'ê' | 'ë' => Some("e"),
+        'Ì' | 'Í' | 'Î' | 'Ï' | 'ì' | 'í' | 'î' | 'ï' => Some("i"),
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'ò' | 'ó' | 'ô' | 'õ' | 'ö' => Some("o"),
+        'Ù' | 'Ú' | 'Û' | 'Ü' | 'ù' | 'ú' | 'û' | 'ü' => Some("u"),
+        'Ý' | 'ý' => Some("y"),
+        'Ç' | 'ç' => Some("c"),
+        'Ñ' | 'ñ' => Some("n"),
+        'Ø' | 'ø' => Some("o"),
+        'Æ' | 'æ' => Some("ae"),
+        'Œ' | 'œ' => Some("oe"),
+        'ß' => Some("ss"),
+        _ => None,
+    }
+}
+
+/// 把单个非 ASCII 字符按 UTF-8 字节做小写百分号编码，对齐 WP `utf8_uri_encode()`。
+fn encode_non_ascii(out: &mut String, ch: char) {
+    let mut buf = [0u8; 4];
+    let encoded = ch.encode_utf8(&mut buf);
+    for byte in encoded.as_bytes() {
+        out.push_str(&format!("%{byte:02x}"));
+    }
+}
+
+/// 截断到 SLUG_MAX_LEN（编码后字符串长度），末尾回退到完整百分号三元组边界并去掉连字符。
+/// 对齐 WP `_truncate_post_slug()`：超长时对解码内容重新编码，末尾去 `-`。
+fn truncate_slug(slug: &str) -> String {
+    if slug.len() <= SLUG_MAX_LEN {
+        return slug.to_string();
+    }
+    let mut cut = SLUG_MAX_LEN;
+    // 若切点落在某个 `%xx` 三元组内部（`%` 后仅剩 1 或 2 个十六进制字符），
+    // 回退到该三元组起点之前，避免留下半截编码片段。
+    if let Some(last_pct) = slug[..cut].rfind('%') {
+        let tail_len = cut - last_pct - 1;
+        if (1..=2).contains(&tail_len) {
+            cut = last_pct;
+        }
+    }
+    let truncated = slug[..cut].trim_matches('-');
+    truncated.to_string()
+}
+
+/// 对齐 WP `sanitize_title()` / `sanitize_title_with_dashes()` 生成 URL slug：
+/// ASCII 字母数字小写保留；分隔符与标点转连字符并合并去首尾；重音字符转 ASCII；
+/// 其余非 ASCII 字符按 UTF-8 字节小写百分号编码；超长截断。返回空串表示清洗后无有效内容。
+pub fn sanitize_slug(input: &str) -> String {
+    let mut cleaned = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_alphanumeric() {
+            cleaned.push(ch.to_ascii_lowercase());
+        } else if ch == '%' {
+            // 保留已有的合法百分号三元组（入库形态），避免把 `%XX` 再次打散；非法 `%` 转连字符。
+            let h1 = chars.next();
+            let h2 = chars.next();
+            match (h1, h2) {
+                (Some(a), Some(b)) if a.is_ascii_hexdigit() && b.is_ascii_hexdigit() => {
+                    cleaned.push('%');
+                    cleaned.push(a.to_ascii_lowercase());
+                    cleaned.push(b.to_ascii_lowercase());
+                }
+                _ => cleaned.push('-'),
+            }
+        } else if ch.is_ascii() {
+            // 空格、下划线、斜杠及各类标点统一转连字符。
+            cleaned.push('-');
+        } else if let Some(base) = remove_accent(ch) {
+            cleaned.push_str(base);
+        } else {
+            encode_non_ascii(&mut cleaned, ch);
+        }
+    }
+
+    let mut merged = String::with_capacity(cleaned.len());
+    let mut prev_dash = false;
+    for ch in cleaned.chars() {
+        if ch == '-' {
+            if !prev_dash {
+                merged.push('-');
+            }
+            prev_dash = true;
+        } else {
+            merged.push(ch);
+            prev_dash = false;
+        }
+    }
+    let trimmed = merged.trim_matches('-');
+    truncate_slug(trimmed)
+}
+
+/// 路由侧 slug 规范化：Axum 已把路径百分号序列解码为原始 UTF-8，
+/// 查询入库前用同一函数重新编码为 DB 存储形态，保证编码 slug 可被 URL 命中。
+pub fn normalize_path_slug(input: &str) -> String {
+    sanitize_slug(input)
+}
+
 /// 列表分页导航；仅一页时返回空串。`base_path` 为分页链接前缀（不含查询串），`query_key` 为筛选关键词参数名。
 pub fn render_pagination(
     page: i64,
@@ -101,4 +208,81 @@ pub fn excerpt_text(excerpt: &str, content: &str, max_chars: usize) -> String {
     let mut out: String = plain.chars().take(max_chars).collect();
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod slug_tests {
+    use super::{SLUG_MAX_LEN, normalize_path_slug, sanitize_slug};
+
+    #[test]
+    fn ascii_alphanumerics_lowercase_and_punctuation_becomes_dash() {
+        assert_eq!(
+            sanitize_slug("Hello, World! Foo_Bar/Baz"),
+            "hello-world-foo-bar-baz"
+        );
+    }
+
+    #[test]
+    fn consecutive_separators_merge_and_trim_edges() {
+        assert_eq!(sanitize_slug("  --  a__b  "), "a-b");
+        assert_eq!(sanitize_slug("---abc---"), "abc");
+    }
+
+    #[test]
+    fn latin_diacritics_transliterate_to_ascii() {
+        assert_eq!(sanitize_slug("Café ÀÑ Ünï"), "cafe-an-uni");
+        assert_eq!(sanitize_slug("Über Å"), "uber-a");
+        assert_eq!(sanitize_slug("ÆŒß"), "aeoess");
+    }
+
+    #[test]
+    fn non_ascii_chinese_is_percent_encoded_lowercase() {
+        // 「中文」UTF-8 字节：%e4%b8%ad %e6%96%87。
+        assert_eq!(sanitize_slug("中文"), "%e4%b8%ad%e6%96%87");
+    }
+
+    #[test]
+    fn mixed_ascii_and_chinese_keeps_ascii_and_encodes_rest() {
+        assert_eq!(sanitize_slug("WP 发布 v2"), "wp-%e5%8f%91%e5%b8%83-v2");
+    }
+
+    #[test]
+    fn pure_punctuation_yields_empty_slug() {
+        assert_eq!(sanitize_slug("--- !@#$ "), "");
+    }
+
+    #[test]
+    fn overlong_slug_truncates_to_encoded_length_without_broken_triplet() {
+        let source = "测".repeat(120); // 单字符 9 字节编码，总长超 200
+        let slug = sanitize_slug(&source);
+        assert!(slug.len() <= SLUG_MAX_LEN, "长度 {slug:?} 超出上限");
+        assert!(!slug.ends_with('%'), "截断不应落在百分号上");
+        assert!(!slug.ends_with('-'), "截断末尾不应留连字符");
+        // 每个 `%` 后都必须是完整两位十六进制，不得出现半截三元组。
+        let mut chars = slug.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '%' {
+                let h1 = chars.next();
+                let h2 = chars.next();
+                assert!(
+                    h1.is_some_and(|c| c.is_ascii_hexdigit())
+                        && h2.is_some_and(|c| c.is_ascii_hexdigit()),
+                    "存在半截编码三元组：{slug}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_path_slug_re_encodes_decoded_utf8_to_match_stored_form() {
+        // Axum 解码后拿到原始 UTF-8，规范化后应与库内百分号编码形态一致。
+        let decoded = "中文";
+        assert_eq!(normalize_path_slug(decoded), "%e4%b8%ad%e6%96%87");
+    }
+
+    #[test]
+    fn already_encoded_slug_is_preserved_and_lowercased() {
+        assert_eq!(sanitize_slug("%E4%B8%AD%E6%96%87"), "%e4%b8%ad%e6%96%87");
+        assert_eq!(sanitize_slug("a%ZZb"), "a-b");
+    }
 }

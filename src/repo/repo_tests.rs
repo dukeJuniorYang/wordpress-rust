@@ -1297,8 +1297,8 @@ async fn post_slug_gets_unique_suffix_on_conflict() {
     let slug_a_after = repo.get_post_by_id(id_a).await.unwrap().unwrap().slug;
     assert_eq!(slug_a_after, "reg-slug-base-2-2");
 
-    // 空 slug 按标题生成；标题清洗后为空时兜底为 post 开头。
-    let empty = PostWriteRequest {
+    // 空 slug 按标题生成：中文标题经百分号编码落库；纯标点标题清洗后为空，兜底为 post 开头。
+    let chinese = PostWriteRequest {
         title: "纯中文标题".to_string(),
         content: "正文".to_string(),
         excerpt: String::new(),
@@ -1310,16 +1310,41 @@ async fn post_slug_gets_unique_suffix_on_conflict() {
         terms: vec![],
         thumbnail_id: None,
     };
-    let id_empty = repo.upsert_post(&empty).await.expect("空 slug 新建失败");
+    let id_chinese = repo.upsert_post(&chinese).await.expect("中文标题新建失败");
+    let slug_chinese = repo.get_post_by_id(id_chinese).await.unwrap().unwrap().slug;
+    assert!(!slug_chinese.is_empty());
+    assert!(
+        slug_chinese.starts_with('%'),
+        "中文标题应编码为百分号 slug，实际 {slug_chinese}"
+    );
+    assert_eq!(
+        slug_chinese,
+        crate::util::sanitize_slug("纯中文标题"),
+        "落库 slug 应与纯函数输出一致"
+    );
+
+    let punct = PostWriteRequest {
+        title: "--- !@#$ ".to_string(),
+        content: "正文".to_string(),
+        excerpt: String::new(),
+        slug: String::new(),
+        status: "draft".to_string(),
+        post_type: "post".to_string(),
+        author_id: Some(1),
+        comment_status: "open".to_string(),
+        terms: vec![],
+        thumbnail_id: None,
+    };
+    let id_empty = repo.upsert_post(&punct).await.expect("纯标点标题新建失败");
     let slug_empty = repo.get_post_by_id(id_empty).await.unwrap().unwrap().slug;
     assert!(!slug_empty.is_empty());
     assert!(
         slug_empty.starts_with("post"),
-        "空 slug 兜底应为 post 系列，实际 {slug_empty}"
+        "清洗后为空应兜底为 post 系列，实际 {slug_empty}"
     );
 
     // 清理临时文章，避免污染共享 SQLite 样例库上的其他用例。
-    for temp_id in [id_a, id_b, id_c, id_empty] {
+    for temp_id in [id_a, id_b, id_c, id_chinese, id_empty] {
         repo.delete_post_permanently(temp_id)
             .await
             .expect("临时文章清理失败");

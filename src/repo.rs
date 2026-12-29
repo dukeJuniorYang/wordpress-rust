@@ -95,30 +95,7 @@ fn normalize_taxonomy(value: &str) -> String {
 }
 
 fn slugify(value: &str) -> String {
-    let cleaned: String = value
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() {
-                ch.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let mut result = String::new();
-    let mut prev_dash = false;
-    for ch in cleaned.chars() {
-        if ch == '-' {
-            if !prev_dash {
-                result.push('-');
-            }
-            prev_dash = true;
-        } else {
-            result.push(ch);
-            prev_dash = false;
-        }
-    }
-    result.trim_matches('-').to_string()
+    crate::util::sanitize_slug(value)
 }
 
 fn normalize_base(value: &str, default: &str) -> String {
@@ -923,6 +900,7 @@ impl Repo for MysqlRepo {
     }
 
     async fn get_post_by_slug(&self, slug: &str) -> RepoResult<Option<PostRow>> {
+        let slug = crate::util::normalize_path_slug(slug);
         let post = sqlx::query_as::<_, PostRow>(&format!(
             r#"
             SELECT {columns}
@@ -939,6 +917,7 @@ impl Repo for MysqlRepo {
     }
 
     async fn get_page_by_slug(&self, slug: &str) -> RepoResult<Option<PostRow>> {
+        let slug = crate::util::normalize_path_slug(slug);
         let post = sqlx::query_as::<_, PostRow>(&format!(
             r#"
             SELECT {columns}
@@ -1592,6 +1571,7 @@ impl Repo for MysqlRepo {
     }
 
     async fn term_by_slug(&self, taxonomy: &str, slug: &str) -> RepoResult<Option<TermSummary>> {
+        let slug = crate::util::normalize_path_slug(slug);
         let term = sqlx::query_as::<_, TermSummary>(&format!(
             r#"
             SELECT CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy, tt.description, CAST(tt.parent AS SIGNED) AS parent_id, tt.count
@@ -2373,6 +2353,7 @@ impl Repo for SqliteRepo {
     }
 
     async fn get_post_by_slug(&self, slug: &str) -> RepoResult<Option<PostRow>> {
+        let slug = crate::util::normalize_path_slug(slug);
         let post = sqlx::query_as::<_, PostRow>(&format!(
             r#"
             SELECT {columns}
@@ -2389,6 +2370,7 @@ impl Repo for SqliteRepo {
     }
 
     async fn get_page_by_slug(&self, slug: &str) -> RepoResult<Option<PostRow>> {
+        let slug = crate::util::normalize_path_slug(slug);
         let post = sqlx::query_as::<_, PostRow>(&format!(
             r#"
             SELECT {columns}
@@ -3035,6 +3017,7 @@ impl Repo for SqliteRepo {
     }
 
     async fn term_by_slug(&self, taxonomy: &str, slug: &str) -> RepoResult<Option<TermSummary>> {
+        let slug = crate::util::normalize_path_slug(slug);
         let term = sqlx::query_as::<_, TermSummary>(&format!(
             r#"
             SELECT CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy, tt.description, CAST(tt.parent AS SIGNED) AS parent_id, tt.count
