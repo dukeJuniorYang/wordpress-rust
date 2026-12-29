@@ -151,17 +151,10 @@ try {
     Assert-True ($null -ne $fixtureCookie) "author 夹具登录成功并下发会话 Cookie"
 
     if ($fixtureCookie) {
-        # 后台首页自身 303 跳 /admin/posts；允许访问仅校验未被能力中间件拦截。
-        try {
-            $home = Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/admin" -Headers @{ Cookie = $fixtureCookie } -MaximumRedirection 0 -ErrorAction Stop
-            Assert-True $false "后台首页应 303 跳转，实际 $($home.StatusCode)"
-        } catch {
-            $code = [int]$_.Exception.Response.StatusCode
-            $location = Get-ResponseHeader $_.Exception.Response "Location"
-            Assert-True (
-                $code -eq 303 -and $location -eq "/admin/posts"
-            ) "后台首页 303 跳 /admin/posts（实际 $code -> $location）"
-        }
+        # 后台首页（仪表盘）对登录后台用户开放，返回 200；仅校验未被能力中间件拦截。
+        $homeResp = Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/admin" -Headers @{ Cookie = $fixtureCookie } -ErrorAction Stop
+        Assert-True ($homeResp.StatusCode -eq 200) "后台仪表盘 /admin 返回 200（实际 $($homeResp.StatusCode)）"
+        Assert-True ($homeResp.Content -match "后台仪表盘") "仪表盘页面已渲染（含标题「后台仪表盘」）"
 
         # author 允许：文章 / 媒体。
         foreach ($path in @("/admin/posts", "/admin/api/posts", "/admin/media", "/admin/api/media")) {

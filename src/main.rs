@@ -286,8 +286,91 @@ async fn api_admin_post_list(
     }
 }
 
-async fn admin_home() -> Response {
-    Redirect::to("/admin/posts").into_response()
+/// 仪表盘聚合视图；只读，不承接 DB 行映射。
+struct DashboardSummary {
+    post_count: i64,
+    page_count: i64,
+    comment_count: i64,
+    attachment_count: i64,
+    recent_posts: Vec<PostRow>,
+    recent_comments: Vec<CommentSummary>,
+    recent_attachments: Vec<AttachmentRecord>,
+}
+
+/// 仪表盘「最近动态」每条目的展示上限。
+const DASHBOARD_RECENT_LIMIT: usize = 5;
+
+/// 由已取回的列表组装仪表盘聚合视图：计数取同源后台列表长度，最近动态按入参顺序截断。
+/// 纯函数，不含 SQL / HTTP，便于单测。
+fn build_dashboard_summary(
+    posts: &[PostRow],
+    pages: &[PostRow],
+    comments: &[CommentSummary],
+    attachments: &[AttachmentRecord],
+    comment_count: i64,
+    attachment_count: i64,
+) -> DashboardSummary {
+    DashboardSummary {
+        post_count: posts.len() as i64,
+        page_count: pages.len() as i64,
+        comment_count,
+        attachment_count,
+        recent_posts: posts.iter().take(DASHBOARD_RECENT_LIMIT).cloned().collect(),
+        recent_comments: comments
+            .iter()
+            .take(DASHBOARD_RECENT_LIMIT)
+            .cloned()
+            .collect(),
+        recent_attachments: attachments
+            .iter()
+            .take(DASHBOARD_RECENT_LIMIT)
+            .cloned()
+            .collect(),
+    }
+}
+
+async fn admin_home(State(state): State<AppState>) -> Response {
+    let posts = match state.repo.list_admin_posts("post", None).await {
+        Ok(rows) => rows,
+        Err(err) => return repo_error_response(err),
+    };
+    let pages = match state.repo.list_admin_posts("page", None).await {
+        Ok(rows) => rows,
+        Err(err) => return repo_error_response(err),
+    };
+    let comment_count = match state.repo.count_admin_comments(None).await {
+        Ok(total) => total,
+        Err(err) => return repo_error_response(err),
+    };
+    let attachment_count = match state.repo.count_attachments(None).await {
+        Ok(total) => total,
+        Err(err) => return repo_error_response(err),
+    };
+    let recent_comments = match state
+        .repo
+        .list_admin_comments(None, DASHBOARD_RECENT_LIMIT as i64, 0)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) => return repo_error_response(err),
+    };
+    let recent_attachments = match state
+        .repo
+        .list_attachments(None, DASHBOARD_RECENT_LIMIT as i64, 0)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) => return repo_error_response(err),
+    };
+    let summary = build_dashboard_summary(
+        &posts,
+        &pages,
+        &recent_comments,
+        &recent_attachments,
+        comment_count,
+        attachment_count,
+    );
+    Html(render_admin_dashboard(&summary)).into_response()
 }
 
 async fn admin_post_list_page(
@@ -1786,6 +1869,99 @@ fn render_admin_term_form(term: Option<&TermSummary>, parent: Option<&TermSummar
     )
 }
 
+fn truncate_chars(input: &str, limit: usize) -> String {
+    let mut chars = input.chars();
+    let collected: String = chars.by_ref().take(limit).collect();
+    if chars.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
+}
+
+fn render_admin_dashboard(summary: &DashboardSummary) -> String {
+    let post_items: String = summary
+        .recent_posts
+        .iter()
+        .map(|post| {
+            format!(
+                r#"<li><a href="/admin/posts/{id}/edit">{title}</a> <span class="meta">({status} · {date})</span></li>"#,
+                id = post.id,
+                title = html_escape(&post.title),
+                status = html_escape(&post.status),
+                date = html_escape(&post.modified),
+            )
+        })
+        .collect();
+    let comment_items: String = summary
+        .recent_comments
+        .iter()
+        .map(|comment| {
+            format!(
+                r#"<li><strong>{author}</strong> 评论于 <a href="/admin/comments">{post_title}</a> <span class="meta">({date})</span><div class="meta">{content}</div></li>"#,
+                author = html_escape(&comment.author),
+                post_title = html_escape(&comment.post_title),
+                date = html_escape(&comment.date),
+                content = html_escape(&truncate_chars(&comment.content, 60)),
+            )
+        })
+        .collect();
+    let attachment_items: String = summary
+        .recent_attachments
+        .iter()
+        .map(|attachment| {
+            format!(
+                r#"<li><a href="/admin/media/{id}/edit">{title}</a> <span class="meta">({mime} · {date})</span></li>"#,
+                id = attachment.id,
+                title = html_escape(&attachment.title),
+                mime = html_escape(&attachment.mime_type),
+                date = html_escape(&attachment.date),
+            )
+        })
+        .collect();
+
+    let empty_posts = if post_items.is_empty() {
+        "<li class=\"meta\">暂无文章。</li>".to_string()
+    } else {
+        post_items
+    };
+    let empty_comments = if comment_items.is_empty() {
+        "<li class=\"meta\">暂无评论。</li>".to_string()
+    } else {
+        comment_items
+    };
+    let empty_attachments = if attachment_items.is_empty() {
+        "<li class=\"meta\">暂无媒体。</li>".to_string()
+    } else {
+        attachment_items
+    };
+
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>后台仪表盘</title>
+<style>body{{max-width:900px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}.cards{{display:flex;gap:16px;flex-wrap:wrap;margin:16px 0}}.card{{flex:1;min-width:160px;border:1px solid #eee;border-radius:8px;padding:16px}}.card .num{{font-size:28px;font-weight:700}}.card a{{text-decoration:none;color:inherit}}h2{{font-size:16px;margin:24px 0 8px}}ul{{margin:0;padding-left:20px}}li{{margin:6px 0}}.meta{{color:#666;font-size:13px}}</style>
+<body>
+<h1>后台仪表盘</h1>
+<div class="cards">
+  <a class="card" href="/admin/posts"><div class="num">{post_count}</div><div>文章</div></a>
+  <a class="card" href="/admin/posts?post_type=page"><div class="num">{page_count}</div><div>页面</div></a>
+  <a class="card" href="/admin/comments"><div class="num">{comment_count}</div><div>评论</div></a>
+  <a class="card" href="/admin/media"><div class="num">{attachment_count}</div><div>媒体</div></a>
+</div>
+<h2>最近文章</h2><ul>{recent_posts}</ul>
+<h2>最近评论</h2><ul>{recent_comments}</ul>
+<h2>最近媒体</h2><ul>{recent_attachments}</ul>
+<p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/media">媒体</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
+</body></html>"#,
+        post_count = summary.post_count,
+        page_count = summary.page_count,
+        comment_count = summary.comment_count,
+        attachment_count = summary.attachment_count,
+        recent_posts = empty_posts,
+        recent_comments = empty_comments,
+        recent_attachments = empty_attachments,
+    )
+}
+
 fn render_admin_post_list(
     post_type: &str,
     status: Option<&str>,
@@ -2465,6 +2641,84 @@ mod tests {
             parent_id,
             count: 0,
         }
+    }
+
+    fn post_row(id: i64, title: &str, modified: &str) -> PostRow {
+        PostRow {
+            id,
+            author_id: 0,
+            date: String::new(),
+            title: title.to_string(),
+            excerpt: String::new(),
+            slug: String::new(),
+            status: "publish".to_string(),
+            post_type: "post".to_string(),
+            comment_count: 0,
+            modified: modified.to_string(),
+            content: String::new(),
+            comment_status: "open".to_string(),
+            parent_id: 0,
+            menu_order: 0,
+            mime_type: String::new(),
+        }
+    }
+
+    #[test]
+    fn dashboard_summary_counts_and_caps_recent_lists() {
+        let posts: Vec<PostRow> = (0..6)
+            .map(|i| post_row(i, &format!("文章{i}"), "2026-01-01"))
+            .collect();
+        let pages: Vec<PostRow> = (0..2)
+            .map(|i| post_row(i, &format!("页面{i}"), "2026-01-01"))
+            .collect();
+        let comments: Vec<CommentSummary> = (0..6)
+            .map(|i| CommentSummary {
+                id: i,
+                post_id: 0,
+                post_title: "标题".to_string(),
+                author: "作者".to_string(),
+                date: String::new(),
+                content: format!("评论{i}"),
+                approved: "1".to_string(),
+                comment_type: "comment".to_string(),
+            })
+            .collect();
+        let attachments: Vec<AttachmentRecord> = (0..6)
+            .map(|i| record(i, "image/png", "", &format!("附件{i}")))
+            .collect();
+
+        let summary = build_dashboard_summary(&posts, &pages, &comments, &attachments, 3, 4);
+
+        assert_eq!(summary.post_count, 6);
+        assert_eq!(summary.page_count, 2);
+        assert_eq!(summary.comment_count, 3);
+        assert_eq!(summary.attachment_count, 4);
+        assert_eq!(summary.recent_posts.len(), 5);
+        assert_eq!(summary.recent_comments.len(), 5);
+        assert_eq!(summary.recent_attachments.len(), 5);
+        // 截断后保留入参顺序，取前 5 条。
+        assert_eq!(summary.recent_posts[0].id, 0);
+        assert_eq!(summary.recent_comments[4].id, 4);
+        assert_eq!(summary.recent_attachments[4].id, 4);
+    }
+
+    #[test]
+    fn dashboard_summary_empty_sources_yield_zero_counts() {
+        let summary = build_dashboard_summary(&[], &[], &[], &[], 0, 0);
+        assert_eq!(summary.post_count, 0);
+        assert_eq!(summary.page_count, 0);
+        assert!(summary.recent_posts.is_empty());
+        assert!(summary.recent_comments.is_empty());
+        assert!(summary.recent_attachments.is_empty());
+    }
+
+    #[test]
+    fn truncate_chars_appends_ellipsis_only_when_longer() {
+        assert_eq!(truncate_chars("短文本", 10), "短文本");
+        assert_eq!(
+            truncate_chars("一二三四五六七八九十十一", 6),
+            "一二三四五六…"
+        );
     }
 
     #[test]
