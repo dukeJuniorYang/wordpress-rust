@@ -15,8 +15,8 @@ use axum::{
 };
 use config::{AppConfig, DatabaseBackend};
 use models::{
-    CommentWriteRequest, PostDetail, PostListItem, PostRow, PostWriteRequest, SettingsWriteRequest,
-    SiteOptions, TermSummary, TermWriteRequest,
+    AttachmentRecord, AttachmentSummary, CommentWriteRequest, PostDetail, PostListItem, PostRow,
+    PostWriteRequest, SettingsWriteRequest, SiteOptions, TermSummary, TermWriteRequest,
 };
 use repo::{MysqlRepo, Repo, SqliteRepo};
 use std::collections::HashMap;
@@ -176,8 +176,9 @@ async fn admin_post_list_page(
     }
 }
 
-async fn admin_post_new_page() -> Response {
-    Html(render_admin_post_form(None, None, None)).into_response()
+async fn admin_post_new_page(State(state): State<AppState>) -> Response {
+    let candidates = list_cover_candidates(&state).await;
+    Html(render_admin_post_form(None, None, None, &candidates)).into_response()
 }
 
 async fn admin_post_edit_page(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
@@ -189,11 +190,12 @@ async fn admin_post_edit_page(State(state): State<AppState>, Path(id): Path<i64>
                 .thumbnail_for_post(post.id)
                 .await
                 .unwrap_or_default();
-            let thumbnail_id = thumbnail.as_ref().map(|t| t.id);
+            let candidates = list_cover_candidates(&state).await;
             Html(render_admin_post_form(
                 Some(&post),
                 Some(terms),
-                thumbnail_id,
+                thumbnail.as_ref(),
+                &candidates,
             ))
             .into_response()
         }
@@ -1241,10 +1243,43 @@ fn render_admin_post_list(post_type: &str, status: Option<&str>, posts: &[PostRo
     )
 }
 
+/// 封面挑选器中可挂接的图片附件（仅用于后台编辑页渲染）。
+struct CoverCandidate {
+    id: i64,
+    title: String,
+    alt: String,
+    url: String,
+}
+
+fn build_cover_candidates(records: &[AttachmentRecord]) -> Vec<CoverCandidate> {
+    records
+        .iter()
+        .filter(|r| r.mime_type.starts_with("image/"))
+        .map(|r| CoverCandidate {
+            id: r.id,
+            title: r.title.clone(),
+            alt: r.alt.clone(),
+            url: if r.file_path.is_empty() {
+                String::new()
+            } else {
+                format!("/wp-content/uploads/{}", r.file_path)
+            },
+        })
+        .collect()
+}
+
+async fn list_cover_candidates(state: &AppState) -> Vec<CoverCandidate> {
+    match state.repo.list_attachments(None, 200, 0).await {
+        Ok(records) => build_cover_candidates(&records),
+        Err(_) => Vec::new(),
+    }
+}
+
 fn render_admin_post_form(
     post: Option<&PostRow>,
     terms: Option<Vec<TermSummary>>,
-    thumbnail_id: Option<i64>,
+    thumbnail: Option<&AttachmentSummary>,
+    candidates: &[CoverCandidate],
 ) -> String {
     let is_new = post.is_none();
     let id = post.map(|p| p.id).unwrap_or_default();
@@ -1261,9 +1296,49 @@ fn render_admin_post_form(
         .map(|term| term.id.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    let thumbnail_value = thumbnail_id
-        .map(|thumb_id| thumb_id.to_string())
+    let thumbnail_value = thumbnail.map(|t| t.id.to_string()).unwrap_or_default();
+    let thumbnail_id = thumbnail.map(|t| t.id);
+
+    let thumbnail_url = thumbnail
+        .filter(|t| !t.file_path.is_empty())
+        .map(|t| format!("/wp-content/uploads/{}", t.file_path))
         .unwrap_or_default();
+    let thumbnail_alt = thumbnail.map(|t| t.alt.as_str()).unwrap_or_default();
+    let thumbnail_title = thumbnail.map(|t| t.title.as_str()).unwrap_or_default();
+
+    let preview_html = match thumbnail {
+        Some(_) => format!(
+            r#"<img src="{thumb_url}" alt="{thumb_alt}"><span class="cover-title">{thumb_title}</span>"#,
+            thumb_url = html_escape(&thumbnail_url),
+            thumb_alt = html_escape(thumbnail_alt),
+            thumb_title = html_escape(thumbnail_title),
+        ),
+        None => r#"<span class="cover-empty">暂无封面</span>"#.to_string(),
+    };
+
+    let candidate_cards = candidates
+        .iter()
+        .map(|candidate| {
+            let active = Some(candidate.id) == thumbnail_id;
+            let class = if active {
+                "cover-candidate active"
+            } else {
+                "cover-candidate"
+            };
+            format!(
+                r#"<button type="button" class="{class}" data-id="{cid}" data-url="{curl}" data-title="{ctitle}" data-alt="{calt}">
+  <img src="{curl}" alt="{calt}">
+  <span>{ctitle}</span>
+</button>"#,
+                class = class,
+                cid = candidate.id,
+                curl = html_escape(&candidate.url),
+                ctitle = html_escape(&candidate.title),
+                calt = html_escape(&candidate.alt),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
 
     let action = if is_new {
         "/admin/api/posts/new"
@@ -1272,7 +1347,7 @@ fn render_admin_post_form(
     };
     format!(
         r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>文章编辑</title>
-<style>body{{max-width:760px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input,textarea{{width:100%}}textarea{{min-height:160px}}button{{margin-top:16px}}</style>
+<style>body{{max-width:760px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input,textarea{{width:100%}}textarea{{min-height:160px}}button{{margin-top:16px}}.cover-picker{{margin:12px 0;border:1px solid #ddd;border-radius:8px;padding:12px}}.cover-preview{{display:flex;align-items:center;gap:8px;margin:8px 0;min-height:80px}}.cover-preview img{{max-width:96px;max-height:80px;border-radius:4px}}.cover-empty{{color:#888}}.cover-title{{font-size:13px}}.cover-actions{{margin:8px 0}}.cover-candidates{{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}}.cover-candidate{{border:2px solid #eee;background:#fff;border-radius:6px;padding:4px;cursor:pointer;margin:0}}.cover-candidate img{{max-width:72px;max-height:60px;display:block}}.cover-candidate span{{display:block;font-size:11px;color:#555;max-width:72px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.cover-candidate.active{{border-color:#2563eb}}</style>
 <body>
 <h1>{title}</h1>
 <p>最小后台骨架：当前保存标题、正文、摘要、slug、状态、类型、评论开关、关联分类标签与特色封面。</p>
@@ -1286,10 +1361,42 @@ fn render_admin_post_form(
   <label>类型<input name="post_type" value="{post_type}"></label>
   <label>评论开关<input name="comment_status" value="{comment_status}"></label>
   <label>关联分类/标签 ID（逗号分隔）<input name="terms" value="{term_ids}"></label>
-  <label>特色封面附件 ID（填 0 表示解绑；留空表示不改动既有封面）<input name="thumbnail_id" value="{thumbnail_value}"></label>
+  <fieldset class="cover-picker">
+    <legend>特色封面</legend>
+    <input type="hidden" name="thumbnail_id" id="thumbnail-id" value="{thumbnail_value}">
+    <div id="cover-preview" class="cover-preview">{preview_html}</div>
+    <p class="cover-actions">
+      <button type="button" id="cover-clear" class="cover-clear">移除封面</button>
+      <small>选中附件即挂接；填 0 表示解绑；留空表示不改动既有封面。</small>
+    </p>
+    <div id="cover-candidates" class="cover-candidates">
+{candidate_cards}
+    </div>
+  </fieldset>
   <button type="submit">保存</button>
 </form>
 <p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/media">媒体</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
+<script>
+(function(){{
+  var idInput=document.getElementById('thumbnail-id');
+  var preview=document.getElementById('cover-preview');
+  var cards=Array.prototype.slice.call(document.querySelectorAll('.cover-candidate'));
+  function clearPreview(){{preview.innerHTML='<span class="cover-empty">暂无封面</span>';}}
+  cards.forEach(function(card){{
+    card.addEventListener('click',function(){{
+      idInput.value=card.dataset.id;
+      preview.innerHTML='<img src="'+card.dataset.url+'" alt="'+card.dataset.alt+'"><span class="cover-title">'+card.dataset.title+'</span>';
+      cards.forEach(function(c){{c.classList.remove('active');}});
+      card.classList.add('active');
+    }});
+  }});
+  var clearBtn=document.getElementById('cover-clear');
+  if(clearBtn){{clearBtn.addEventListener('click',function(){{
+    idInput.value='0';clearPreview();
+    cards.forEach(function(c){{c.classList.remove('active');}});
+  }});}}
+}})();
+</script>
 </body></html>"#,
         title = if is_new {
             "新建文章"
@@ -1306,6 +1413,8 @@ fn render_admin_post_form(
         comment_status = html_escape(comment_status),
         term_ids = html_escape(&term_ids),
         thumbnail_value = html_escape(&thumbnail_value),
+        preview_html = preview_html,
+        candidate_cards = candidate_cards,
         publish = selected(status == "publish"),
         draft = selected(status == "draft"),
         pending = selected(status == "pending"),
@@ -1352,5 +1461,45 @@ fn repo_error_response(err: RepoError) -> Response {
             Json(serde_json::json!({ "error": message })),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(id: i64, mime: &str, file: &str, title: &str) -> AttachmentRecord {
+        AttachmentRecord {
+            id,
+            title: title.to_string(),
+            slug: "slug".to_string(),
+            mime_type: mime.to_string(),
+            parent_id: 0,
+            file_path: file.to_string(),
+            alt: "替代文本".to_string(),
+            date: String::new(),
+            metadata: String::new(),
+        }
+    }
+
+    #[test]
+    fn cover_candidates_include_only_images() {
+        let records = vec![
+            record(1, "image/png", "2026/01/a.png", "封面 A"),
+            record(2, "application/pdf", "2026/01/b.pdf", "文档 B"),
+            record(3, "image/jpeg", "2026/01/c.jpg", "封面 C"),
+        ];
+        let candidates = build_cover_candidates(&records);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].id, 1);
+        assert_eq!(candidates[0].url, "/wp-content/uploads/2026/01/a.png");
+        assert_eq!(candidates[1].id, 3);
+    }
+
+    #[test]
+    fn cover_candidate_url_empty_when_no_file() {
+        let records = vec![record(1, "image/png", "", "无文件附件")];
+        let candidates = build_cover_candidates(&records);
+        assert_eq!(candidates[0].url, "");
     }
 }
