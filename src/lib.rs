@@ -10,6 +10,7 @@ pub mod media;
 pub mod models;
 pub mod password_hash;
 pub mod repo;
+pub mod request_trace;
 pub mod seed;
 pub mod state;
 pub mod util;

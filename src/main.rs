@@ -1,7 +1,7 @@
 use wordpress_rust::{
     auth, config, date_fmt,
     error::{RepoError, RepoResult},
-    media, models, repo, state, util,
+    media, models, repo, request_trace, state, util,
 };
 
 use auth::AdminAuth;
@@ -9,7 +9,7 @@ use axum::{
     Router,
     extract::{DefaultBodyLimit, Form, Path, Query, State},
     http::StatusCode,
-    middleware::from_fn_with_state,
+    middleware::{from_fn, from_fn_with_state},
     response::{Html, IntoResponse, Json, Redirect, Response},
     routing::{get, post},
 };
@@ -140,7 +140,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/wp-content/uploads/{*path}", get(media::serve_upload))
         .merge(auth::admin_public_routes())
         .merge(admin_protected)
-        .with_state(state);
+        .with_state(state)
+        .layer(from_fn(request_trace::request_context));
 
     let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;
     info!(
