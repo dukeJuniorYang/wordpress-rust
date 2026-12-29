@@ -42,6 +42,7 @@ $sessionCookie = $null
 $settingsBaseline = $null
 $createdAttachmentIds = New-Object System.Collections.Generic.List[int64]
 $createdAttachmentFiles = New-Object System.Collections.Generic.List[string]
+$createdDerivedFiles = New-Object System.Collections.Generic.List[string]
 
 function Assert-True([bool]$condition, [string]$message) {
     if ($condition) {
@@ -175,6 +176,9 @@ try {
     Assert-True ($imageUpload.id -gt 0) "清单收窄后图片仍可上传（id=$($imageUpload.id)）"
     $createdAttachmentIds.Add([int64]$imageUpload.id)
     $createdAttachmentFiles.Add($imageUpload.item.file_path)
+    if ($imageUpload.item.thumbnail_file) {
+        $createdDerivedFiles.Add($imageUpload.item.thumbnail_file)
+    }
 
     # 8. 恢复基线清单后上传 txt 成功
     Save-Settings (New-SettingsPatch $settingsBaseline $settingsBaseline.allowed_upload_mimes)
@@ -194,6 +198,10 @@ try {
     }
     foreach ($file in $createdAttachmentFiles) {
         $abs = Join-Path $UploadDir ($file -replace '/', '\')
+        if (Test-Path $abs) { Remove-Item $abs -Force }
+    }
+    foreach ($derived in $createdDerivedFiles) {
+        $abs = Join-Path $UploadDir ($derived -replace '/', '\')
         if (Test-Path $abs) { Remove-Item $abs -Force }
     }
     if ($null -ne $settingsBaseline) {
