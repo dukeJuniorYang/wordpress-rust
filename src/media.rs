@@ -4,8 +4,11 @@ use axum::{
     http::{StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
+use image::codecs::webp::WebPEncoder;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageFormat};
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
 use std::path::{Path as FsPath, PathBuf};
@@ -179,11 +182,12 @@ fn detect_image_type(bytes: &[u8]) -> Result<(ImageFormat, &'static str, &'stati
 }
 
 /// 解码图片并按 EXIF 方向在内存中转正；派生档与元数据宽高基于转正后的图。
-/// 返回转正后的图与解析到的方向标记，供判断原图是否需要重编码落盘。
+/// 返回转正后的图、解析到的方向标记，以及嵌入的 ICC 色彩 profile（无则 `None`），
+/// 供判断原图是否需要重编码落盘、以及重编码时尽量透传色彩 profile。
 fn decode_normalized(
     bytes: &[u8],
     format: ImageFormat,
-) -> Result<(DynamicImage, Orientation), String> {
+) -> Result<(DynamicImage, Orientation, Option<Vec<u8>>), String> {
     let reader = image::ImageReader::with_format(Cursor::new(bytes), format);
     let mut decoder = reader
         .into_decoder()
@@ -191,10 +195,13 @@ fn decode_normalized(
     let orientation = decoder
         .orientation()
         .map_err(|err| format!("读取图片方向失败：{err}"))?;
+    let icc = decoder
+        .icc_profile()
+        .map_err(|err| format!("读取 ICC 色彩 profile 失败：{err}"))?;
     let mut img =
         DynamicImage::from_decoder(decoder).map_err(|err| format!("图片解码失败：{err}"))?;
     img.apply_orientation(orientation);
-    Ok((img, orientation))
+    Ok((img, orientation, icc))
 }
 
 fn sanitize_stem(input: &str) -> String {
@@ -336,18 +343,43 @@ fn save_image(img: &DynamicImage, path: &FsPath, mime: &str) -> Result<(), Strin
 
 /// 把转正后的图按原 MIME 重编码到内存字节。
 /// 方向非平凡时用于写回原图；从像素重新编码，天然不再携带原 EXIF 方向标记。
-fn encode_image(img: &DynamicImage, mime: &str) -> Result<Vec<u8>, String> {
+/// 元数据保留口径：ICC 色彩 profile 在 PNG/JPEG/WebP 上尽量透传；GIF 编码器不支持
+/// 写回 ICC，丢弃 profile；EXIF/XMP 其他标签、注释与内嵌缩略图不保留。
+/// 降级限制：GIF 动画只保留静态首帧；WebP 仅无损 VP8L；JPEG 有损并丢弃 alpha 通道。
+fn encode_image(img: &DynamicImage, mime: &str, icc: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let mut cursor = Cursor::new(Vec::new());
-    let result = match mime {
-        "image/png" => img.write_to(&mut cursor, ImageFormat::Png),
-        "image/jpeg" => {
-            DynamicImage::ImageRgb8(img.to_rgb8()).write_to(&mut cursor, ImageFormat::Jpeg)
+    match mime {
+        "image/png" => {
+            let mut encoder = PngEncoder::new(&mut cursor);
+            if let Some(icc) = icc {
+                let _ = encoder.set_icc_profile(icc.to_vec());
+            }
+            img.write_with_encoder(encoder)
+                .map_err(|err| format!("原图重编码失败：{err}"))?;
         }
-        "image/gif" => img.write_to(&mut cursor, ImageFormat::Gif),
-        "image/webp" => img.write_to(&mut cursor, ImageFormat::WebP),
+        "image/jpeg" => {
+            let mut encoder = JpegEncoder::new(&mut cursor);
+            if let Some(icc) = icc {
+                let _ = encoder.set_icc_profile(icc.to_vec());
+            }
+            img.write_with_encoder(encoder)
+                .map_err(|err| format!("原图重编码失败：{err}"))?;
+        }
+        "image/gif" => {
+            // GIF 编码器不支持写回 ICC，profile 在此丢弃。
+            img.write_to(&mut cursor, ImageFormat::Gif)
+                .map_err(|err| format!("原图重编码失败：{err}"))?;
+        }
+        "image/webp" => {
+            let mut encoder = WebPEncoder::new_lossless(&mut cursor);
+            if let Some(icc) = icc {
+                let _ = encoder.set_icc_profile(icc.to_vec());
+            }
+            img.write_with_encoder(encoder)
+                .map_err(|err| format!("原图重编码失败：{err}"))?;
+        }
         _ => return Err(format!("不支持的原图重编码格式：{mime}")),
     };
-    result.map_err(|err| format!("原图重编码失败：{err}"))?;
     Ok(cursor.into_inner())
 }
 
@@ -425,7 +457,7 @@ async fn store_image(
     bytes: &[u8],
 ) -> Result<StoredMedia, String> {
     let (format, mime_type, ext) = detect_image_type(bytes)?;
-    let (img, orientation) = decode_normalized(bytes, format)?;
+    let (img, orientation, icc) = decode_normalized(bytes, format)?;
     let width = img.width();
     let height = img.height();
     if width == 0 || height == 0 {
@@ -464,7 +496,7 @@ async fn store_image(
     let (original_bytes, filesize) = if orientation == Orientation::NoTransforms {
         (bytes.to_vec(), bytes.len() as u64)
     } else {
-        let encoded = encode_image(&img, mime_type)?;
+        let encoded = encode_image(&img, mime_type, icc.as_deref())?;
         let filesize = encoded.len() as u64;
         (encoded, filesize)
     };
@@ -1551,7 +1583,8 @@ mod tests {
     #[test]
     fn decode_normalized_keeps_dimensions_without_exif_orientation() {
         let bytes = png_bytes(300, 200);
-        let (img, orientation) = decode_normalized(&bytes, ImageFormat::Png).expect("PNG 应能解码");
+        let (img, orientation, _icc) =
+            decode_normalized(&bytes, ImageFormat::Png).expect("PNG 应能解码");
         assert_eq!(orientation, Orientation::NoTransforms);
         assert_eq!((img.width(), img.height()), (300, 200));
     }
@@ -1603,14 +1636,14 @@ mod tests {
     #[test]
     fn decode_normalized_rotates_exif_orientation_and_swaps_dimensions() {
         let jpeg = jpeg_with_exif_orientation(6); // Rotate90
-        let (img, orientation) =
+        let (img, orientation, _icc) =
             decode_normalized(&jpeg, ImageFormat::Jpeg).expect("带 EXIF 的 JPEG 应能解码");
         assert_eq!(orientation, Orientation::Rotate90);
         assert_eq!((img.width(), img.height()), (200, 300));
 
         // 对照：orientation=1（NoTransforms）时尺寸保持，说明互换由方向标记驱动。
         let upright = jpeg_with_exif_orientation(1);
-        let (img1, orientation1) =
+        let (img1, orientation1, _icc1) =
             decode_normalized(&upright, ImageFormat::Jpeg).expect("直立 JPEG 应能解码");
         assert_eq!(orientation1, Orientation::NoTransforms);
         assert_eq!((img1.width(), img1.height()), (300, 200));
@@ -1631,7 +1664,7 @@ mod tests {
         let written = tokio::fs::read(&stored.file_abs)
             .await
             .expect("应能读回原图文件");
-        let (img, orientation) =
+        let (img, orientation, _icc) =
             decode_normalized(&written, ImageFormat::Jpeg).expect("重编码原图应能解码");
         assert_eq!(
             orientation,
@@ -1641,5 +1674,31 @@ mod tests {
         assert_eq!((img.width(), img.height()), (200, 300));
 
         std::fs::remove_dir_all(&dir).expect("应能清理测试目录");
+    }
+
+    #[test]
+    fn encode_image_preserves_icc_profile_for_png() {
+        let img = DynamicImage::ImageRgb8(RgbImage::from_fn(32, 32, |x, y| {
+            Rgb([x as u8, y as u8, 200])
+        }));
+        let sample_icc: &[u8] = b"minimal-fake-icc-profile-bytes";
+        let encoded = encode_image(&img, "image/png", Some(sample_icc)).expect("PNG 重编码应成功");
+        let (_, _, icc) = decode_normalized(&encoded, ImageFormat::Png).expect("应能解码回读");
+        assert_eq!(
+            icc.as_deref(),
+            Some(sample_icc),
+            "PNG 重编码应透传 ICC profile"
+        );
+    }
+
+    #[test]
+    fn encode_image_drops_icc_profile_for_gif() {
+        let img = DynamicImage::ImageRgb8(RgbImage::from_fn(32, 32, |x, y| {
+            Rgb([x as u8, y as u8, 200])
+        }));
+        let sample_icc: &[u8] = b"minimal-fake-icc-profile-bytes";
+        let encoded = encode_image(&img, "image/gif", Some(sample_icc)).expect("GIF 重编码应成功");
+        let (_, _, icc) = decode_normalized(&encoded, ImageFormat::Gif).expect("应能解码回读");
+        assert!(icc.is_none(), "GIF 编码器不支持写回 ICC，profile 应被丢弃");
     }
 }
