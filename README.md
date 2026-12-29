@@ -37,7 +37,7 @@
 
 - 媒体库列表（关键词筛选、分页、归属文章显示）、上传（HTML 表单与 JSON API，可挂归属文章）、附件删除、附件编辑（标题 / 替代文本 / 归属文章）、静态文件访问
 - 支持 PNG / JPEG / GIF / WebP，单文件 ≤10 MB，单边像素 ≤12000；按实际内容识别 MIME；按 `YYYY/MM` 存储，同名自动加后缀
-- 大于 150px 生成 thumbnail 缩略图；写 `attachment` 记录与 `_wp_attached_file` / `_wp_attachment_image_alt` / `_wp_attachment_metadata`
+- 大于 150px 生成 thumbnail 缩略图；超 300px 生成 medium、超 1024px 生成 large（保持比例 fit、不放大原图）；写 `attachment` 记录与 `_wp_attached_file` / `_wp_attachment_image_alt` / `_wp_attachment_metadata`
 - 静态路径拒绝 `..`、绝对路径、盘符与反斜杠等路径穿越
 
 ## 暂缓边界（明确未实现）
@@ -45,7 +45,7 @@
 - 评论：后台审核列表与批准/驳回、嵌套回复、评论分页、邮件通知、pingback / trackback、评论编辑删除、密码保护文章校验
 - 文章：快速编辑、历史版本、封面媒体选择器弹窗（附件挑选与预览）、私密 / 定时 / 密码保护文章放行；回收站“恢复”（untrash）
 - 分类标签：层级树展示、默认分类删除保护、`term_group` 别名、批量编辑
-- 媒体：medium / large 多尺寸、裁剪、EXIF 旋转、非图片文档、媒体设置页；附件编辑不改文件本体、尺寸与 slug；删除附件时不清理 uploads 物理文件与文章封面引用
+- 媒体：裁剪、EXIF 旋转、非图片文档、媒体设置页；多尺寸仅生成 thumbnail/medium/large 三档且不放大原图；附件编辑不改文件本体、尺寸与 slug；删除附件时不清理 uploads 物理文件与文章封面引用
 - 用户与权限：新增 / 编辑用户、角色能力矩阵、记住我、找回密码、验证码、Secure Cookie、注册
 - 其他：页面层级与 `menu_order` 排序、静态首页分发、日期结构 / 自定义固定链接、HTML 分页链接、日期时间本地化渲染、页面后台编辑、菜单管理、多站点表、第三方插件表
 
@@ -126,7 +126,7 @@ cargo run
 cargo test
 ```
 
-仓库层、鉴权哈希、媒体存储、评论新建与计数、回收站/永久删除、slug 唯一性编号、特色封面挂接解绑、附件删除与关键词筛选、附件归属校验与列表分页、附件编辑回写 / 404 / 非法归属等单元测试共 48 项，默认在每用例独立的临时 SQLite 库上运行；`tests/` 为跨模块集成测试骨架（纯函数与模型映射），不依赖真实库。
+仓库层、鉴权哈希、媒体存储、评论新建与计数、回收站/永久删除、slug 唯一性编号、特色封面挂接解绑、附件删除与关键词筛选、附件归属校验与列表分页、附件编辑回写 / 404 / 非法归属、多尺寸派生档等单元测试共 49 项，默认在每用例独立的临时 SQLite 库上运行；`tests/` 为跨模块集成测试骨架（纯函数与模型映射），不依赖真实库。
 
 真实库 HTTP 回归脚本位于 `scripts/`，需先启动数据库容器并带真实库环境变量启动服务：
 
@@ -139,6 +139,7 @@ cargo test
 - `scripts/Invoke-MediaDeleteAcceptance.ps1`：关键词筛选命中/不命中、上传临时附件后删除，核验列表移除、postmeta 与 posts 行清除、重复删除与不存在 ID 404，验收后清理物理文件并回退基线。
 - `scripts/Invoke-MediaParentPagingAcceptance.ps1`：附件归属 `post_parent` 挂载与非法归属 400、媒体列表分页字段（total/page/per_page/total_pages），上传后总数 +1，验收后清理并回退基线。
 - `scripts/Invoke-MediaEditAcceptance.ps1`：附件编辑回写标题 / alt / 归属文章，非法归属 400、不存在附件 404、HTML 编辑页回填，验收后清理并回退基线。
+- `scripts/Invoke-MediaSizesAcceptance.ps1`：上传 1600×1000 大图，核验 thumbnail/medium/large 三档落库落盘、medium ≤300、large ≤1024 且不放大原图，验收后清理并回退基线。
 
 ## 文档索引
 

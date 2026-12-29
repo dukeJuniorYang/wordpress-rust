@@ -24,6 +24,8 @@ pub struct MediaQuery {
 
 pub const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 const THUMBNAIL_MAX: u32 = 150;
+const MEDIUM_MAX: u32 = 300;
+const LARGE_MAX: u32 = 1024;
 const MAX_IMAGE_DIMENSION: u32 = 12_000;
 const MEDIA_PER_PAGE: i64 = 10;
 const UPLOAD_URL_PREFIX: &str = "/wp-content/uploads";
@@ -35,7 +37,7 @@ struct StoredMedia {
     mime_type: &'static str,
     metadata: AttachmentMetadata,
     file_abs: PathBuf,
-    thumbnail_abs: Option<PathBuf>,
+    derived: Vec<PathBuf>,
 }
 
 struct UploadFailure {
@@ -222,6 +224,41 @@ fn save_image(img: &DynamicImage, path: &FsPath, mime: &str) -> Result<(), Strin
     result.map_err(|err| format!("生成缩略图失败：{err}"))
 }
 
+/// 按 WP 尺寸口径生成一档派生图：保持比例 fit 到 `max` 边界内，不放大原图；
+/// 原图某边未超过 `max` 时返回 `None`，不落第二档文件。
+fn build_derived_size(
+    img: &DynamicImage,
+    max: u32,
+    base: &str,
+    ext: &str,
+    mime_type: &str,
+    target_dir: &FsPath,
+) -> Result<Option<(AttachmentImageSize, PathBuf)>, String> {
+    if img.width() <= max && img.height() <= max {
+        return Ok(None);
+    }
+    let resized = img.thumbnail(max, max);
+    let width = resized.width();
+    let height = resized.height();
+    let (out_ext, out_mime) = if mime_type == "image/webp" {
+        ("jpg", "image/jpeg")
+    } else {
+        (ext, mime_type)
+    };
+    let name = format!("{base}-{width}x{height}.{out_ext}");
+    let path = target_dir.join(&name);
+    save_image(&resized, &path, out_mime)?;
+    Ok(Some((
+        AttachmentImageSize {
+            file: name,
+            width,
+            height,
+            mime_type: out_mime.to_string(),
+        },
+        path,
+    )))
+}
+
 async fn store_media(
     upload_dir: &FsPath,
     original_filename: &str,
@@ -278,32 +315,26 @@ async fn store_media(
     }
 
     let mut sizes = BTreeMap::new();
-    let mut thumbnail_abs = None;
-    if width > THUMBNAIL_MAX || height > THUMBNAIL_MAX {
-        let resized = img.thumbnail(THUMBNAIL_MAX, THUMBNAIL_MAX);
-        let thumb_width = resized.width();
-        let thumb_height = resized.height();
-        let (thumb_ext, thumb_mime) = if mime_type == "image/webp" {
-            ("jpg", "image/jpeg")
-        } else {
-            (ext, mime_type)
-        };
-        let thumb_name = format!("{base}-{thumb_width}x{thumb_height}.{thumb_ext}");
-        let thumb_path = target_dir.join(&thumb_name);
-        if let Err(err) = save_image(&resized, &thumb_path, thumb_mime) {
-            let _ = tokio::fs::remove_file(&file_abs).await;
-            return Err(err);
+    let mut derived = Vec::new();
+    for (label, max) in [
+        ("thumbnail", THUMBNAIL_MAX),
+        ("medium", MEDIUM_MAX),
+        ("large", LARGE_MAX),
+    ] {
+        match build_derived_size(&img, max, &base, ext, mime_type, &target_dir) {
+            Ok(Some((size, path))) => {
+                sizes.insert(label.to_string(), size);
+                derived.push(path);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                for prior in &derived {
+                    let _ = tokio::fs::remove_file(prior).await;
+                }
+                let _ = tokio::fs::remove_file(&file_abs).await;
+                return Err(err);
+            }
         }
-        sizes.insert(
-            "thumbnail".to_string(),
-            AttachmentImageSize {
-                file: thumb_name,
-                width: thumb_width,
-                height: thumb_height,
-                mime_type: thumb_mime.to_string(),
-            },
-        );
-        thumbnail_abs = Some(thumb_path);
     }
 
     let metadata = AttachmentMetadata {
@@ -320,7 +351,7 @@ async fn store_media(
         mime_type,
         metadata,
         file_abs,
-        thumbnail_abs,
+        derived,
     })
 }
 
@@ -418,8 +449,8 @@ async fn process_upload(
         }
         Err(err) => {
             let _ = tokio::fs::remove_file(&stored.file_abs).await;
-            if let Some(thumbnail_abs) = &stored.thumbnail_abs {
-                let _ = tokio::fs::remove_file(thumbnail_abs).await;
+            for derived in &stored.derived {
+                let _ = tokio::fs::remove_file(derived).await;
             }
             eprintln!("保存附件记录失败：{err:#}");
             match err {
@@ -960,14 +991,59 @@ mod tests {
             .expect("应生成 thumbnail 尺寸");
         assert_eq!((thumb.width, thumb.height), (150, 100));
         assert_eq!(thumb.file, "my-photo-150x100.png");
-        let thumb_path = stored.thumbnail_abs.as_ref().expect("应生成缩略图文件");
+        let thumb_path = stored.derived.first().expect("应生成派生尺寸文件");
         assert!(thumb_path.exists());
+        assert!(
+            !stored.metadata.sizes.contains_key("medium"),
+            "300 宽原图不放大，不生成 medium"
+        );
+        assert!(
+            !stored.metadata.sizes.contains_key("large"),
+            "300 宽原图不放大，不生成 large"
+        );
 
         let second = store_media(&dir, "My Photo.png", &bytes)
             .await
             .expect("重复文件名应自动追加后缀");
         assert_eq!(second.base, "my-photo-2");
         assert!(second.file_abs.exists());
+
+        std::fs::remove_dir_all(&dir).expect("应能清理测试目录");
+    }
+
+    #[tokio::test]
+    async fn store_media_generates_medium_and_large_for_large_original() {
+        let dir = test_upload_dir("large");
+        let bytes = png_bytes(1600, 1000);
+        let stored = store_media(&dir, "Big Photo.png", &bytes)
+            .await
+            .expect("大图存储失败");
+
+        let thumbnail = stored
+            .metadata
+            .sizes
+            .get("thumbnail")
+            .expect("应生成 thumbnail");
+        let medium = stored
+            .metadata
+            .sizes
+            .get("medium")
+            .expect("应生成 medium 档");
+        let large = stored.metadata.sizes.get("large").expect("应生成 large 档");
+
+        assert_eq!((thumbnail.width, thumbnail.height), (150, 94));
+        assert!(medium.width <= MEDIUM_MAX && medium.height <= MEDIUM_MAX);
+        assert!(medium.width < 1600, "medium 应小于原图");
+        assert!(large.width <= LARGE_MAX && large.height <= LARGE_MAX);
+        assert!(large.width < 1600, "large 应小于原图");
+        assert_eq!(
+            stored.derived.len(),
+            3,
+            "thumbnail/medium/large 三个派生文件"
+        );
+        for derived in &stored.derived {
+            assert!(derived.exists());
+        }
 
         std::fs::remove_dir_all(&dir).expect("应能清理测试目录");
     }
