@@ -4,8 +4,9 @@ use axum::{
     http::{StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
-use image::{DynamicImage, ImageFormat};
+use image::{DynamicImage, ImageDecoder, ImageFormat};
 use std::collections::{BTreeMap, HashMap};
+use std::io::Cursor;
 use std::path::{Path as FsPath, PathBuf};
 
 use crate::error::RepoError;
@@ -174,6 +175,22 @@ fn detect_image_type(bytes: &[u8]) -> Result<(ImageFormat, &'static str, &'stati
         Ok(_) => Err("仅支持 PNG、JPEG、GIF、WebP 图片".to_string()),
         Err(_) => Err("无法识别的图片格式，仅支持 PNG、JPEG、GIF、WebP".to_string()),
     }
+}
+
+/// 解码图片并按 EXIF 方向在内存中转正；派生档与元数据宽高基于转正后的图。
+/// 原始上传字节仍原样落盘，本函数不重编码原图、也不清除其中的方向标记。
+fn decode_normalized(bytes: &[u8], format: ImageFormat) -> Result<DynamicImage, String> {
+    let reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|err| format!("图片解码失败：{err}"))?;
+    let orientation = decoder
+        .orientation()
+        .map_err(|err| format!("读取图片方向失败：{err}"))?;
+    let mut img =
+        DynamicImage::from_decoder(decoder).map_err(|err| format!("图片解码失败：{err}"))?;
+    img.apply_orientation(orientation);
+    Ok(img)
 }
 
 fn sanitize_stem(input: &str) -> String {
@@ -387,8 +404,7 @@ async fn store_image(
     bytes: &[u8],
 ) -> Result<StoredMedia, String> {
     let (format, mime_type, ext) = detect_image_type(bytes)?;
-    let img = image::load_from_memory_with_format(bytes, format)
-        .map_err(|err| format!("图片解码失败：{err}"))?;
+    let img = decode_normalized(bytes, format)?;
     let width = img.width();
     let height = img.height();
     if width == 0 || height == 0 {
@@ -1500,5 +1516,19 @@ mod tests {
 
         let img_html = render_media_page(&[image], None, None, 1, 1);
         assert!(img_html.contains("<img"), "图片附件应保留 img 预览");
+    }
+
+    #[test]
+    fn decode_normalized_keeps_dimensions_without_exif_orientation() {
+        let bytes = png_bytes(300, 200);
+        let img = decode_normalized(&bytes, ImageFormat::Png).expect("PNG 应能解码");
+        assert_eq!((img.width(), img.height()), (300, 200));
+    }
+
+    #[test]
+    fn decode_normalized_rejects_undecodable_bytes() {
+        let err =
+            decode_normalized(b"not an image", ImageFormat::Png).expect_err("损坏字节应解码失败");
+        assert!(err.contains("图片解码失败") || err.contains("读取图片方向失败"));
     }
 }
