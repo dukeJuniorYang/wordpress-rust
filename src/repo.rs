@@ -9,8 +9,8 @@ use crate::config::AppConfig;
 use crate::error::{RepoError, RepoResult};
 use crate::models::{
     AdminCredential, AttachmentRecord, AttachmentSummary, AttachmentUpdateRequest,
-    AttachmentWriteRequest, Author, CommentRow, CommentWriteRequest, PostRow, PostWriteRequest,
-    SettingsWriteRequest, SiteOptions, TermSummary, TermWriteRequest,
+    AttachmentWriteRequest, Author, CommentRow, CommentSummary, CommentWriteRequest, PostRow,
+    PostWriteRequest, SettingsWriteRequest, SiteOptions, TermSummary, TermWriteRequest,
 };
 use crate::seed::load_seed;
 
@@ -18,6 +18,15 @@ use crate::seed::load_seed;
 fn capabilities_meta_key(usermeta_table: &str) -> String {
     let prefix = usermeta_table.strip_suffix("usermeta").unwrap_or("wp_");
     format!("{prefix}capabilities")
+}
+
+/// 后台评论状态过滤子句；`approved` 仅接受 "1"/"0"，其余取值视为不过滤。
+fn comment_approved_clause(approved: Option<&str>) -> &'static str {
+    match approved {
+        Some("1") => "AND c.comment_approved = '1'",
+        Some("0") => "AND c.comment_approved = '0'",
+        _ => "",
+    }
 }
 
 /// 判断 SQLx 错误是否为「数据表不存在」；样例库可能尚未建 usermeta，按缺角色元数据回退。
@@ -319,6 +328,15 @@ pub trait Repo: Send + Sync {
         limit: i64,
     ) -> RepoResult<Vec<CommentRow>>;
     async fn create_comment(&self, request: &CommentWriteRequest) -> RepoResult<i64>;
+    /// 后台评论列表；`approved` 为 Some("1") 已审、Some("0") 待审，None 不过滤状态；`limit`/`offset` 分页。
+    async fn list_admin_comments(
+        &self,
+        approved: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> RepoResult<Vec<CommentSummary>>;
+    /// 后台评论计数，过滤口径与 [`Self::list_admin_comments`] 一致。
+    async fn count_admin_comments(&self, approved: Option<&str>) -> RepoResult<i64>;
     async fn attachment_by_id(&self, attachment_id: i64) -> RepoResult<Option<AttachmentSummary>>;
     async fn thumbnail_for_post(&self, post_id: i64) -> RepoResult<Option<AttachmentSummary>>;
     /// 媒体列表；`query` 为 Some 时按标题、slug、文件名做模糊匹配，`limit`/`offset` 分页。
@@ -1681,6 +1699,55 @@ impl Repo for MysqlRepo {
         Ok(comment_id)
     }
 
+    async fn list_admin_comments(
+        &self,
+        approved: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> RepoResult<Vec<CommentSummary>> {
+        let approved_clause = comment_approved_clause(approved);
+        let rows = sqlx::query_as::<_, CommentSummary>(&format!(
+            r#"
+            SELECT CAST(c.comment_ID AS SIGNED) AS id, CAST(c.comment_post_ID AS SIGNED) AS post_id,
+                   COALESCE(p.post_title, '') AS post_title, c.comment_author AS author,
+                   CAST(c.comment_date AS CHAR) AS date, c.comment_content AS content,
+                   c.comment_approved AS approved, c.comment_type AS comment_type
+            FROM {comments} c
+            LEFT JOIN {posts} p ON p.ID = c.comment_post_ID
+            WHERE c.comment_type = 'comment'
+            {approved}
+            ORDER BY c.comment_date DESC, c.comment_ID DESC
+            LIMIT ? OFFSET ?
+            "#,
+            comments = self.comments,
+            posts = self.posts,
+            approved = approved_clause,
+        ))
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    async fn count_admin_comments(&self, approved: Option<&str>) -> RepoResult<i64> {
+        let approved_clause = comment_approved_clause(approved);
+        let row = sqlx::query(&format!(
+            r#"
+            SELECT COUNT(*) AS total
+            FROM {comments} c
+            WHERE c.comment_type = 'comment'
+            {approved}
+            "#,
+            comments = self.comments,
+            approved = approved_clause,
+        ))
+        .fetch_one(&self.pool)
+        .await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total)
+    }
+
     async fn attachment_by_id(&self, attachment_id: i64) -> RepoResult<Option<AttachmentSummary>> {
         let row = sqlx::query(&format!(
             r#"
@@ -2983,6 +3050,55 @@ impl Repo for SqliteRepo {
 
         tx.commit().await?;
         Ok(comment_id)
+    }
+
+    async fn list_admin_comments(
+        &self,
+        approved: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> RepoResult<Vec<CommentSummary>> {
+        let approved_clause = comment_approved_clause(approved);
+        let rows = sqlx::query_as::<_, CommentSummary>(&format!(
+            r#"
+            SELECT CAST(c.comment_ID AS SIGNED) AS id, CAST(c.comment_post_ID AS SIGNED) AS post_id,
+                   COALESCE(p.post_title, '') AS post_title, c.comment_author AS author,
+                   CAST(c.comment_date AS CHAR) AS date, c.comment_content AS content,
+                   c.comment_approved AS approved, c.comment_type AS comment_type
+            FROM {comments} c
+            LEFT JOIN {posts} p ON p.ID = c.comment_post_ID
+            WHERE c.comment_type = 'comment'
+            {approved}
+            ORDER BY c.comment_date DESC, c.comment_ID DESC
+            LIMIT ? OFFSET ?
+            "#,
+            comments = self.comments,
+            posts = self.posts,
+            approved = approved_clause,
+        ))
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    async fn count_admin_comments(&self, approved: Option<&str>) -> RepoResult<i64> {
+        let approved_clause = comment_approved_clause(approved);
+        let row = sqlx::query(&format!(
+            r#"
+            SELECT COUNT(*) AS total
+            FROM {comments} c
+            WHERE c.comment_type = 'comment'
+            {approved}
+            "#,
+            comments = self.comments,
+            approved = approved_clause,
+        ))
+        .fetch_one(&self.pool)
+        .await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total)
     }
 
     async fn list_attachments(

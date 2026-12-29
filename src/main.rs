@@ -15,8 +15,9 @@ use axum::{
 };
 use config::{AppConfig, DatabaseBackend};
 use models::{
-    AttachmentRecord, AttachmentSummary, CommentWriteRequest, PostDetail, PostListItem, PostRow,
-    PostWriteRequest, SettingsWriteRequest, SiteOptions, TermSummary, TermWriteRequest,
+    AttachmentRecord, AttachmentSummary, CommentSummary, CommentWriteRequest, PostDetail,
+    PostListItem, PostRow, PostWriteRequest, SettingsWriteRequest, SiteOptions, TermSummary,
+    TermWriteRequest,
 };
 use repo::{MysqlRepo, Repo, SqliteRepo};
 use std::collections::HashMap;
@@ -72,6 +73,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/admin/settings", get(admin_settings_page))
         .route("/admin/api/settings", get(api_admin_settings_get))
         .route("/admin/api/settings", post(api_admin_settings_save))
+        .route("/admin/comments", get(admin_comment_list_page))
+        .route("/admin/api/comments", get(api_admin_comment_list))
         .route("/admin/media", get(media::admin_media_page))
         .route(
             "/admin/media/upload",
@@ -162,6 +165,34 @@ struct CoverPickerState {
     total_pages: i64,
 }
 
+/// 后台评论列表筛选与分页参数：`status` 为 all/approved/pending。
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+struct CommentQuery {
+    status: Option<String>,
+    page: Option<i64>,
+}
+
+/// 后台评论列表每页条数。
+const COMMENT_PER_PAGE: i64 = 10;
+
+/// 把前端状态参数归一为 repo 过滤口径：approved→已审、pending→待审、其余→不过滤。
+fn comment_approved_filter(status: Option<&str>) -> Option<&str> {
+    match status.map(str::trim) {
+        Some("approved") => Some("1"),
+        Some("pending") => Some("0"),
+        _ => None,
+    }
+}
+
+/// 后台评论状态标签与徽标样式。
+fn comment_status_badge(approved: &str) -> String {
+    if approved == "1" {
+        r#"<span class="badge badge-approved">已审</span>"#.to_string()
+    } else {
+        r#"<span class="badge badge-pending">待审</span>"#.to_string()
+    }
+}
+
 async fn api_admin_post_list(
     State(state): State<AppState>,
     Query(query): Query<AdminPostQuery>,
@@ -201,6 +232,110 @@ async fn admin_post_list_page(
         ))
         .into_response(),
         Err(err) => repo_error_response(err),
+    }
+}
+
+async fn admin_comment_list_page(
+    State(state): State<AppState>,
+    Query(query): Query<CommentQuery>,
+) -> Response {
+    let status = query.status.clone();
+    let approved = comment_approved_filter(status.as_deref());
+    let page = query.page.unwrap_or(1).max(1);
+    let offset = (page - 1) * COMMENT_PER_PAGE;
+    let total = match state.repo.count_admin_comments(approved).await {
+        Ok(total) => total,
+        Err(err) => {
+            error!(error = %err, "读取评论总数失败");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html(render_admin_comment_list(
+                    &[],
+                    None,
+                    status.as_deref(),
+                    page,
+                    1,
+                )),
+            )
+                .into_response();
+        }
+    };
+    match state
+        .repo
+        .list_admin_comments(approved, COMMENT_PER_PAGE, offset)
+        .await
+    {
+        Ok(records) => {
+            let total_pages = (total + COMMENT_PER_PAGE - 1) / COMMENT_PER_PAGE.max(1);
+            Html(render_admin_comment_list(
+                &records,
+                None,
+                status.as_deref(),
+                page,
+                total_pages,
+            ))
+            .into_response()
+        }
+        Err(err) => {
+            error!(error = %err, "读取评论列表失败");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html(render_admin_comment_list(
+                    &[],
+                    None,
+                    status.as_deref(),
+                    page,
+                    1,
+                )),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn api_admin_comment_list(
+    State(state): State<AppState>,
+    Query(query): Query<CommentQuery>,
+) -> Response {
+    let approved = comment_approved_filter(query.status.as_deref());
+    let page = query.page.unwrap_or(1).max(1);
+    let offset = (page - 1) * COMMENT_PER_PAGE;
+    let total = match state.repo.count_admin_comments(approved).await {
+        Ok(total) => total,
+        Err(err) => {
+            error!(error = %err, "读取评论列表总数失败");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "服务器读取评论数据失败" })),
+            )
+                .into_response();
+        }
+    };
+    match state
+        .repo
+        .list_admin_comments(approved, COMMENT_PER_PAGE, offset)
+        .await
+    {
+        Ok(records) => {
+            let total_pages = (total + COMMENT_PER_PAGE - 1) / COMMENT_PER_PAGE.max(1);
+            Json(serde_json::json!({
+                "count": records.len(),
+                "total": total,
+                "page": page,
+                "per_page": COMMENT_PER_PAGE,
+                "total_pages": total_pages,
+                "items": records,
+            }))
+            .into_response()
+        }
+        Err(err) => {
+            error!(error = %err, "读取评论列表失败");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "服务器读取评论数据失败" })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1278,6 +1413,126 @@ fn render_admin_post_list(post_type: &str, status: Option<&str>, posts: &[PostRo
     )
 }
 
+/// 后台评论列表分页导航；保留当前状态筛选。
+fn comment_pagination_links(
+    base: &str,
+    page: i64,
+    total_pages: i64,
+    status: Option<&str>,
+) -> String {
+    if total_pages <= 1 {
+        return String::new();
+    }
+    let status_part = match status.map(str::trim) {
+        Some(s) if !s.is_empty() => format!("&status={}", util::url_encode(s)),
+        _ => String::new(),
+    };
+    let mut links = Vec::new();
+    if page > 1 {
+        links.push(format!(
+            r#"<a href="{base}?page={prev}{status}">上一页</a>"#,
+            base = html_escape(base),
+            prev = page - 1,
+            status = status_part
+        ));
+    }
+    if page < total_pages {
+        links.push(format!(
+            r#"<a href="{base}?page={next}{status}">下一页</a>"#,
+            base = html_escape(base),
+            next = page + 1,
+            status = status_part
+        ));
+    }
+    if links.is_empty() {
+        String::new()
+    } else {
+        format!("<nav class=\"pagination\">{}</nav>", links.join(" "))
+    }
+}
+
+fn render_admin_comment_list(
+    records: &[CommentSummary],
+    _error: Option<&str>,
+    status: Option<&str>,
+    page: i64,
+    total_pages: i64,
+) -> String {
+    let current = status.map(str::trim).unwrap_or("all");
+    let opt = |opt: &str| if current == opt { "selected" } else { "" };
+    let rows: Vec<String> = records
+        .iter()
+        .map(|c| {
+            let post_link = if c.post_id > 0 {
+                let label = if c.post_title.is_empty() {
+                    format!("文章 {}", c.post_id)
+                } else {
+                    c.post_title.clone()
+                };
+                format!(
+                    r#"<a href="/admin/posts/{pid}/edit">{label}</a>"#,
+                    pid = c.post_id,
+                    label = html_escape(&label)
+                )
+            } else {
+                "—".to_string()
+            };
+            let badge = comment_status_badge(&c.approved);
+            format!(
+                r#"<tr>
+<td>{id}</td>
+<td>{post}</td>
+<td>{author}</td>
+<td>{date}</td>
+<td>{content}</td>
+<td>{badge}</td>
+</tr>"#,
+                id = c.id,
+                post = post_link,
+                author = html_escape(&c.author),
+                date = html_escape(&c.date),
+                content = html_escape(&c.content),
+                badge = badge,
+            )
+        })
+        .collect();
+    let rows_html = if rows.is_empty() {
+        "<tr><td colspan=\"6\">暂无评论。</td></tr>".to_string()
+    } else {
+        rows.join("\n")
+    };
+    let pagination = comment_pagination_links("/admin/comments", page, total_pages, status);
+
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>后台评论列表</title>
+<style>body{{max-width:1100px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #eee;padding:10px;text-align:left;vertical-align:top}}.badge{{display:inline-block;padding:2px 8px;border-radius:6px;font-size:12px}}.badge-approved{{background:#e6f4ea;color:#1a7f37}}.badge-pending{{background:#fef3e2;color:#b45309}}form.filter{{margin:0 0 16px}}.pagination{{margin-top:16px}}</style>
+<body>
+<h1>后台评论列表</h1>
+<form class="filter" method="get" action="/admin/comments">
+  <label>状态
+    <select name="status">
+      <option value="all" {sel_all}>全部</option>
+      <option value="approved" {sel_approved}>已审</option>
+      <option value="pending" {sel_pending}>待审</option>
+    </select>
+  </label>
+  <button type="submit">筛选</button>
+</form>
+<table>
+<thead><tr><th>ID</th><th>文章</th><th>作者</th><th>日期</th><th>内容</th><th>状态</th></tr></thead>
+<tbody>{rows_html}</tbody>
+</table>
+{pagination}
+<p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/comments">评论</a> · <a href="/admin/media">媒体</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
+</body></html>"#,
+        sel_all = opt("all"),
+        sel_approved = opt("approved"),
+        sel_pending = opt("pending"),
+        rows_html = rows_html,
+        pagination = pagination,
+    )
+}
+
 /// 封面挑选器中可挂接的图片附件（仅用于后台编辑页渲染）。
 struct CoverCandidate {
     id: i64,
@@ -1654,5 +1909,51 @@ mod tests {
         assert!(html.contains("name=\"q\""));
         assert!(html.contains("value=\"旅行\""));
         assert!(html.contains("清除筛选"));
+    }
+
+    #[test]
+    fn comment_pagination_links_keep_status_and_page() {
+        let html = comment_pagination_links("/admin/comments", 2, 4, Some("pending"));
+        assert!(html.contains("上一页"));
+        assert!(html.contains("下一页"));
+        assert!(html.contains("?page=1&status=pending"));
+        assert!(html.contains("?page=3&status=pending"));
+    }
+
+    #[test]
+    fn comment_pagination_links_empty_on_single_page() {
+        assert_eq!(comment_pagination_links("/admin/comments", 1, 1, None), "");
+    }
+
+    #[test]
+    fn comment_list_renders_badges_and_post_title() {
+        let records = vec![
+            CommentSummary {
+                id: 1,
+                post_id: 1,
+                post_title: "示例文章".to_string(),
+                author: "读者甲".to_string(),
+                date: "2026-01-01 10:00:00".to_string(),
+                content: "第一条留言".to_string(),
+                approved: "1".to_string(),
+                comment_type: "comment".to_string(),
+            },
+            CommentSummary {
+                id: 2,
+                post_id: 1,
+                post_title: "示例文章".to_string(),
+                author: "读者乙".to_string(),
+                date: "2026-01-02 10:00:00".to_string(),
+                content: "第二条留言".to_string(),
+                approved: "0".to_string(),
+                comment_type: "comment".to_string(),
+            },
+        ];
+        let html = render_admin_comment_list(&records, None, Some("all"), 1, 1);
+        assert!(html.contains("已审"));
+        assert!(html.contains("待审"));
+        assert!(html.contains("示例文章"));
+        assert!(html.contains("读者甲"));
+        assert!(html.contains("第一条留言"));
     }
 }

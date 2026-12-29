@@ -154,6 +154,80 @@ async fn created_comment_appears_in_approved_list_and_updates_count() {
 }
 
 #[tokio::test]
+async fn admin_comment_list_filters_by_status_and_joins_post_title() {
+    let repo = sqlite_repo().await;
+
+    let total_all = repo
+        .count_admin_comments(None)
+        .await
+        .expect("评论总数读取失败");
+    let total_approved = repo
+        .count_admin_comments(Some("1"))
+        .await
+        .expect("已审计数失败");
+    let total_pending = repo
+        .count_admin_comments(Some("0"))
+        .await
+        .expect("待审计数失败");
+    assert_eq!(
+        total_approved + total_pending,
+        total_all,
+        "已审+待审应等于全部评论"
+    );
+    assert!(total_all > 0, "样例库应存在评论");
+
+    let all = repo
+        .list_admin_comments(None, 100, 0)
+        .await
+        .expect("后台评论列表读取失败");
+    assert_eq!(all.len() as i64, total_all);
+    assert!(
+        all.iter().any(|c| c.approved == "0"),
+        "待审评论应出现在后台全部列表"
+    );
+    assert!(
+        all.iter().all(|c| !c.post_title.is_empty()),
+        "列表应带出所属文章标题"
+    );
+
+    let approved = repo
+        .list_admin_comments(Some("1"), 100, 0)
+        .await
+        .expect("已审列表读取失败");
+    assert_eq!(approved.len() as i64, total_approved);
+    assert!(approved.iter().all(|c| c.approved == "1"));
+
+    let pending = repo
+        .list_admin_comments(Some("0"), 100, 0)
+        .await
+        .expect("待审列表读取失败");
+    assert_eq!(pending.len() as i64, total_pending);
+    assert!(pending.iter().all(|c| c.approved == "0"));
+}
+
+#[tokio::test]
+async fn admin_comment_list_paginates_by_limit_and_offset() {
+    let repo = sqlite_repo().await;
+    let total = repo
+        .count_admin_comments(None)
+        .await
+        .expect("评论总数读取失败");
+    assert!(total >= 2, "分页断言需要至少两条评论");
+
+    let first = repo
+        .list_admin_comments(None, 1, 0)
+        .await
+        .expect("第一页读取失败");
+    assert_eq!(first.len(), 1);
+    let second = repo
+        .list_admin_comments(None, 1, 1)
+        .await
+        .expect("第二页读取失败");
+    assert_eq!(second.len(), (total - 1).min(1) as usize);
+    assert_ne!(first[0].id, second[0].id, "分页条目不应重复");
+}
+
+#[tokio::test]
 async fn attachment_can_be_created_and_listed_with_metadata() {
     let repo = sqlite_repo().await;
     let before = repo

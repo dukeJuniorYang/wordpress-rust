@@ -249,6 +249,19 @@ pub struct CommentRow {
     pub comment_type: String,
 }
 
+/// 后台评论列表摘要：额外带上所属文章标题，供后台列表展示。
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct CommentSummary {
+    pub id: i64,
+    pub post_id: i64,
+    pub post_title: String,
+    pub author: String,
+    pub date: String,
+    pub content: String,
+    pub approved: String,
+    pub comment_type: String,
+}
+
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
 pub struct PostRow {
     pub id: i64,
