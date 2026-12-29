@@ -8,10 +8,11 @@ use std::path::PathBuf;
 use crate::config::AppConfig;
 use crate::error::{RepoError, RepoResult};
 use crate::models::{
-    AdminCredential, AttachmentRecord, AttachmentSummary, AttachmentUpdateRequest,
-    AttachmentWriteRequest, Author, CommentRow, CommentSummary, CommentWriteRequest, PostRow,
-    PostWriteRequest, SettingsWriteRequest, SiteOptions, TermSummary, TermWriteRequest,
-    resolve_author_display,
+    AdminCredential, AdminUserUpdate, AdminUserView, AttachmentRecord, AttachmentSummary,
+    AttachmentUpdateRequest, AttachmentWriteRequest, Author, CommentRow, CommentSummary,
+    CommentWriteRequest, NewAdminUser, PostRow, PostWriteRequest, SettingsWriteRequest,
+    SiteOptions, TermSummary, TermWriteRequest, resolve_author_display, serialize_capabilities,
+    wp_capability_roles,
 };
 use crate::seed::load_seed;
 
@@ -256,6 +257,14 @@ pub trait Repo: Send + Sync {
     /// 读取用户昵称 / 名 / 姓元数据；usermeta 缺表时返回空映射，供显示名回退链使用。
     async fn author_display_meta(&self, user_id: i64) -> RepoResult<HashMap<String, String>>;
     async fn update_user_password_hash(&self, user_id: i64, password_hash: &str) -> RepoResult<()>;
+    /// 后台用户列表（只读视图，不含密码哈希）；角色取自 `wp_capabilities` 元键。
+    async fn list_admin_users(&self) -> RepoResult<Vec<AdminUserView>>;
+    /// 判定登录名是否已被占用（新建时查重）。
+    async fn admin_user_login_taken(&self, login: &str) -> RepoResult<bool>;
+    /// 新建后台用户并落库能力 / 昵称元数据，返回新用户 ID。
+    async fn create_admin_user(&self, input: &NewAdminUser) -> RepoResult<i64>;
+    /// 更新后台用户资料 / 角色 / 可选密码；用户不存在返回 `Ok(false)`。
+    async fn update_admin_user(&self, id: i64, input: &AdminUserUpdate) -> RepoResult<bool>;
     async fn list_posts_by_author(
         &self,
         author_id: i64,
@@ -1152,6 +1161,149 @@ impl Repo for MysqlRepo {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn list_admin_users(&self) -> RepoResult<Vec<AdminUserView>> {
+        let rows = sqlx::query(&format!(
+            "SELECT CAST(ID AS SIGNED) AS id, user_login, user_email, display_name, user_nicename FROM {users} ORDER BY ID ASC",
+            users = self.users,
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut users = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: i64 = row.try_get("id")?;
+            let roles = match self.user_capabilities_meta(id).await? {
+                Some(meta) => wp_capability_roles(&meta),
+                None => Vec::new(),
+            };
+            users.push(AdminUserView {
+                id,
+                user_login: row.try_get("user_login")?,
+                user_email: row.try_get("user_email")?,
+                display_name: row.try_get("display_name")?,
+                user_nicename: row.try_get("user_nicename")?,
+                roles,
+            });
+        }
+        Ok(users)
+    }
+
+    async fn admin_user_login_taken(&self, login: &str) -> RepoResult<bool> {
+        let row = sqlx::query(&format!(
+            "SELECT COUNT(*) AS total FROM {users} WHERE user_login = ?",
+            users = self.users,
+        ))
+        .bind(login)
+        .fetch_one(&self.pool)
+        .await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total > 0)
+    }
+
+    async fn create_admin_user(&self, input: &NewAdminUser) -> RepoResult<i64> {
+        if self.admin_user_login_taken(&input.user_login).await? {
+            return Err(RepoError::InvalidInput("登录名已存在".to_string()));
+        }
+        let now = chrono_now_string();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&format!(
+            r#"
+            INSERT INTO {users} (ID, user_login, user_pass, user_nicename, user_email, user_url, user_registered, display_name)
+            VALUES (NULL, ?, ?, ?, ?, '', ?, ?)
+            "#,
+            users = self.users,
+        ))
+        .bind(&input.user_login)
+        .bind(&input.password_hash)
+        .bind(&input.user_login)
+        .bind(&input.user_email)
+        .bind(&now)
+        .bind(&input.display_name)
+        .execute(&mut *tx)
+        .await?;
+
+        let id_row = sqlx::query("SELECT CAST(LAST_INSERT_ID() AS SIGNED) AS id")
+            .fetch_one(&mut *tx)
+            .await?;
+        let user_id: i64 = id_row.try_get("id")?;
+
+        let capabilities = serialize_capabilities(&input.roles);
+        sqlx::query(&format!(
+            "INSERT INTO {usermeta} (user_id, meta_key, meta_value) VALUES (?, ?, ?)",
+            usermeta = self.usermeta,
+        ))
+        .bind(user_id)
+        .bind(capabilities_meta_key(&self.usermeta))
+        .bind(&capabilities)
+        .execute(&mut *tx)
+        .await?;
+
+        if !input.display_name.is_empty() {
+            sqlx::query(&format!(
+                "INSERT INTO {usermeta} (user_id, meta_key, meta_value) VALUES (?, 'nickname', ?)",
+                usermeta = self.usermeta,
+            ))
+            .bind(user_id)
+            .bind(&input.display_name)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(user_id)
+    }
+
+    async fn update_admin_user(&self, id: i64, input: &AdminUserUpdate) -> RepoResult<bool> {
+        let exists = sqlx::query(&format!(
+            "SELECT ID FROM {users} WHERE ID = ?",
+            users = self.users
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+
+        sqlx::query(&format!(
+            "UPDATE {users} SET display_name = ?, user_email = ? WHERE ID = ?",
+            users = self.users,
+        ))
+        .bind(&input.display_name)
+        .bind(&input.user_email)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+
+        if let Some(roles) = &input.roles {
+            let serialized = serialize_capabilities(roles);
+            let updated = sqlx::query(&format!(
+                "UPDATE {usermeta} SET meta_value = ? WHERE user_id = ? AND meta_key = ?",
+                usermeta = self.usermeta,
+            ))
+            .bind(&serialized)
+            .bind(id)
+            .bind(capabilities_meta_key(&self.usermeta))
+            .execute(&self.pool)
+            .await?;
+            if updated.rows_affected() == 0 {
+                sqlx::query(&format!(
+                    "INSERT INTO {usermeta} (user_id, meta_key, meta_value) VALUES (?, ?, ?)",
+                    usermeta = self.usermeta,
+                ))
+                .bind(id)
+                .bind(capabilities_meta_key(&self.usermeta))
+                .bind(&serialized)
+                .execute(&self.pool)
+                .await?;
+            }
+        }
+
+        if let Some(hash) = &input.password_hash {
+            self.update_user_password_hash(id, hash).await?;
+        }
+        Ok(true)
     }
 
     async fn list_posts_by_author(
@@ -2679,6 +2831,149 @@ impl Repo for SqliteRepo {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn list_admin_users(&self) -> RepoResult<Vec<AdminUserView>> {
+        let rows = sqlx::query(&format!(
+            "SELECT CAST(ID AS SIGNED) AS id, user_login, user_email, display_name, user_nicename FROM {users} ORDER BY ID ASC",
+            users = self.users,
+        ))
+        .fetch_all(&self.pool)
+        .await?;
+        let mut users = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: i64 = row.try_get("id")?;
+            let roles = match self.user_capabilities_meta(id).await? {
+                Some(meta) => wp_capability_roles(&meta),
+                None => Vec::new(),
+            };
+            users.push(AdminUserView {
+                id,
+                user_login: row.try_get("user_login")?,
+                user_email: row.try_get("user_email")?,
+                display_name: row.try_get("display_name")?,
+                user_nicename: row.try_get("user_nicename")?,
+                roles,
+            });
+        }
+        Ok(users)
+    }
+
+    async fn admin_user_login_taken(&self, login: &str) -> RepoResult<bool> {
+        let row = sqlx::query(&format!(
+            "SELECT COUNT(*) AS total FROM {users} WHERE user_login = ?",
+            users = self.users,
+        ))
+        .bind(login)
+        .fetch_one(&self.pool)
+        .await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total > 0)
+    }
+
+    async fn create_admin_user(&self, input: &NewAdminUser) -> RepoResult<i64> {
+        if self.admin_user_login_taken(&input.user_login).await? {
+            return Err(RepoError::InvalidInput("登录名已存在".to_string()));
+        }
+        let now = chrono_now_string();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&format!(
+            r#"
+            INSERT INTO {users} (user_login, user_pass, user_nicename, user_email, user_url, user_registered, display_name)
+            VALUES (?, ?, ?, ?, '', ?, ?)
+            "#,
+            users = self.users,
+        ))
+        .bind(&input.user_login)
+        .bind(&input.password_hash)
+        .bind(&input.user_login)
+        .bind(&input.user_email)
+        .bind(&now)
+        .bind(&input.display_name)
+        .execute(&mut *tx)
+        .await?;
+
+        let id_row = sqlx::query("SELECT last_insert_rowid() AS id")
+            .fetch_one(&mut *tx)
+            .await?;
+        let user_id: i64 = id_row.try_get("id")?;
+
+        let capabilities = serialize_capabilities(&input.roles);
+        sqlx::query(&format!(
+            "INSERT INTO {usermeta} (user_id, meta_key, meta_value) VALUES (?, ?, ?)",
+            usermeta = self.usermeta,
+        ))
+        .bind(user_id)
+        .bind(capabilities_meta_key(&self.usermeta))
+        .bind(&capabilities)
+        .execute(&mut *tx)
+        .await?;
+
+        if !input.display_name.is_empty() {
+            sqlx::query(&format!(
+                "INSERT INTO {usermeta} (user_id, meta_key, meta_value) VALUES (?, 'nickname', ?)",
+                usermeta = self.usermeta,
+            ))
+            .bind(user_id)
+            .bind(&input.display_name)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(user_id)
+    }
+
+    async fn update_admin_user(&self, id: i64, input: &AdminUserUpdate) -> RepoResult<bool> {
+        let exists = sqlx::query(&format!(
+            "SELECT ID FROM {users} WHERE ID = ?",
+            users = self.users
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if exists.is_none() {
+            return Ok(false);
+        }
+
+        sqlx::query(&format!(
+            "UPDATE {users} SET display_name = ?, user_email = ? WHERE ID = ?",
+            users = self.users,
+        ))
+        .bind(&input.display_name)
+        .bind(&input.user_email)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+
+        if let Some(roles) = &input.roles {
+            let serialized = serialize_capabilities(roles);
+            let updated = sqlx::query(&format!(
+                "UPDATE {usermeta} SET meta_value = ? WHERE user_id = ? AND meta_key = ?",
+                usermeta = self.usermeta,
+            ))
+            .bind(&serialized)
+            .bind(id)
+            .bind(capabilities_meta_key(&self.usermeta))
+            .execute(&self.pool)
+            .await?;
+            if updated.rows_affected() == 0 {
+                sqlx::query(&format!(
+                    "INSERT INTO {usermeta} (user_id, meta_key, meta_value) VALUES (?, ?, ?)",
+                    usermeta = self.usermeta,
+                ))
+                .bind(id)
+                .bind(capabilities_meta_key(&self.usermeta))
+                .bind(&serialized)
+                .execute(&self.pool)
+                .await?;
+            }
+        }
+
+        if let Some(hash) = &input.password_hash {
+            self.update_user_password_hash(id, hash).await?;
+        }
+        Ok(true)
     }
 
     async fn list_posts_by_author(

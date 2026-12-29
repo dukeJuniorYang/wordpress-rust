@@ -71,49 +71,119 @@ pub fn resolve_author_display(
     login.trim().to_string()
 }
 
-/// 后台能力（最小集合）。一期仅落地后台访问基础能力；后续按 WP 角色/能力表从
-/// `wp_usermeta` 解析角色后，在此扩展文章/媒体/术语/设置等细分能力。
+/// 后台能力（最小分组集合，对齐 WP 默认角色的能力边界，不照搬全量 capability 表）。
+/// 能力分组按我们现有后台路由划分：文章 / 术语 / 评论 / 媒体 / 设置 / 用户。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Capability {
-    /// 访问后台页面与 API 的基础能力。
+    /// 访问后台页面与 API 的基础能力（进入后台）。
     AccessAdmin,
+    /// 文章后台：列表 / 新建 / 编辑 / 回收站 / 永久删除。
+    ManagePosts,
+    /// 分类 / 标签后台：列表 / 新建 / 编辑 / 删除。
+    ManageTerms,
+    /// 评论后台：列表 / 批准 / 驳回 / 编辑 / 永久删除。
+    ManageComments,
+    /// 媒体后台：列表 / 上传 / 编辑 / 删除。
+    ManageMedia,
+    /// 站点设置读取 / 回写。
+    ManageSettings,
+    /// 用户后台：列表 / 新增 / 编辑。
+    ManageUsers,
 }
 
-/// WP 单站点管理员角色名（存于 `wp_usermeta` 的 `wp_capabilities` 元键）。
+impl Capability {
+    const fn mask(self) -> u16 {
+        match self {
+            Capability::AccessAdmin => 1 << 0,
+            Capability::ManagePosts => 1 << 1,
+            Capability::ManageTerms => 1 << 2,
+            Capability::ManageComments => 1 << 3,
+            Capability::ManageMedia => 1 << 4,
+            Capability::ManageSettings => 1 << 5,
+            Capability::ManageUsers => 1 << 6,
+        }
+    }
+}
+
+/// WP 单站点角色名（存于 `wp_usermeta` 的 `wp_capabilities` 元键）。
 const ROLE_ADMINISTRATOR: &str = "administrator";
+const ROLE_EDITOR: &str = "editor";
+const ROLE_AUTHOR: &str = "author";
+const ROLE_CONTRIBUTOR: &str = "contributor";
+const ROLE_SUBSCRIBER: &str = "subscriber";
 
 /// 会话用户持有的能力集合（位标记）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Capabilities {
-    bits: u8,
+    bits: u16,
 }
 
 impl Capabilities {
-    /// 当前一期登录用户等价管理员，持有后台全部基础能力。
+    /// 管理员持有全部分组能力。
     pub fn administrator() -> Self {
-        Self { bits: 0b1111_1111 }
+        Self { bits: u16::MAX }
     }
 
-    /// 空能力集（用于后续无权限/订阅者等场景）。
+    /// 空能力集（无后台权限 / 订阅者等场景）。
     pub fn empty() -> Self {
         Self { bits: 0 }
     }
 
-    /// 按 WP 角色名集合映射能力集：仅命中管理员角色时挂后台基础能力，其余角色为空集。
+    fn administrator_bits() -> u16 {
+        Self::administrator().bits
+    }
+
+    /// 编辑者：后台访问 + 文章 + 术语 + 评论 + 媒体；不含设置与用户管理。
+    const EDITOR_BITS: u16 = Capability::AccessAdmin.mask()
+        | Capability::ManagePosts.mask()
+        | Capability::ManageTerms.mask()
+        | Capability::ManageComments.mask()
+        | Capability::ManageMedia.mask();
+
+    /// 作者：后台访问 + 文章 + 媒体。
+    const AUTHOR_BITS: u16 = Capability::AccessAdmin.mask()
+        | Capability::ManagePosts.mask()
+        | Capability::ManageMedia.mask();
+
+    /// 投稿者：后台访问 + 文章（草稿 / 投稿），不开放媒体上传。
+    const CONTRIBUTOR_BITS: u16 = Capability::AccessAdmin.mask() | Capability::ManagePosts.mask();
+
+    /// 按 WP 角色名集合映射能力集：多角色能力取并集；未知角色 / 订阅者不授予能力。
     pub fn from_role_names(roles: &[String]) -> Self {
-        if roles.iter().any(|role| role == ROLE_ADMINISTRATOR) {
-            Self::administrator()
-        } else {
-            Self::empty()
+        let mut bits = 0u16;
+        for role in roles {
+            let group = match role.as_str() {
+                ROLE_ADMINISTRATOR => Self::administrator_bits(),
+                ROLE_EDITOR => Self::EDITOR_BITS,
+                ROLE_AUTHOR => Self::AUTHOR_BITS,
+                ROLE_CONTRIBUTOR => Self::CONTRIBUTOR_BITS,
+                ROLE_SUBSCRIBER => 0,
+                _ => 0,
+            };
+            bits |= group;
         }
+        Self { bits }
     }
 
     pub fn has(&self, capability: Capability) -> bool {
-        let mask = match capability {
-            Capability::AccessAdmin => 1 << 0,
-        };
-        (self.bits & mask) != 0
+        (self.bits & capability.mask()) != 0
     }
+}
+
+/// 将角色名集合序列化为 WP `wp_capabilities` 元键值（PHP 序列化数组），供用户新建 / 编辑落库。
+/// 与 `wp_capability_roles` 互为往返；去重、保持出现顺序。
+pub fn serialize_capabilities(roles: &[String]) -> String {
+    let mut dedup: Vec<&str> = Vec::new();
+    for role in roles {
+        if !dedup.contains(&role.as_str()) {
+            dedup.push(role.as_str());
+        }
+    }
+    let mut body = String::new();
+    for role in &dedup {
+        body.push_str(&format!("s:{}:\"{}\";b:1;", role.len(), role));
+    }
+    format!("a:{}:{{{}}}", dedup.len(), body)
 }
 
 /// 解析 `wp_usermeta` 中 `wp_capabilities` 的 PHP 序列化数组，提取角色名集合。
@@ -170,6 +240,36 @@ impl AdminCredential {
             capabilities,
         }
     }
+}
+
+/// 后台用户列表只读视图；不含密码哈希等敏感列。
+#[derive(Clone, Debug, Serialize)]
+pub struct AdminUserView {
+    pub id: i64,
+    pub user_login: String,
+    pub user_email: String,
+    pub display_name: String,
+    pub user_nicename: String,
+    pub roles: Vec<String>,
+}
+
+/// 新建后台用户的写请求；密码以已算好的 WP 哈希传入，不落明文。
+#[derive(Clone, Debug)]
+pub struct NewAdminUser {
+    pub user_login: String,
+    pub user_email: String,
+    pub display_name: String,
+    pub password_hash: String,
+    pub roles: Vec<String>,
+}
+
+/// 更新后台用户；角色与密码为可选项，缺省保持原值。
+#[derive(Clone, Debug, Default)]
+pub struct AdminUserUpdate {
+    pub display_name: String,
+    pub user_email: String,
+    pub roles: Option<Vec<String>>,
+    pub password_hash: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
@@ -577,15 +677,73 @@ mod tests {
     }
 
     #[test]
+    fn serialize_capabilities_round_trips_through_roles() {
+        let roles = vec![
+            "editor".to_string(),
+            "author".to_string(),
+            "editor".to_string(),
+        ];
+        let serialized = serialize_capabilities(&roles);
+        assert_eq!(serialized, "a:2:{s:6:\"editor\";b:1;s:6:\"author\";b:1;}");
+        assert_eq!(wp_capability_roles(&serialized), vec!["editor", "author"]);
+        assert_eq!(
+            wp_capability_roles(&serialize_capabilities(&[])),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
     fn role_names_map_to_capability_set() {
         let admin = Capabilities::from_role_names(&["administrator".to_string()]);
         assert!(admin.has(Capability::AccessAdmin));
-
-        let editor = Capabilities::from_role_names(&["editor".to_string(), "author".to_string()]);
-        assert!(!editor.has(Capability::AccessAdmin));
+        assert!(admin.has(Capability::ManageUsers));
+        assert!(admin.has(Capability::ManageSettings));
 
         let empty = Capabilities::from_role_names(&[]);
         assert!(!empty.has(Capability::AccessAdmin));
+        assert!(!empty.has(Capability::ManagePosts));
+    }
+
+    #[test]
+    fn default_role_groups_align_with_wordpress_boundaries() {
+        let editor = Capabilities::from_role_names(&["editor".to_string()]);
+        assert!(editor.has(Capability::AccessAdmin));
+        assert!(editor.has(Capability::ManagePosts));
+        assert!(editor.has(Capability::ManageTerms));
+        assert!(editor.has(Capability::ManageComments));
+        assert!(editor.has(Capability::ManageMedia));
+        assert!(!editor.has(Capability::ManageSettings));
+        assert!(!editor.has(Capability::ManageUsers));
+
+        let author = Capabilities::from_role_names(&["author".to_string()]);
+        assert!(author.has(Capability::AccessAdmin));
+        assert!(author.has(Capability::ManagePosts));
+        assert!(author.has(Capability::ManageMedia));
+        assert!(!author.has(Capability::ManageTerms));
+        assert!(!author.has(Capability::ManageComments));
+        assert!(!author.has(Capability::ManageUsers));
+
+        let contributor = Capabilities::from_role_names(&["contributor".to_string()]);
+        assert!(contributor.has(Capability::AccessAdmin));
+        assert!(contributor.has(Capability::ManagePosts));
+        assert!(!contributor.has(Capability::ManageMedia));
+        assert!(!contributor.has(Capability::ManageTerms));
+
+        let subscriber = Capabilities::from_role_names(&["subscriber".to_string()]);
+        assert!(!subscriber.has(Capability::AccessAdmin));
+        assert!(!subscriber.has(Capability::ManagePosts));
+
+        let unknown = Capabilities::from_role_names(&["superuser".to_string()]);
+        assert!(!unknown.has(Capability::AccessAdmin));
+    }
+
+    #[test]
+    fn multiple_roles_union_capabilities() {
+        let combined =
+            Capabilities::from_role_names(&["editor".to_string(), "subscriber".to_string()]);
+        assert!(combined.has(Capability::ManageComments));
+        assert!(combined.has(Capability::ManageMedia));
+        assert!(!combined.has(Capability::ManageUsers));
     }
 
     #[test]

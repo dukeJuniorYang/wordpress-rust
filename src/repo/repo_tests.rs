@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::AppConfig;
+use crate::models::{AdminUserUpdate, NewAdminUser};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEST_DB_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1810,4 +1811,91 @@ async fn attachment_filter_with_injection_vector_is_treated_as_literal() {
         !missing.iter().any(|r| r.id == created),
         "不匹配向量不应返回新建附件"
     );
+}
+
+#[tokio::test]
+async fn admin_user_list_create_update_round_trips() {
+    let repo = sqlite_repo().await;
+
+    let before = repo.list_admin_users().await.expect("用户列表读取失败");
+    assert_eq!(before.len(), 1, "种子库仅 admin 一个用户");
+    assert_eq!(before[0].roles, vec!["administrator".to_string()]);
+
+    let created = repo
+        .create_admin_user(&NewAdminUser {
+            user_login: "editor_one".into(),
+            user_email: "editor@example.test".into(),
+            display_name: "编辑一号".into(),
+            password_hash: "$P$dummyhash".to_string(),
+            roles: vec!["editor".to_string()],
+        })
+        .await
+        .expect("新建用户失败");
+
+    assert!(
+        repo.admin_user_login_taken("editor_one")
+            .await
+            .expect("查重失败")
+    );
+
+    let dup = repo
+        .create_admin_user(&NewAdminUser {
+            user_login: "editor_one".into(),
+            user_email: "x@example.test".into(),
+            display_name: "重复".into(),
+            password_hash: "$P$dummy".into(),
+            roles: vec!["subscriber".into()],
+        })
+        .await;
+    assert!(
+        matches!(dup, Err(RepoError::InvalidInput(_))),
+        "重复登录名应返回 InvalidInput"
+    );
+
+    let after = repo.list_admin_users().await.expect("新建后列表读取失败");
+    assert_eq!(after.len(), 2);
+    let new_user = after
+        .iter()
+        .find(|u| u.id == created)
+        .expect("新用户应在列表");
+    assert_eq!(new_user.roles, vec!["editor".to_string()]);
+    assert_eq!(new_user.user_email, "editor@example.test");
+    // 列表视图不含密码哈希字段（结构层保证）；调试串中也不应出现落库哈希。
+    assert!(!format!("{new_user:?}").contains("$P$dummyhash"));
+
+    let updated = repo
+        .update_admin_user(
+            created,
+            &AdminUserUpdate {
+                display_name: "编辑一号改".into(),
+                user_email: "editor2@example.test".into(),
+                roles: Some(vec!["author".to_string()]),
+                password_hash: None,
+            },
+        )
+        .await
+        .expect("更新用户失败");
+    assert!(updated, "存在用户应更新成功");
+
+    let updated_list = repo.list_admin_users().await.expect("更新后列表读取失败");
+    let changed = updated_list
+        .iter()
+        .find(|u| u.id == created)
+        .expect("更新后仍存在");
+    assert_eq!(changed.display_name, "编辑一号改");
+    assert_eq!(changed.roles, vec!["author".to_string()]);
+
+    let missing = repo
+        .update_admin_user(
+            999_999,
+            &AdminUserUpdate {
+                display_name: "x".into(),
+                user_email: "x@x.test".into(),
+                roles: None,
+                password_hash: None,
+            },
+        )
+        .await
+        .expect("未知用户更新不应报错");
+    assert!(!missing, "未知用户应返回 Ok(false)");
 }

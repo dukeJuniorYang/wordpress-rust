@@ -7,17 +7,17 @@ use wordpress_rust::{
 use auth::AdminAuth;
 use axum::{
     Router,
-    extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
-    middleware::{from_fn, from_fn_with_state},
+    middleware::{Next, from_fn, from_fn_with_state},
     response::{Html, IntoResponse, Json, Redirect, Response},
     routing::{get, post},
 };
 use config::{AppConfig, DatabaseBackend};
 use models::{
-    AttachmentRecord, AttachmentSummary, CommentSummary, CommentWriteRequest, PostDetail,
-    PostListItem, PostRow, PostWriteRequest, SettingsWriteRequest, SiteOptions, TermSummary,
-    TermWriteRequest, decide_comment_approved, moderation_key_hit,
+    AttachmentRecord, AttachmentSummary, Capability, CommentSummary, CommentWriteRequest,
+    PostDetail, PostListItem, PostRow, PostWriteRequest, SettingsWriteRequest, SiteOptions,
+    TermSummary, TermWriteRequest, decide_comment_approved, moderation_key_hit,
 };
 use repo::{MysqlRepo, Repo, SqliteRepo};
 use std::collections::HashMap;
@@ -52,74 +52,111 @@ async fn main() -> anyhow::Result<()> {
         upload_dir: config.upload_dir.clone(),
     };
 
-    // 前台与登录/退出无需鉴权；其余 /admin 路由统一经过 require_admin。
-    let admin_protected = Router::new()
+    // 前台与登录/退出无需鉴权；后台按路由组能力分组放行（见 T-08-3 / Q8）。
+    let admin_home = Router::new()
         .route("/admin", get(admin_home))
-        .route("/admin/posts", get(admin_post_list_page))
-        .route("/admin/posts/new", get(admin_post_new_page))
-        .route("/admin/posts/{id}/edit", get(admin_post_edit_page))
-        .route("/admin/api/posts", get(api_admin_post_list))
-        .route("/admin/api/posts/new", post(api_admin_post_create))
-        .route("/admin/api/posts/{id}/edit", post(api_admin_post_update))
-        .route("/admin/api/posts/{id}/trash", post(api_admin_post_trash))
-        .route("/admin/api/posts/{id}/delete", post(api_admin_post_delete))
-        .route("/admin/terms", get(admin_term_list_page))
-        .route("/admin/terms/new", get(admin_term_new_page))
-        .route("/admin/terms/{id}/edit", get(admin_term_edit_page))
-        .route("/admin/api/terms", get(api_admin_term_list))
-        .route("/admin/api/terms/new", post(api_admin_term_create))
-        .route("/admin/api/terms/{id}/edit", post(api_admin_term_update))
-        .route("/admin/api/terms/{id}/delete", post(api_admin_term_delete))
-        .route("/admin/settings", get(admin_settings_page))
-        .route("/admin/api/settings", get(api_admin_settings_get))
-        .route("/admin/api/settings", post(api_admin_settings_save))
-        .route("/admin/comments", get(admin_comment_list_page))
-        .route("/admin/api/comments", get(api_admin_comment_list))
-        .route("/admin/comments/{id}/edit", get(admin_comment_edit_page))
-        .route(
-            "/admin/api/comments/{id}/edit",
-            post(api_admin_comment_update),
-        )
-        .route(
-            "/admin/api/comments/{id}/delete",
-            post(api_admin_comment_delete),
-        )
-        .route(
-            "/admin/api/comments/{id}/approve",
-            post(api_admin_comment_approve),
-        )
-        .route(
-            "/admin/api/comments/{id}/unapprove",
-            post(api_admin_comment_unapprove),
-        )
-        .route("/admin/media", get(media::admin_media_page))
-        .route(
-            "/admin/media/upload",
-            post(media::admin_media_upload).layer(DefaultBodyLimit::max(
-                media::MAX_UPLOAD_BYTES + 2 * 1024 * 1024,
-            )),
-        )
-        .route("/admin/media/{id}/edit", get(media::admin_media_edit_page))
-        .route(
-            "/admin/media/{id}/edit",
-            post(media::admin_media_edit_submit),
-        )
-        .route("/admin/api/media", get(media::api_admin_media_list))
-        .route(
-            "/admin/api/media/{id}/delete",
-            post(media::api_admin_media_delete),
-        )
-        .route(
-            "/admin/api/media/{id}/edit",
-            post(media::api_admin_media_update),
-        )
-        .route(
-            "/admin/api/media/upload",
-            post(media::api_admin_media_upload).layer(DefaultBodyLimit::max(
-                media::MAX_UPLOAD_BYTES + 2 * 1024 * 1024,
-            )),
-        )
         .layer(from_fn_with_state(state.clone(), auth::require_admin));
+
+    let admin_posts = gated(
+        Router::new()
+            .route("/admin/posts", get(admin_post_list_page))
+            .route("/admin/posts/new", get(admin_post_new_page))
+            .route("/admin/posts/{id}/edit", get(admin_post_edit_page))
+            .route("/admin/api/posts", get(api_admin_post_list))
+            .route("/admin/api/posts/new", post(api_admin_post_create))
+            .route("/admin/api/posts/{id}/edit", post(api_admin_post_update))
+            .route("/admin/api/posts/{id}/trash", post(api_admin_post_trash))
+            .route("/admin/api/posts/{id}/delete", post(api_admin_post_delete)),
+        &state,
+        Capability::ManagePosts,
+    );
+
+    let admin_terms = gated(
+        Router::new()
+            .route("/admin/terms", get(admin_term_list_page))
+            .route("/admin/terms/new", get(admin_term_new_page))
+            .route("/admin/terms/{id}/edit", get(admin_term_edit_page))
+            .route("/admin/api/terms", get(api_admin_term_list))
+            .route("/admin/api/terms/new", post(api_admin_term_create))
+            .route("/admin/api/terms/{id}/edit", post(api_admin_term_update))
+            .route("/admin/api/terms/{id}/delete", post(api_admin_term_delete)),
+        &state,
+        Capability::ManageTerms,
+    );
+
+    let admin_settings = gated(
+        Router::new()
+            .route("/admin/settings", get(admin_settings_page))
+            .route("/admin/api/settings", get(api_admin_settings_get))
+            .route("/admin/api/settings", post(api_admin_settings_save)),
+        &state,
+        Capability::ManageSettings,
+    );
+
+    let admin_comments = gated(
+        Router::new()
+            .route("/admin/comments", get(admin_comment_list_page))
+            .route("/admin/api/comments", get(api_admin_comment_list))
+            .route("/admin/comments/{id}/edit", get(admin_comment_edit_page))
+            .route(
+                "/admin/api/comments/{id}/edit",
+                post(api_admin_comment_update),
+            )
+            .route(
+                "/admin/api/comments/{id}/delete",
+                post(api_admin_comment_delete),
+            )
+            .route(
+                "/admin/api/comments/{id}/approve",
+                post(api_admin_comment_approve),
+            )
+            .route(
+                "/admin/api/comments/{id}/unapprove",
+                post(api_admin_comment_unapprove),
+            ),
+        &state,
+        Capability::ManageComments,
+    );
+
+    let admin_media = gated(
+        Router::new()
+            .route("/admin/media", get(media::admin_media_page))
+            .route(
+                "/admin/media/upload",
+                post(media::admin_media_upload).layer(DefaultBodyLimit::max(
+                    media::MAX_UPLOAD_BYTES + 2 * 1024 * 1024,
+                )),
+            )
+            .route("/admin/media/{id}/edit", get(media::admin_media_edit_page))
+            .route(
+                "/admin/media/{id}/edit",
+                post(media::admin_media_edit_submit),
+            )
+            .route("/admin/api/media", get(media::api_admin_media_list))
+            .route(
+                "/admin/api/media/{id}/delete",
+                post(media::api_admin_media_delete),
+            )
+            .route(
+                "/admin/api/media/{id}/edit",
+                post(media::api_admin_media_update),
+            )
+            .route(
+                "/admin/api/media/upload",
+                post(media::api_admin_media_upload).layer(DefaultBodyLimit::max(
+                    media::MAX_UPLOAD_BYTES + 2 * 1024 * 1024,
+                )),
+            ),
+        &state,
+        Capability::ManageMedia,
+    );
+
+    let admin_protected = admin_home
+        .merge(admin_posts)
+        .merge(admin_terms)
+        .merge(admin_settings)
+        .merge(admin_comments)
+        .merge(admin_media);
 
     let app = Router::new()
         .route("/", get(front_page))
@@ -160,6 +197,15 @@ async fn main() -> anyhow::Result<()> {
 
 async fn health() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok" }))
+}
+
+/// 把一组后台路由挂到指定细分能力的保护中间件下；状态随 `AppState` 克隆传递。
+fn gated(routes: Router<AppState>, state: &AppState, required: Capability) -> Router<AppState> {
+    let state = state.clone();
+    routes.layer(from_fn(move |req: Request, next: Next| {
+        let state = state.clone();
+        async move { auth::gate(state, required, req, next).await }
+    }))
 }
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]

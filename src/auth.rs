@@ -226,16 +226,31 @@ fn bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
     (!token.is_empty()).then_some(token)
 }
 
-/// 后台保护中间件：未登录时 API 返回 401 JSON，页面跳转登录页。
+/// 后台保护中间件：仅要求具备后台入口能力（`AccessAdmin`），未登录 / 能力不足统一拦截。
 pub async fn require_admin(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    require_gated(State(state), Capability::AccessAdmin, req, next).await
+}
+
+/// 按细分能力放行的后台保护中间件：会话有效且持有指定能力才继续，否则沿用未登录口径。
+///
+/// 由路由组闭包捕获 `required` 后调用；能力不足不细分 403，统一返回 401 JSON（API）
+/// 或跳转登录页（页面），口径见 Q8。
+pub async fn gate(state: AppState, required: Capability, req: Request, next: Next) -> Response {
+    require_gated(State(state), required, req, next).await
+}
+
+async fn require_gated(
+    State(state): State<AppState>,
+    required: Capability,
+    req: Request,
+    next: Next,
+) -> Response {
     let token = bearer_token(req.headers());
     let Some(user) = token.as_deref().and_then(|token| state.auth.current(token)) else {
         return unauthorized_response(&req);
     };
 
-    // 能力校验接缝：一期登录用户等价管理员，持有后台全部基础能力；
-    // 能力不足时沿用既有未登录口径（API 401 JSON，页面跳登录），不区分错误文案。
-    if !user.capabilities.has(Capability::AccessAdmin) {
+    if !user.capabilities.has(required) {
         return unauthorized_response(&req);
     }
 
