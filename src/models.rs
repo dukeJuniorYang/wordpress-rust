@@ -105,6 +105,14 @@ pub struct AttachmentWriteRequest {
     pub metadata_json: String,
 }
 
+/// 附件编辑回写：标题、替代文本与归属文章；不改文件、尺寸与 slug。
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct AttachmentUpdateRequest {
+    pub title: String,
+    pub alt: String,
+    pub parent_id: i64,
+}
+
 /// WordPress `_wp_attachment_metadata` 中与图片相关的字段。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AttachmentMetadata {

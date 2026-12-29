@@ -424,6 +424,139 @@ async fn attachment_list_paginates_and_counts_with_filter() {
 }
 
 #[tokio::test]
+async fn attachment_update_rewrites_title_alt_and_parent() {
+    let repo = sqlite_repo().await;
+    let post = repo
+        .upsert_post(&PostWriteRequest {
+            title: "编辑归属文章".to_string(),
+            content: "正文".to_string(),
+            excerpt: String::new(),
+            slug: "edit-parent-post".to_string(),
+            status: "draft".to_string(),
+            post_type: "post".to_string(),
+            author_id: Some(1),
+            comment_status: "open".to_string(),
+            terms: vec![],
+            thumbnail_id: None,
+        })
+        .await
+        .expect("临时文章新建失败");
+
+    let id = repo
+        .create_attachment(&AttachmentWriteRequest {
+            author_id: 1,
+            title: "原始标题".to_string(),
+            slug: "edit-att".to_string(),
+            mime_type: "image/png".to_string(),
+            parent_id: 0,
+            file_path: "2026/12/edit-att.png".to_string(),
+            alt: String::new(),
+            metadata_json: String::new(),
+        })
+        .await
+        .expect("附件新建失败");
+
+    repo.update_attachment(
+        id,
+        &AttachmentUpdateRequest {
+            title: "更新后标题".to_string(),
+            alt: "更新后的替代文本".to_string(),
+            parent_id: post,
+        },
+    )
+    .await
+    .expect("更新附件应成功");
+
+    let row = repo
+        .attachment_by_id(id)
+        .await
+        .expect("回读失败")
+        .expect("附件应存在");
+    assert_eq!(row.title, "更新后标题");
+    assert_eq!(row.alt, "更新后的替代文本");
+    assert_eq!(row.parent_id, post);
+
+    // 归属改回无归属，替代文本清空。
+    repo.update_attachment(
+        id,
+        &AttachmentUpdateRequest {
+            title: "再改标题".to_string(),
+            alt: String::new(),
+            parent_id: 0,
+        },
+    )
+    .await
+    .expect("改回无归属应成功");
+    let row = repo
+        .attachment_by_id(id)
+        .await
+        .expect("回读失败")
+        .expect("附件应存在");
+    assert_eq!(row.title, "再改标题");
+    assert_eq!(row.alt, String::new());
+    assert_eq!(row.parent_id, 0);
+
+    repo.delete_attachment(id).await.expect("清理附件失败");
+    repo.delete_post_permanently(post)
+        .await
+        .expect("清理文章失败");
+}
+
+#[tokio::test]
+async fn attachment_update_404s_missing() {
+    let repo = sqlite_repo().await;
+    let result = repo
+        .update_attachment(
+            999999,
+            &AttachmentUpdateRequest {
+                title: "不存在".to_string(),
+                alt: String::new(),
+                parent_id: 0,
+            },
+        )
+        .await;
+    assert!(
+        matches!(result, Err(RepoError::NotFound(_))),
+        "更新不存在附件应返回 NotFound"
+    );
+}
+
+#[tokio::test]
+async fn attachment_update_rejects_missing_parent() {
+    let repo = sqlite_repo().await;
+    let id = repo
+        .create_attachment(&AttachmentWriteRequest {
+            author_id: 1,
+            title: "归属待改附件".to_string(),
+            slug: "bad-update-att".to_string(),
+            mime_type: "image/png".to_string(),
+            parent_id: 0,
+            file_path: "2026/12/bad-update-att.png".to_string(),
+            alt: String::new(),
+            metadata_json: String::new(),
+        })
+        .await
+        .expect("附件新建失败");
+
+    let result = repo
+        .update_attachment(
+            id,
+            &AttachmentUpdateRequest {
+                title: "归属改到不存在文章".to_string(),
+                alt: String::new(),
+                parent_id: 999999,
+            },
+        )
+        .await;
+    assert!(
+        matches!(result, Err(RepoError::InvalidInput(_))),
+        "归属文章不存在应返回 InvalidInput"
+    );
+
+    repo.delete_attachment(id).await.expect("清理附件失败");
+}
+
+#[tokio::test]
 async fn author_term_and_comment_readers_follow_contract() {
     let repo = sqlite_repo().await;
 

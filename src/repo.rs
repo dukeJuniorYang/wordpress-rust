@@ -8,9 +8,9 @@ use std::path::PathBuf;
 use crate::config::AppConfig;
 use crate::error::{RepoError, RepoResult};
 use crate::models::{
-    AdminCredential, AttachmentRecord, AttachmentSummary, AttachmentWriteRequest, Author,
-    CommentRow, CommentWriteRequest, PostRow, PostWriteRequest, SettingsWriteRequest, SiteOptions,
-    TermSummary, TermWriteRequest,
+    AdminCredential, AttachmentRecord, AttachmentSummary, AttachmentUpdateRequest,
+    AttachmentWriteRequest, Author, CommentRow, CommentWriteRequest, PostRow, PostWriteRequest,
+    SettingsWriteRequest, SiteOptions, TermSummary, TermWriteRequest,
 };
 use crate::seed::load_seed;
 
@@ -291,6 +291,13 @@ pub trait Repo: Send + Sync {
     /// 媒体列表总数；与 `list_attachments` 同一筛选条件。
     async fn count_attachments(&self, query: Option<&str>) -> RepoResult<i64>;
     async fn create_attachment(&self, request: &AttachmentWriteRequest) -> RepoResult<i64>;
+    /// 编辑附件：回写标题、归属文章与替代文本；不存在返回 NotFound，归属文章不存在返回 InvalidInput。
+    /// 不改文件本体、尺寸与 slug。
+    async fn update_attachment(
+        &self,
+        attachment_id: i64,
+        request: &AttachmentUpdateRequest,
+    ) -> RepoResult<()>;
     /// 删除附件记录及其 postmeta；不存在返回 NotFound。不级联清理物理文件与文章封面引用。
     async fn delete_attachment(&self, attachment_id: i64) -> RepoResult<()>;
 }
@@ -1793,6 +1800,70 @@ impl Repo for MysqlRepo {
         tx.commit().await?;
         Ok(attachment_id)
     }
+
+    async fn update_attachment(
+        &self,
+        attachment_id: i64,
+        request: &AttachmentUpdateRequest,
+    ) -> RepoResult<()> {
+        if self.attachment_by_id(attachment_id).await?.is_none() {
+            return Err(RepoError::NotFound("未找到附件".to_string()));
+        }
+        if request.parent_id > 0 && self.get_post_by_id(request.parent_id).await?.is_none() {
+            return Err(RepoError::InvalidInput("附件归属文章不存在".to_string()));
+        }
+        let now = chrono_now_string();
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query(&format!(
+            r#"
+            UPDATE {posts}
+            SET post_title = ?, post_parent = ?, post_modified = ?, post_modified_gmt = ?
+            WHERE ID = ? AND post_type = 'attachment'
+            "#,
+            posts = self.posts,
+        ))
+        .bind(&request.title)
+        .bind(request.parent_id)
+        .bind(&now)
+        .bind(&now)
+        .bind(attachment_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let existing_alt = sqlx::query(&format!(
+            "SELECT meta_id FROM {postmeta} WHERE post_id = ? AND meta_key = '_wp_attachment_image_alt' LIMIT 1",
+            postmeta = self.postmeta,
+        ))
+        .bind(attachment_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match existing_alt {
+            Some(_) => {
+                sqlx::query(&format!(
+                    "UPDATE {postmeta} SET meta_value = ? WHERE post_id = ? AND meta_key = '_wp_attachment_image_alt'",
+                    postmeta = self.postmeta,
+                ))
+                .bind(&request.alt)
+                .bind(attachment_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                sqlx::query(&format!(
+                    "INSERT INTO {postmeta} (post_id, meta_key, meta_value) VALUES (?, '_wp_attachment_image_alt', ?)",
+                    postmeta = self.postmeta,
+                ))
+                .bind(attachment_id)
+                .bind(&request.alt)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -2949,5 +3020,69 @@ impl Repo for SqliteRepo {
 
         tx.commit().await?;
         Ok(attachment_id)
+    }
+
+    async fn update_attachment(
+        &self,
+        attachment_id: i64,
+        request: &AttachmentUpdateRequest,
+    ) -> RepoResult<()> {
+        if self.attachment_by_id(attachment_id).await?.is_none() {
+            return Err(RepoError::NotFound("未找到附件".to_string()));
+        }
+        if request.parent_id > 0 && self.get_post_by_id(request.parent_id).await?.is_none() {
+            return Err(RepoError::InvalidInput("附件归属文章不存在".to_string()));
+        }
+        let now = chrono_now_string();
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query(&format!(
+            r#"
+            UPDATE {posts}
+            SET post_title = ?, post_parent = ?, post_modified = ?, post_modified_gmt = ?
+            WHERE ID = ? AND post_type = 'attachment'
+            "#,
+            posts = self.posts,
+        ))
+        .bind(&request.title)
+        .bind(request.parent_id)
+        .bind(&now)
+        .bind(&now)
+        .bind(attachment_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let existing_alt = sqlx::query(&format!(
+            "SELECT meta_id FROM {postmeta} WHERE post_id = ? AND meta_key = '_wp_attachment_image_alt' LIMIT 1",
+            postmeta = self.postmeta,
+        ))
+        .bind(attachment_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match existing_alt {
+            Some(_) => {
+                sqlx::query(&format!(
+                    "UPDATE {postmeta} SET meta_value = ? WHERE post_id = ? AND meta_key = '_wp_attachment_image_alt'",
+                    postmeta = self.postmeta,
+                ))
+                .bind(&request.alt)
+                .bind(attachment_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                sqlx::query(&format!(
+                    "INSERT INTO {postmeta} (post_id, meta_key, meta_value) VALUES (?, '_wp_attachment_image_alt', ?)",
+                    postmeta = self.postmeta,
+                ))
+                .bind(attachment_id)
+                .bind(&request.alt)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        tx.commit().await?;
+        Ok(())
     }
 }

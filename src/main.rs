@@ -69,10 +69,19 @@ async fn main() -> anyhow::Result<()> {
                 media::MAX_UPLOAD_BYTES + 2 * 1024 * 1024,
             )),
         )
+        .route("/admin/media/{id}/edit", get(media::admin_media_edit_page))
+        .route(
+            "/admin/media/{id}/edit",
+            post(media::admin_media_edit_submit),
+        )
         .route("/admin/api/media", get(media::api_admin_media_list))
         .route(
             "/admin/api/media/{id}/delete",
             post(media::api_admin_media_delete),
+        )
+        .route(
+            "/admin/api/media/{id}/edit",
+            post(media::api_admin_media_update),
         )
         .route(
             "/admin/api/media/upload",

@@ -1,17 +1,17 @@
 use axum::{
     Extension, Json,
-    extract::{Multipart, Path, Query, State},
+    extract::{Form, Multipart, Path, Query, State},
     http::{StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
 use image::{DynamicImage, ImageFormat};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path as FsPath, PathBuf};
 
 use crate::error::RepoError;
 use crate::models::{
-    AdminUser, AttachmentImageSize, AttachmentMetadata, AttachmentRecord, AttachmentWriteRequest,
-    MediaItem,
+    AdminUser, AttachmentImageSize, AttachmentMetadata, AttachmentRecord, AttachmentSummary,
+    AttachmentUpdateRequest, AttachmentWriteRequest, MediaItem,
 };
 use crate::state::AppState;
 use crate::util::html_escape;
@@ -563,6 +563,109 @@ pub async fn api_admin_media_delete(
     }
 }
 
+pub async fn api_admin_media_update(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(request): Json<AttachmentUpdateRequest>,
+) -> Response {
+    if request.title.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "标题不能为空" })),
+        )
+            .into_response();
+    }
+    let request = AttachmentUpdateRequest {
+        title: request.title.trim().to_string(),
+        alt: request.alt.trim().to_string(),
+        parent_id: request.parent_id.max(0),
+    };
+    match state.repo.update_attachment(id, &request).await {
+        Ok(()) => Json(serde_json::json!({ "id": id, "status": "updated" })).into_response(),
+        Err(RepoError::NotFound(message)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response(),
+        Err(RepoError::InvalidInput(message)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response(),
+        Err(RepoError::Internal(err)) => {
+            eprintln!("更新附件失败：{err:#}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "服务器处理附件失败" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+pub async fn admin_media_edit_page(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.repo.attachment_by_id(id).await {
+        Ok(Some(summary)) => Html(render_media_edit_page(&summary)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Html(
+                r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>未找到附件</title>
+<body><h1>未找到附件</h1><p><a href="/admin/media">返回媒体库</a></p></body></html>"#,
+            ),
+        )
+            .into_response(),
+        Err(err) => {
+            eprintln!("读取附件失败：{err:#}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html("服务器读取附件失败"),
+            )
+                .into_response()
+        }
+    }
+}
+
+pub async fn admin_media_edit_submit(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let title = form
+        .get("title")
+        .map(|v| v.trim())
+        .unwrap_or_default()
+        .to_string();
+    if title.is_empty() {
+        return render_upload_error(StatusCode::BAD_REQUEST, "标题不能为空");
+    }
+    let alt = form
+        .get("alt")
+        .map(|v| v.trim())
+        .unwrap_or_default()
+        .to_string();
+    let parent_id = form
+        .get("parent_id")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0);
+    let request = AttachmentUpdateRequest {
+        title,
+        alt,
+        parent_id,
+    };
+    match state.repo.update_attachment(id, &request).await {
+        Ok(()) => Redirect::to("/admin/media").into_response(),
+        Err(RepoError::NotFound(message)) => render_upload_error(StatusCode::NOT_FOUND, &message),
+        Err(RepoError::InvalidInput(message)) => {
+            render_upload_error(StatusCode::BAD_REQUEST, &message)
+        }
+        Err(RepoError::Internal(err)) => {
+            eprintln!("更新附件失败：{err:#}");
+            render_upload_error(StatusCode::INTERNAL_SERVER_ERROR, "保存附件失败")
+        }
+    }
+}
+
 pub async fn api_admin_media_upload(
     State(state): State<AppState>,
     Extension(user): Extension<AdminUser>,
@@ -626,6 +729,34 @@ fn format_file_size(size: Option<u64>) -> String {
     }
 }
 
+fn render_media_edit_page(summary: &AttachmentSummary) -> String {
+    let title = html_escape(&summary.title);
+    let alt = html_escape(&summary.alt);
+    let parent_id = summary.parent_id;
+    let file = html_escape(&summary.file_path);
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>编辑附件</title>
+<style>body{{max-width:720px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input[type=text],input[type=number]{{width:100%}}.meta{{color:#666;font-size:14px}}</style>
+<body>
+<h1>编辑附件</h1>
+<p class="meta">文件：{file}（{mime}）</p>
+<form method="post" action="/admin/media/{id}/edit">
+  <label>标题 <input type="text" name="title" value="{title}" required></label>
+  <label>替代文本 <input type="text" name="alt" value="{alt}"></label>
+  <label>归属文章 ID <input type="number" name="parent_id" min="0" value="{parent_id}" placeholder="留空或 0 表示无归属"></label>
+  <button type="submit">保存修改</button>
+  <a href="/admin/media" style="margin-left:12px">取消</a>
+</form>
+</body></html>"#,
+        file = file,
+        mime = html_escape(&summary.mime_type),
+        id = summary.id,
+        title = title,
+        alt = alt,
+        parent_id = parent_id,
+    )
+}
+
 fn render_media_page(
     items: &[MediaItem],
     error: Option<&str>,
@@ -677,7 +808,7 @@ fn render_media_page(
                 _ => String::new(),
             };
             let action = format!(
-                r#"<form method="post" action="/admin/api/media/{id}/delete" style="display:inline" onsubmit="return confirm('确认删除该附件？')">
+                r#"<a href="/admin/media/{id}/edit">编辑</a> <form method="post" action="/admin/api/media/{id}/delete" style="display:inline" onsubmit="return confirm('确认删除该附件？')">
 <button type="submit">删除</button></form>"#,
                 id = item.id,
             );
