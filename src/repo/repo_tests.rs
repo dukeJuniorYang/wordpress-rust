@@ -4,6 +4,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEST_DB_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[test]
+fn escape_like_escapes_wildcards_as_literals() {
+    assert_eq!(escape_like("plain"), "plain");
+    assert_eq!(escape_like("a_b%cd"), "a!_b!%cd");
+    assert_eq!(escape_like("!bang"), "!!bang");
+}
+
 fn test_config() -> AppConfig {
     AppConfig::load().expect("测试环境应能加载默认配置")
 }
@@ -540,6 +547,68 @@ async fn attachment_list_filter_matches_title_slug_and_file() {
         !miss.iter().any(|r| r.id == created),
         "不匹配关键词不应返回新增附件"
     );
+}
+
+#[tokio::test]
+async fn attachment_filter_treats_like_wildcards_as_literals() {
+    let repo = sqlite_repo().await;
+    let target = repo
+        .create_attachment(&AttachmentWriteRequest {
+            author_id: 1,
+            title: "报价 50% 说明".to_string(),
+            slug: "alpha_beta".to_string(),
+            mime_type: "image/png".to_string(),
+            parent_id: 0,
+            file_path: "2026/12/a_b.png".to_string(),
+            alt: "通配符对照".to_string(),
+            metadata_json: String::new(),
+        })
+        .await
+        .expect("新增对照附件失败");
+    let decoy = repo
+        .create_attachment(&AttachmentWriteRequest {
+            author_id: 1,
+            title: "普通对照附件".to_string(),
+            slug: "alphaxbeta".to_string(),
+            mime_type: "image/png".to_string(),
+            parent_id: 0,
+            file_path: "2026/12/c.png".to_string(),
+            alt: "下划线通配符诱饵".to_string(),
+            metadata_json: String::new(),
+        })
+        .await
+        .expect("新增诱饵附件失败");
+
+    // 下划线字面量：未转义时 `alpha_beta` 的 `_` 会匹配 `alphaxbeta`。
+    let by_slug = repo
+        .list_attachments(Some("alpha_beta"), 100, 0)
+        .await
+        .expect("slug 筛选失败");
+    assert!(
+        by_slug.iter().any(|r| r.id == target),
+        "下划线关键词应命中目标附件"
+    );
+    assert!(
+        !by_slug.iter().any(|r| r.id == decoy),
+        "下划线不应被当通配符误命中诱饵"
+    );
+
+    // 百分号字面量：`50%` 不应退化为匹配任意内容。
+    let by_title = repo
+        .list_attachments(Some("50%"), 100, 0)
+        .await
+        .expect("标题筛选失败");
+    assert!(
+        by_title.iter().any(|r| r.id == target),
+        "百分号关键词应命中目标附件"
+    );
+    assert!(
+        !by_title.iter().any(|r| r.id == decoy),
+        "百分号不应被当通配符误命中诱饵"
+    );
+
+    repo.delete_attachment(target).await.ok();
+    repo.delete_attachment(decoy).await.ok();
 }
 
 #[tokio::test]

@@ -29,6 +29,16 @@ fn comment_approved_clause(approved: Option<&str>) -> &'static str {
     }
 }
 
+/// 转义 LIKE 模式中的转义符、`%`、`_`，配合 SQL `ESCAPE '!'` 使关键词按字面量匹配，
+/// 避免关键词里的通配符被解释为模式符号。转义符选用普通字符 `!`，规避 SQLite 对
+/// 反斜杠字面量长度的校验差异。
+fn escape_like(keyword: &str) -> String {
+    keyword
+        .replace('!', "!!")
+        .replace('%', "!%")
+        .replace('_', "!_")
+}
+
 /// 判断 SQLx 错误是否为「数据表不存在」；样例库可能尚未建 usermeta，按缺角色元数据回退。
 fn is_unknown_table_error(err: &sqlx::Error) -> bool {
     let Some(db) = err.as_database_error() else {
@@ -1050,13 +1060,13 @@ impl Repo for MysqlRepo {
         limit: i64,
         offset: i64,
     ) -> RepoResult<Vec<PostRow>> {
-        let like = format!("%{keyword}%");
+        let like = format!("%{}%", escape_like(keyword));
         let posts = sqlx::query_as::<_, PostRow>(&format!(
             r#"
             SELECT {columns}
             FROM {posts}
             WHERE post_type = 'post' AND post_status = 'publish'
-              AND (post_title LIKE ? OR post_excerpt LIKE ? OR post_content LIKE ?)
+              AND (post_title LIKE ? ESCAPE '!' OR post_excerpt LIKE ? ESCAPE '!' OR post_content LIKE ? ESCAPE '!')
             ORDER BY post_date DESC, ID DESC
             LIMIT ? OFFSET ?
             "#,
@@ -1968,9 +1978,9 @@ impl Repo for MysqlRepo {
         let like = query
             .map(str::trim)
             .filter(|q| !q.is_empty())
-            .map(|q| format!("%{q}%"));
+            .map(|q| format!("%{}%", escape_like(q)));
         let where_clause = if like.is_some() {
-            "WHERE p.post_type = 'attachment' AND (p.post_title LIKE ? OR p.post_name LIKE ? OR COALESCE(att.meta_value, '') LIKE ?)"
+            "WHERE p.post_type = 'attachment' AND (p.post_title LIKE ? ESCAPE '!' OR p.post_name LIKE ? ESCAPE '!' OR COALESCE(att.meta_value, '') LIKE ? ESCAPE '!')"
         } else {
             "WHERE p.post_type = 'attachment'"
         };
@@ -2007,9 +2017,9 @@ impl Repo for MysqlRepo {
         let like = query
             .map(str::trim)
             .filter(|q| !q.is_empty())
-            .map(|q| format!("%{q}%"));
+            .map(|q| format!("%{}%", escape_like(q)));
         let where_clause = if like.is_some() {
-            "WHERE p.post_type = 'attachment' AND (p.post_title LIKE ? OR p.post_name LIKE ? OR COALESCE(att.meta_value, '') LIKE ?)"
+            "WHERE p.post_type = 'attachment' AND (p.post_title LIKE ? ESCAPE '!' OR p.post_name LIKE ? ESCAPE '!' OR COALESCE(att.meta_value, '') LIKE ? ESCAPE '!')"
         } else {
             "WHERE p.post_type = 'attachment'"
         };
@@ -2500,13 +2510,13 @@ impl Repo for SqliteRepo {
         limit: i64,
         offset: i64,
     ) -> RepoResult<Vec<PostRow>> {
-        let pattern = format!("%{keyword}%");
+        let pattern = format!("%{}%", escape_like(keyword));
         let posts = sqlx::query_as::<_, PostRow>(&format!(
             r#"
             SELECT {columns}
             FROM {posts}
             WHERE post_type = 'post' AND post_status = 'publish'
-              AND (post_title LIKE ? OR post_excerpt LIKE ? OR post_content LIKE ?)
+              AND (post_title LIKE ? ESCAPE '!' OR post_excerpt LIKE ? ESCAPE '!' OR post_content LIKE ? ESCAPE '!')
             ORDER BY post_date DESC, ID DESC
             LIMIT ? OFFSET ?
             "#,
@@ -3413,9 +3423,9 @@ impl Repo for SqliteRepo {
         let like = query
             .map(str::trim)
             .filter(|q| !q.is_empty())
-            .map(|q| format!("%{q}%"));
+            .map(|q| format!("%{}%", escape_like(q)));
         let where_clause = if like.is_some() {
-            "WHERE p.post_type = 'attachment' AND (p.post_title LIKE ? OR p.post_name LIKE ? OR COALESCE(att.meta_value, '') LIKE ?)"
+            "WHERE p.post_type = 'attachment' AND (p.post_title LIKE ? ESCAPE '!' OR p.post_name LIKE ? ESCAPE '!' OR COALESCE(att.meta_value, '') LIKE ? ESCAPE '!')"
         } else {
             "WHERE p.post_type = 'attachment'"
         };
@@ -3452,9 +3462,9 @@ impl Repo for SqliteRepo {
         let like = query
             .map(str::trim)
             .filter(|q| !q.is_empty())
-            .map(|q| format!("%{q}%"));
+            .map(|q| format!("%{}%", escape_like(q)));
         let where_clause = if like.is_some() {
-            "WHERE p.post_type = 'attachment' AND (p.post_title LIKE ? OR p.post_name LIKE ? OR COALESCE(att.meta_value, '') LIKE ?)"
+            "WHERE p.post_type = 'attachment' AND (p.post_title LIKE ? ESCAPE '!' OR p.post_name LIKE ? ESCAPE '!' OR COALESCE(att.meta_value, '') LIKE ? ESCAPE '!')"
         } else {
             "WHERE p.post_type = 'attachment'"
         };
