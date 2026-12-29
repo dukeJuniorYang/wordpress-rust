@@ -672,6 +672,10 @@ async fn article_list_page(
                 ));
             }
 
+            if rows.is_empty() {
+                rows = "<p>没有匹配文章。</p>".to_string();
+            }
+
             let page = payload["page"].as_i64().unwrap_or(1);
             let total_pages = payload["total_pages"].as_i64().unwrap_or(1);
             let search = payload["search"].as_str().unwrap_or_default();
