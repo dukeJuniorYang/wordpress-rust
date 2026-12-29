@@ -144,6 +144,24 @@ struct AdminPostQuery {
     status: Option<String>,
 }
 
+/// 封面候选网格的内嵌搜索与分页参数（复用媒体列表的关键词过滤与计数通路）。
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+struct CoverQuery {
+    q: Option<String>,
+    page: Option<i64>,
+}
+
+/// 封面候选网格每页条数。
+const COVER_PER_PAGE: i64 = 12;
+
+/// 封面候选分页结果：当前页候选卡片与分页上下文。
+struct CoverPickerState {
+    candidates: Vec<CoverCandidate>,
+    keyword: String,
+    page: i64,
+    total_pages: i64,
+}
+
 async fn api_admin_post_list(
     State(state): State<AppState>,
     Query(query): Query<AdminPostQuery>,
@@ -186,12 +204,19 @@ async fn admin_post_list_page(
     }
 }
 
-async fn admin_post_new_page(State(state): State<AppState>) -> Response {
-    let candidates = list_cover_candidates(&state).await;
-    Html(render_admin_post_form(None, None, None, &candidates)).into_response()
+async fn admin_post_new_page(
+    State(state): State<AppState>,
+    Query(query): Query<CoverQuery>,
+) -> Response {
+    let cover = list_cover_candidates(&state, &query).await;
+    Html(render_admin_post_form(None, None, None, &cover)).into_response()
 }
 
-async fn admin_post_edit_page(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+async fn admin_post_edit_page(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<CoverQuery>,
+) -> Response {
     match state.repo.get_post_by_id(id).await {
         Ok(Some(post)) => {
             let terms = state.repo.terms_for_post(post.id).await.unwrap_or_default();
@@ -200,12 +225,12 @@ async fn admin_post_edit_page(State(state): State<AppState>, Path(id): Path<i64>
                 .thumbnail_for_post(post.id)
                 .await
                 .unwrap_or_default();
-            let candidates = list_cover_candidates(&state).await;
+            let cover = list_cover_candidates(&state, &query).await;
             Html(render_admin_post_form(
                 Some(&post),
                 Some(terms),
                 thumbnail.as_ref(),
-                &candidates,
+                &cover,
             ))
             .into_response()
         }
@@ -1278,10 +1303,69 @@ fn build_cover_candidates(records: &[AttachmentRecord]) -> Vec<CoverCandidate> {
         .collect()
 }
 
-async fn list_cover_candidates(state: &AppState) -> Vec<CoverCandidate> {
-    match state.repo.list_attachments(None, 200, 0).await {
-        Ok(records) => build_cover_candidates(&records),
-        Err(_) => Vec::new(),
+async fn list_cover_candidates(state: &AppState, query: &CoverQuery) -> CoverPickerState {
+    let keyword = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let page = query.page.unwrap_or(1).max(1);
+    let offset = (page - 1) * COVER_PER_PAGE;
+    let total = state
+        .repo
+        .count_attachments(keyword.as_deref())
+        .await
+        .unwrap_or(0);
+    let total_pages = (total + COVER_PER_PAGE - 1) / COVER_PER_PAGE.max(1);
+    let records = state
+        .repo
+        .list_attachments(keyword.as_deref(), COVER_PER_PAGE, offset)
+        .await
+        .unwrap_or_default();
+    let candidates = build_cover_candidates(&records);
+    CoverPickerState {
+        candidates,
+        keyword: keyword.unwrap_or_default(),
+        page,
+        total_pages,
+    }
+}
+
+/// 渲染封面候选网格的分页导航；链接回到编辑页自身，并保留当前关键词。
+fn cover_pagination_links(base: &str, page: i64, total_pages: i64, q: &str) -> String {
+    if total_pages <= 1 {
+        return String::new();
+    }
+    let q_part = if q.is_empty() {
+        String::new()
+    } else {
+        format!("&q={}", util::url_encode(q))
+    };
+    let mut links = Vec::new();
+    if page > 1 {
+        links.push(format!(
+            r#"<a href="{base}?page={prev}{q}">上一页</a>"#,
+            base = html_escape(base),
+            prev = page - 1,
+            q = q_part
+        ));
+    }
+    if page < total_pages {
+        links.push(format!(
+            r#"<a href="{base}?page={next}{q}">下一页</a>"#,
+            base = html_escape(base),
+            next = page + 1,
+            q = q_part
+        ));
+    }
+    if links.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<nav class=\"pagination cover-pagination\">{}</nav>",
+            links.join(" ")
+        )
     }
 }
 
@@ -1289,7 +1373,7 @@ fn render_admin_post_form(
     post: Option<&PostRow>,
     terms: Option<Vec<TermSummary>>,
     thumbnail: Option<&AttachmentSummary>,
-    candidates: &[CoverCandidate],
+    cover: &CoverPickerState,
 ) -> String {
     let is_new = post.is_none();
     let id = post.map(|p| p.id).unwrap_or_default();
@@ -1326,7 +1410,14 @@ fn render_admin_post_form(
         None => r#"<span class="cover-empty">暂无封面</span>"#.to_string(),
     };
 
-    let candidate_cards = candidates
+    let page_path = if is_new {
+        "/admin/posts/new".to_string()
+    } else {
+        format!("/admin/posts/{id}/edit")
+    };
+
+    let candidate_cards = cover
+        .candidates
         .iter()
         .map(|candidate| {
             let active = Some(candidate.id) == thumbnail_id;
@@ -1350,6 +1441,18 @@ fn render_admin_post_form(
         .collect::<Vec<_>>()
         .join("\n");
 
+    let cover_keyword = html_escape(&cover.keyword);
+    let cover_pagination =
+        cover_pagination_links(&page_path, cover.page, cover.total_pages, &cover.keyword);
+    let cover_clear_link = if cover.keyword.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<a href="{base}" class="cover-clear-filter">清除筛选</a>"#,
+            base = html_escape(&page_path)
+        )
+    };
+
     let action = if is_new {
         "/admin/api/posts/new"
     } else {
@@ -1357,7 +1460,7 @@ fn render_admin_post_form(
     };
     format!(
         r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>文章编辑</title>
-<style>body{{max-width:760px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input,textarea{{width:100%}}textarea{{min-height:160px}}button{{margin-top:16px}}.cover-picker{{margin:12px 0;border:1px solid #ddd;border-radius:8px;padding:12px}}.cover-preview{{display:flex;align-items:center;gap:8px;margin:8px 0;min-height:80px}}.cover-preview img{{max-width:96px;max-height:80px;border-radius:4px}}.cover-empty{{color:#888}}.cover-title{{font-size:13px}}.cover-actions{{margin:8px 0}}.cover-candidates{{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}}.cover-candidate{{border:2px solid #eee;background:#fff;border-radius:6px;padding:4px;cursor:pointer;margin:0}}.cover-candidate img{{max-width:72px;max-height:60px;display:block}}.cover-candidate span{{display:block;font-size:11px;color:#555;max-width:72px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.cover-candidate.active{{border-color:#2563eb}}</style>
+<style>body{{max-width:760px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input,textarea{{width:100%}}textarea{{min-height:160px}}button{{margin-top:16px}}.cover-picker{{margin:12px 0;border:1px solid #ddd;border-radius:8px;padding:12px}}.cover-preview{{display:flex;align-items:center;gap:8px;margin:8px 0;min-height:80px}}.cover-preview img{{max-width:96px;max-height:80px;border-radius:4px}}.cover-empty{{color:#888}}.cover-title{{font-size:13px}}.cover-actions{{margin:8px 0}}.cover-candidates{{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}}.cover-candidate{{border:2px solid #eee;background:#fff;border-radius:6px;padding:4px;cursor:pointer;margin:0}}.cover-candidate img{{max-width:72px;max-height:60px;display:block}}.cover-candidate span{{display:block;font-size:11px;color:#555;max-width:72px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.cover-candidate.active{{border-color:#2563eb}}.cover-search{{display:flex;gap:8px;align-items:center;margin-bottom:8px}}.cover-search input{{flex:1;margin-top:0}}.cover-search button{{margin-top:0}}.cover-clear{{margin-left:8px}}.cover-clear-filter{{font-size:12px}}.cover-pagination{{margin-top:8px}}.cover-pagination a{{margin-right:12px}}</style>
 <body>
 <h1>{title}</h1>
 <p>最小后台骨架：当前保存标题、正文、摘要、slug、状态、类型、评论开关、关联分类标签与特色封面。</p>
@@ -1379,12 +1482,20 @@ fn render_admin_post_form(
       <button type="button" id="cover-clear" class="cover-clear">移除封面</button>
       <small>选中附件即挂接；填 0 表示解绑；留空表示不改动既有封面。</small>
     </p>
-    <div id="cover-candidates" class="cover-candidates">
-{candidate_cards}
-    </div>
   </fieldset>
   <button type="submit">保存</button>
 </form>
+<fieldset class="cover-picker">
+  <form method="get" action="{page_path}" class="cover-search">
+    <input type="text" name="q" value="{cover_keyword}" placeholder="搜索封面图片">
+    <button type="submit">搜索</button>
+    {cover_clear_link}
+  </form>
+  <div id="cover-candidates" class="cover-candidates">
+{candidate_cards}
+  </div>
+  {cover_pagination}
+</fieldset>
 <p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/media">媒体</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
 <script>
 (function(){{
@@ -1425,6 +1536,10 @@ fn render_admin_post_form(
         thumbnail_value = html_escape(&thumbnail_value),
         preview_html = preview_html,
         candidate_cards = candidate_cards,
+        page_path = html_escape(&page_path),
+        cover_keyword = cover_keyword,
+        cover_clear_link = cover_clear_link,
+        cover_pagination = cover_pagination,
         publish = selected(status == "publish"),
         draft = selected(status == "draft"),
         pending = selected(status == "pending"),
@@ -1511,5 +1626,33 @@ mod tests {
         let records = vec![record(1, "image/png", "", "无文件附件")];
         let candidates = build_cover_candidates(&records);
         assert_eq!(candidates[0].url, "");
+    }
+
+    #[test]
+    fn cover_pagination_links_keep_keyword_and_page() {
+        let html = cover_pagination_links("/admin/posts/1/edit", 2, 4, "旅行");
+        assert!(html.contains("上一页"));
+        assert!(html.contains("下一页"));
+        assert!(html.contains("?page=1&q="));
+        assert!(html.contains("?page=3&q="));
+    }
+
+    #[test]
+    fn cover_pagination_links_empty_on_single_page() {
+        assert_eq!(cover_pagination_links("/admin/posts/new", 1, 1, "x"), "");
+    }
+
+    #[test]
+    fn post_form_renders_cover_search_with_keyword() {
+        let cover = CoverPickerState {
+            candidates: Vec::new(),
+            keyword: "旅行".to_string(),
+            page: 1,
+            total_pages: 1,
+        };
+        let html = render_admin_post_form(None, None, None, &cover);
+        assert!(html.contains("name=\"q\""));
+        assert!(html.contains("value=\"旅行\""));
+        assert!(html.contains("清除筛选"));
     }
 }

@@ -141,11 +141,28 @@ try {
             $candidateUrl = "/wp-content/uploads/$candidateFile"
             Assert-True ($editHtml -match [regex]::Escape($candidateUrl)) "候选卡片含图片附件缩略图（$candidateUrl）"
         }
-        $candidateCardCount = ([regex]::Matches($editHtml, 'class="cover-candidate')).Count
+        $candidateCardCount = ([regex]::Matches($editHtml, 'class="cover-candidate( active)?"')).Count
         Assert-True ($candidateCardCount -ge 1) "候选网格渲染至少 1 个附件卡片（实际 $candidateCardCount）"
     } else {
         Assert-True $false "基线库未找到带封面的文章，无法核验编辑页预览"
     }
+
+    # 5b. 封面候选搜索：匹配关键词命中并回填，不匹配关键词清空网格并回填
+    $searchHitUrl = "$BaseUrl/admin/posts/$editPostId/edit?q=" + [uri]::EscapeDataString("封面")
+    $searchHitPage = Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 $searchHitUrl -Headers @{ Cookie = $sessionCookie }
+    $searchHitHtml = $searchHitPage.Content
+    Assert-True ($searchHitPage.StatusCode -eq 200) "带关键词访问编辑页返回 200"
+    Assert-True ($searchHitHtml -match 'name="q"') "编辑页含封面搜索框"
+    Assert-True ($searchHitHtml -match [regex]::Escape('value="封面"')) "搜索框回填当前关键词"
+    $hitCount = ([regex]::Matches($searchHitHtml, 'class="cover-candidate( active)?"')).Count
+    Assert-True ($hitCount -ge 1) "匹配关键词时候选网格保留命中附件（实际 $hitCount）"
+
+    $missUrl = "$BaseUrl/admin/posts/$editPostId/edit?q=" + [uri]::EscapeDataString("__no_such_keyword__")
+    $missPage = Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 $missUrl -Headers @{ Cookie = $sessionCookie }
+    $missHtml = $missPage.Content
+    $missCount = ([regex]::Matches($missHtml, 'class="cover-candidate( active)?"')).Count
+    Assert-True ($missCount -eq 0) "不匹配关键词时候选网格为空（实际 $missCount）"
+    Assert-True ($missHtml -match [regex]::Escape('value="__no_such_keyword__"')) "未命中时搜索框回填关键词"
 
     # 6. 新建页：候选网格 + 暂无封面占位
     $newPage = Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 "$BaseUrl/admin/posts/new" `
