@@ -9,7 +9,7 @@ use image::codecs::png::PngEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path as FsPath, PathBuf};
 
@@ -136,6 +136,49 @@ fn media_item_from_record(record: &AttachmentRecord) -> MediaItem {
         thumbnail_width: thumbnail.map(|size| size.width),
         thumbnail_height: thumbnail.map(|size| size.height),
     }
+}
+
+/// 删除附件时清点可移除的物理文件：原图 + 各派生档；被其他附件记录引用的共用文件保留。
+fn collect_removable_files(target: &AttachmentRecord, others: &[AttachmentRecord]) -> Vec<String> {
+    let metadata: AttachmentMetadata = serde_json::from_str(&target.metadata).unwrap_or_default();
+    let dir = target
+        .file_path
+        .rsplit_once('/')
+        .map(|(d, _)| d)
+        .unwrap_or("");
+
+    let mut candidates: Vec<String> = Vec::new();
+    if !target.file_path.is_empty() {
+        candidates.push(target.file_path.clone());
+    }
+    for size in metadata.sizes.values() {
+        candidates.push(join_relative(dir, &size.file));
+    }
+
+    let mut referenced: HashSet<String> = HashSet::new();
+    for other in others {
+        if other.id == target.id {
+            continue;
+        }
+        if !other.file_path.is_empty() {
+            referenced.insert(other.file_path.clone());
+        }
+        let other_meta: AttachmentMetadata =
+            serde_json::from_str(&other.metadata).unwrap_or_default();
+        let other_dir = other
+            .file_path
+            .rsplit_once('/')
+            .map(|(d, _)| d)
+            .unwrap_or("");
+        for size in other_meta.sizes.values() {
+            referenced.insert(join_relative(other_dir, &size.file));
+        }
+    }
+
+    candidates
+        .into_iter()
+        .filter(|rel| !rel.is_empty() && !referenced.contains(rel))
+        .collect()
 }
 
 fn media_item_from_stored(
@@ -831,8 +874,54 @@ pub async fn api_admin_media_delete(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Response {
+    let target = match state.repo.attachment_record_by_id(id).await {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "未找到附件" })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            error!(error = %err, "删除附件前读取记录失败");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "服务器处理附件失败" })),
+            )
+                .into_response();
+        }
+    };
+
+    let others = match state.repo.list_attachments(None, i64::MAX, 0).await {
+        Ok(records) => records,
+        Err(err) => {
+            error!(error = %err, "清点附件引用失败");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "服务器处理附件失败" })),
+            )
+                .into_response();
+        }
+    };
+
+    let removable = collect_removable_files(&target, &others);
+
     match state.repo.delete_attachment(id).await {
-        Ok(()) => Json(serde_json::json!({ "id": id, "status": "deleted" })).into_response(),
+        Ok(()) => {
+            for rel in removable {
+                let Some(rel_path) = sanitize_relative_path(&rel) else {
+                    continue;
+                };
+                let full = state.upload_dir.join(&rel_path);
+                match tokio::fs::remove_file(&full).await {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => error!(error = %err, file = %rel, "删除附件物理文件失败"),
+                }
+            }
+            Json(serde_json::json!({ "id": id, "status": "deleted" })).into_response()
+        }
         Err(RepoError::NotFound(message)) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": message })),
@@ -1258,6 +1347,59 @@ mod tests {
             "拼接后路径不得包含父目录回退段"
         );
         assert!(full.starts_with(&dir), "拼接后路径必须仍位于上传目录内");
+    }
+
+    fn attachment_record(id: i64, file_path: &str, metadata: &str) -> AttachmentRecord {
+        AttachmentRecord {
+            id,
+            title: String::new(),
+            slug: String::new(),
+            mime_type: "image/png".to_string(),
+            parent_id: 0,
+            file_path: file_path.to_string(),
+            alt: String::new(),
+            date: String::new(),
+            metadata: metadata.to_string(),
+        }
+    }
+
+    #[test]
+    fn removable_files_kept_when_referenced_by_other_attachment() {
+        let target_meta = r#"{"width":10,"height":10,"sizes":{"thumbnail":{"file":"a-150x150.png","width":150,"height":150,"mime-type":"image/png"},"medium":{"file":"a-300x300.png","width":300,"height":300,"mime-type":"image/png"}}}"#;
+        let target = attachment_record(1, "2026/12/a.png", target_meta);
+
+        // 无其他附件引用：原图与两个派生档均可删。
+        let mut free = collect_removable_files(&target, &[]);
+        free.sort();
+        assert_eq!(
+            free,
+            vec![
+                "2026/12/a-150x150.png".to_string(),
+                "2026/12/a-300x300.png".to_string(),
+                "2026/12/a.png".to_string(),
+            ]
+        );
+
+        // 另一附件原图与本附件原图同名 → 原图作为共用文件保留，派生档仍可删。
+        let sharing_original = attachment_record(2, "2026/12/a.png", "");
+        let removable = collect_removable_files(&target, &[sharing_original]);
+        assert!(
+            !removable.contains(&"2026/12/a.png".to_string()),
+            "共用原图应保留"
+        );
+        assert!(removable.contains(&"2026/12/a-150x150.png".to_string()));
+        assert!(removable.contains(&"2026/12/a-300x300.png".to_string()));
+
+        // 另一附件的派生档引用同一缩略图文件名 → 该缩略图保留，其余可删。
+        let shared_thumb_meta = r#"{"sizes":{"thumbnail":{"file":"a-150x150.png","width":150,"height":150,"mime-type":"image/png"}}}"#;
+        let sharing_thumb = attachment_record(3, "2026/12/b.png", shared_thumb_meta);
+        let removable = collect_removable_files(&target, &[sharing_thumb]);
+        assert!(
+            !removable.contains(&"2026/12/a-150x150.png".to_string()),
+            "共用缩略图应保留"
+        );
+        assert!(removable.contains(&"2026/12/a.png".to_string()));
+        assert!(removable.contains(&"2026/12/a-300x300.png".to_string()));
     }
 
     fn test_upload_dir(name: &str) -> PathBuf {

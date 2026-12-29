@@ -877,7 +877,33 @@ async fn attachment_delete_removes_record_and_meta_and_404s_missing() {
         .await
         .expect("新增附件记录失败");
 
+    repo.create_comment(
+        &CommentWriteRequest {
+            post_id: created,
+            author: "附件评论作者".to_string(),
+            content: "挂在附件下的待删评论".to_string(),
+            email: None,
+            url: None,
+            comment_ip: None,
+            agent: None,
+        },
+        true,
+    )
+    .await
+    .expect("新建附件评论失败");
+    let before_comments = repo
+        .comments_for_post(created, "asc", 50, 0)
+        .await
+        .expect("删除前读取评论失败");
+    assert_eq!(before_comments.len(), 1, "删除前附件应挂一条评论");
+
     repo.delete_attachment(created).await.expect("删除附件失败");
+
+    let after_comments = repo
+        .comments_for_post(created, "asc", 50, 0)
+        .await
+        .expect("删除后读取评论失败");
+    assert!(after_comments.is_empty(), "附件删除后其关联评论应一并清空");
 
     let list = repo
         .list_attachments(None, 100, 0)

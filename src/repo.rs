@@ -401,6 +401,11 @@ pub trait Repo: Send + Sync {
     /// 后台按 ID 取评论摘要（供编辑页回显）。
     async fn comment_admin_by_id(&self, comment_id: i64) -> RepoResult<Option<CommentSummary>>;
     async fn attachment_by_id(&self, attachment_id: i64) -> RepoResult<Option<AttachmentSummary>>;
+    /// 按 ID 取附件完整记录（含元数据 JSON），删除前清点物理文件用；不存在返回 None。
+    async fn attachment_record_by_id(
+        &self,
+        attachment_id: i64,
+    ) -> RepoResult<Option<AttachmentRecord>>;
     async fn thumbnail_for_post(&self, post_id: i64) -> RepoResult<Option<AttachmentSummary>>;
     /// 媒体列表；`query` 为 Some 时按标题、slug、文件名做模糊匹配，`limit`/`offset` 分页。
     async fn list_attachments(
@@ -2336,6 +2341,35 @@ impl Repo for MysqlRepo {
         }
     }
 
+    async fn attachment_record_by_id(
+        &self,
+        attachment_id: i64,
+    ) -> RepoResult<Option<AttachmentRecord>> {
+        let sql = format!(
+            r#"
+            SELECT CAST(p.ID AS SIGNED) AS id, p.post_title AS title, p.post_name AS slug,
+                   p.post_mime_type AS mime_type, CAST(p.post_parent AS SIGNED) AS parent_id,
+                   COALESCE(att.meta_value, '') AS file_path,
+                   COALESCE(alt.meta_value, '') AS alt,
+                   CAST(p.post_date AS CHAR) AS date,
+                   COALESCE(meta.meta_value, '') AS metadata
+            FROM {posts} p
+            LEFT JOIN {postmeta} att ON att.post_id = p.ID AND att.meta_key = '_wp_attached_file'
+            LEFT JOIN {postmeta} alt ON alt.post_id = p.ID AND alt.meta_key = '_wp_attachment_image_alt'
+            LEFT JOIN {postmeta} meta ON meta.post_id = p.ID AND meta.meta_key = '_wp_attachment_metadata'
+            WHERE p.ID = ? AND p.post_type = 'attachment'
+            LIMIT 1
+            "#,
+            posts = self.posts,
+            postmeta = self.postmeta,
+        );
+        let row = sqlx::query_as::<_, AttachmentRecord>(&sql)
+            .bind(attachment_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row)
+    }
+
     async fn thumbnail_for_post(&self, post_id: i64) -> RepoResult<Option<AttachmentSummary>> {
         let row = sqlx::query(&format!(
             r#"
@@ -2437,6 +2471,20 @@ impl Repo for MysqlRepo {
         }
         let mut tx = self.pool.begin().await?;
         sqlx::query(&format!(
+            "DELETE FROM {term_relationships} WHERE object_id = ?",
+            term_relationships = self.term_relationships,
+        ))
+        .bind(attachment_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(&format!(
+            "DELETE FROM {comments} WHERE comment_post_ID = ?",
+            comments = self.comments,
+        ))
+        .bind(attachment_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(&format!(
             "DELETE FROM {postmeta} WHERE post_id = ?",
             postmeta = self.postmeta,
         ))
@@ -2451,6 +2499,7 @@ impl Repo for MysqlRepo {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        self.recompute_term_counts().await?;
         Ok(())
     }
 
@@ -3725,6 +3774,35 @@ impl Repo for SqliteRepo {
         }
     }
 
+    async fn attachment_record_by_id(
+        &self,
+        attachment_id: i64,
+    ) -> RepoResult<Option<AttachmentRecord>> {
+        let sql = format!(
+            r#"
+            SELECT CAST(p.ID AS SIGNED) AS id, p.post_title AS title, p.post_name AS slug,
+                   p.post_mime_type AS mime_type, CAST(p.post_parent AS SIGNED) AS parent_id,
+                   COALESCE(att.meta_value, '') AS file_path,
+                   COALESCE(alt.meta_value, '') AS alt,
+                   CAST(p.post_date AS CHAR) AS date,
+                   COALESCE(meta.meta_value, '') AS metadata
+            FROM {posts} p
+            LEFT JOIN {postmeta} att ON att.post_id = p.ID AND att.meta_key = '_wp_attached_file'
+            LEFT JOIN {postmeta} alt ON alt.post_id = p.ID AND alt.meta_key = '_wp_attachment_image_alt'
+            LEFT JOIN {postmeta} meta ON meta.post_id = p.ID AND meta.meta_key = '_wp_attachment_metadata'
+            WHERE p.ID = ? AND p.post_type = 'attachment'
+            LIMIT 1
+            "#,
+            posts = self.posts,
+            postmeta = self.postmeta,
+        );
+        let row = sqlx::query_as::<_, AttachmentRecord>(&sql)
+            .bind(attachment_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row)
+    }
+
     async fn thumbnail_for_post(&self, post_id: i64) -> RepoResult<Option<AttachmentSummary>> {
         let row = sqlx::query(&format!(
             r#"
@@ -4131,6 +4209,20 @@ impl Repo for SqliteRepo {
         }
         let mut tx = self.pool.begin().await?;
         sqlx::query(&format!(
+            "DELETE FROM {term_relationships} WHERE object_id = ?",
+            term_relationships = self.term_relationships,
+        ))
+        .bind(attachment_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(&format!(
+            "DELETE FROM {comments} WHERE comment_post_ID = ?",
+            comments = self.comments,
+        ))
+        .bind(attachment_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(&format!(
             "DELETE FROM {postmeta} WHERE post_id = ?",
             postmeta = self.postmeta,
         ))
@@ -4145,6 +4237,7 @@ impl Repo for SqliteRepo {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        self.recompute_term_counts().await?;
         Ok(())
     }
 
