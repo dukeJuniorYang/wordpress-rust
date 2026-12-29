@@ -1531,4 +1531,53 @@ mod tests {
             decode_normalized(b"not an image", ImageFormat::Png).expect_err("损坏字节应解码失败");
         assert!(err.contains("图片解码失败") || err.contains("读取图片方向失败"));
     }
+
+    /// 生成一张 300×200、带指定 EXIF orientation（1..=8）标记的 JPEG 字节。
+    /// 手工在 SOI 后插入 APP1 段，TIFF IFD0 仅含 orientation 标签。
+    fn jpeg_with_exif_orientation(orientation: u16) -> Vec<u8> {
+        let base = DynamicImage::ImageRgb8(RgbImage::from_fn(300, 200, |x, y| {
+            Rgb([(x * 3 % 256) as u8, (y * 5 % 256) as u8, 128])
+        }));
+        let mut cursor = Cursor::new(Vec::new());
+        base.write_to(&mut cursor, ImageFormat::Jpeg)
+            .expect("基准 JPEG 应能编码");
+        let jpeg = cursor.into_inner();
+
+        // 最小 TIFF/EXIF IFD0，LittleEndian，仅含 orientation 标签（tag 0x112, SHORT, count 1）。
+        let mut exif = Vec::new();
+        exif.extend_from_slice(&[0x49, 0x49, 0x2A, 0x00]);
+        exif.extend_from_slice(&8u32.to_le_bytes()); // IFD0 起始偏移
+        exif.extend_from_slice(&1u16.to_le_bytes()); // 条目数
+        exif.extend_from_slice(&0x0112u16.to_le_bytes()); // orientation tag
+        exif.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        exif.extend_from_slice(&1u32.to_le_bytes()); // count
+        exif.extend_from_slice(&orientation.to_le_bytes());
+        exif.extend_from_slice(&0u16.to_le_bytes()); // 值补齐
+        exif.extend_from_slice(&0u32.to_le_bytes()); // 下一个 IFD = 0
+
+        let mut body = Vec::new();
+        body.extend_from_slice(b"Exif\x00\x00");
+        body.extend_from_slice(&exif);
+
+        let segment_len = (body.len() + 2) as u16;
+        let mut out = Vec::new();
+        out.extend_from_slice(&jpeg[0..2]); // SOI
+        out.extend_from_slice(&[0xFF, 0xE1]); // APP1
+        out.extend_from_slice(&segment_len.to_be_bytes());
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    #[test]
+    fn decode_normalized_rotates_exif_orientation_and_swaps_dimensions() {
+        let jpeg = jpeg_with_exif_orientation(6); // Rotate90
+        let img = decode_normalized(&jpeg, ImageFormat::Jpeg).expect("带 EXIF 的 JPEG 应能解码");
+        assert_eq!((img.width(), img.height()), (200, 300));
+
+        // 对照：orientation=1（NoTransforms）时尺寸保持，说明互换由方向标记驱动。
+        let upright = jpeg_with_exif_orientation(1);
+        let img1 = decode_normalized(&upright, ImageFormat::Jpeg).expect("直立 JPEG 应能解码");
+        assert_eq!((img1.width(), img1.height()), (300, 200));
+    }
 }
