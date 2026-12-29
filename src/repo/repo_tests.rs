@@ -1349,6 +1349,32 @@ async fn term_write_reuses_match_deletes_and_counts_published_posts() {
 }
 
 #[tokio::test]
+async fn default_category_cannot_be_deleted() {
+    let repo = sqlite_repo().await;
+    let options = repo.site_options().await.expect("读取站点设置失败");
+    assert!(options.default_category > 0, "种子应设置默认分类");
+    let default_term = repo
+        .get_term_by_id(options.default_category)
+        .await
+        .expect("读取默认分类失败")
+        .expect("默认分类应存在");
+    assert_eq!(default_term.taxonomy, "category");
+
+    let result = repo.delete_term(options.default_category).await;
+    assert!(
+        matches!(result, Err(RepoError::InvalidInput(_))),
+        "删除默认分类应返回 InvalidInput"
+    );
+    assert!(
+        repo.get_term_by_id(options.default_category)
+            .await
+            .expect("删除后回读失败")
+            .is_some(),
+        "默认分类在拒绝删除后应仍然存在"
+    );
+}
+
+#[tokio::test]
 async fn settings_save_and_read_back_persists_minimal_config() {
     let repo = sqlite_repo().await;
     let original = repo.site_options().await.expect("原始设置读取失败");
@@ -1558,6 +1584,24 @@ async fn post_can_be_trashed_and_deleted_permanently() {
         .await
         .expect("回收站列表读取失败");
     assert!(trash_list.iter().any(|p| p.id == id), "回收站应列出该文章");
+
+    repo.restore_post(id).await.expect("回收站恢复失败");
+    let restored = repo
+        .get_post_by_id(id)
+        .await
+        .expect("恢复后回读失败")
+        .expect("恢复后文章应仍可按 ID 读取");
+    assert_eq!(restored.status, "publish", "恢复后状态应回退为 publish");
+
+    // 非回收站文章不可再恢复；不存在文章返回 NotFound。
+    assert!(
+        matches!(repo.restore_post(id).await, Err(RepoError::InvalidInput(_))),
+        "对非回收站文章恢复应返回 InvalidInput"
+    );
+    assert!(matches!(
+        repo.restore_post(999_999).await,
+        Err(RepoError::NotFound(_))
+    ));
 
     repo.delete_post_permanently(id)
         .await

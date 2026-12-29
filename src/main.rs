@@ -66,6 +66,10 @@ async fn main() -> anyhow::Result<()> {
             .route("/admin/api/posts/new", post(api_admin_post_create))
             .route("/admin/api/posts/{id}/edit", post(api_admin_post_update))
             .route("/admin/api/posts/{id}/trash", post(api_admin_post_trash))
+            .route(
+                "/admin/api/posts/{id}/restore",
+                post(api_admin_post_restore),
+            )
             .route("/admin/api/posts/{id}/delete", post(api_admin_post_delete)),
         &state,
         Capability::ManagePosts,
@@ -536,6 +540,13 @@ async fn api_admin_post_update(
 async fn api_admin_post_trash(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     match state.repo.trash_post(id).await {
         Ok(()) => Json(serde_json::json!({ "id": id, "status": "trashed" })).into_response(),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+async fn api_admin_post_restore(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.repo.restore_post(id).await {
+        Ok(()) => Json(serde_json::json!({ "id": id, "status": "restored" })).into_response(),
         Err(err) => repo_error_response(err),
     }
 }
@@ -1711,7 +1722,10 @@ fn render_admin_post_list(post_type: &str, status: Option<&str>, posts: &[PostRo
     for post in posts {
         let actions = if post.status == "trash" {
             format!(
-                r#"<form method="post" action="/admin/api/posts/{id}/delete" style="display:inline" onsubmit="return confirm('确认永久删除？此操作不可恢复！')">
+                r#"<form method="post" action="/admin/api/posts/{id}/restore" style="display:inline">
+    <button type="submit">恢复</button>
+  </form>
+  <form method="post" action="/admin/api/posts/{id}/delete" style="display:inline" onsubmit="return confirm('确认永久删除？此操作不可恢复！')">
     <button type="submit">永久删除</button>
   </form>"#,
                 id = post.id,

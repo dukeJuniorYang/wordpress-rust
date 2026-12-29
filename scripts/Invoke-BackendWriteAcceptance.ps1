@@ -6,7 +6,7 @@
   覆盖：
     1. 登录拿会话 Cookie（预置可登录哈希，结束后回退占位符）；
     2. 文章：新建草稿 → 后台列表可查 → 更新为已发布 → 不存在文章更新返回 404；
-    3. 术语：新建标签 → 同 taxonomy 同名复用同一 term_id → 更新 → 删除 → 不存在删除 404；
+    3. 术语：新建标签 → 同 taxonomy 同名复用同一 term_id → 更新 → 删除 → 不存在删除 404；默认分类拒绝删除返回 400；
     4. 设置：读取基线 → 改动并保存 → 回读命中 → 回退基线；
     5. 清理：删除测试文章与关系、残留测试术语、设置回退、user_pass 写回占位符，基线无残留。
 
@@ -186,6 +186,18 @@ $deletedTerm = Post-Json "/admin/api/terms/$createdTermId/delete" @{}
 Assert-True ($deletedTerm.status -eq "deleted") "删除标签返回 deleted"
 $createdTermId = 0
 
+# 默认分类删除保护：被 default_category 指向的分类拒绝删除，返回 400
+$settingsNow = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers @{ Cookie = $sessionCookie }
+$defaultCatId = [int64]$settingsNow.default_category
+Assert-True ($defaultCatId -gt 0) "读取到默认分类 ID（id=$defaultCatId）"
+try {
+    $defaultDelete = Post-Json "/admin/api/terms/$defaultCatId/delete" @{}
+    Assert-True $false "默认分类删除应 400，实际 $($defaultDelete)"
+} catch {
+    $code = $_.Exception.Response.StatusCode.value__
+    Assert-True ($code -eq 400) "默认分类删除返回 400（实际 $code）"
+}
+
 try {
     $missingTerm = Post-Json "/admin/api/terms/999999/delete" @{}
     Assert-True $false "不存在标签删除应 404，实际 $($missingTerm)"
@@ -218,6 +230,13 @@ $settingsPatch = [ordered]@{
     show_on_front         = $settingsBaseline.show_on_front
     page_on_front         = $settingsBaseline.page_on_front
     page_for_posts        = $settingsBaseline.page_for_posts
+    admin_email           = $settingsBaseline.admin_email
+    default_category      = $settingsBaseline.default_category
+    page_for_privacy_policy = $settingsBaseline.page_for_privacy_policy
+    blog_public           = $settingsBaseline.blog_public
+    default_comment_status = $settingsBaseline.default_comment_status
+    thumbnail_size_w      = $settingsBaseline.thumbnail_size_w
+    thumbnail_size_h      = $settingsBaseline.thumbnail_size_h
 }
 $saved = Post-Json "/admin/api/settings" $settingsPatch
 Assert-True ($saved.status -eq "saved") "保存设置返回 saved"
@@ -265,6 +284,13 @@ try {
             show_on_front         = $settingsBaseline.show_on_front
             page_on_front         = $settingsBaseline.page_on_front
             page_for_posts        = $settingsBaseline.page_for_posts
+            admin_email           = $settingsBaseline.admin_email
+            default_category      = $settingsBaseline.default_category
+            page_for_privacy_policy = $settingsBaseline.page_for_privacy_policy
+            blog_public           = $settingsBaseline.blog_public
+            default_comment_status = $settingsBaseline.default_comment_status
+            thumbnail_size_w      = $settingsBaseline.thumbnail_size_w
+            thumbnail_size_h      = $settingsBaseline.thumbnail_size_h
         }
         Post-Json "/admin/api/settings" $restore | Out-Null
     }

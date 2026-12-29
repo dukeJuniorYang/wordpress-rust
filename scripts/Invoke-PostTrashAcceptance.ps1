@@ -7,11 +7,12 @@
     1. 登录拿会话 Cookie（预置可登录哈希，结束后回退占位符）；
     2. 新建临时文章 → 后台列表可查；
     3. 移入回收站：DB 状态置为 trash，后台 status=trash 列表可查；
-    4. 永久删除：文章行、postmeta、term_relationships 一并清除，后台列表移除；
-    5. 不存在文章移入回收站 / 永久删除均返回 404；
-    6. 清理：兜底删除残留临时文章与关联元数据、关系，user_pass 回退占位符，基线无残留。
+    4. 回收站恢复：trash 文章可恢复为 publish，非回收站文章再次恢复返回 400；
+    5. 永久删除：文章行、postmeta、term_relationships 一并清除，后台列表移除；
+    6. 不存在文章移入回收站 / 恢复 / 永久删除均返回 404；
+    7. 清理：兜底删除残留临时文章与关联元数据、关系，user_pass 回退占位符，基线无残留。
 
-  暂缓边界：回收站“恢复”（untrash）接口本期不做；永久删除不级联删除评论，也不删除 uploads 物理文件。
+  暂缓边界：恢复仅回退为 publish（不保留删除前的 draft 等原状态）；永久删除不级联删除评论，也不删除 uploads 物理文件。
 
   前置：服务已按真实库环境变量启动（默认 http://127.0.0.1:8080），MySQL 容器在运行。
   脚本不编译、不启动服务、不重建数据库；只做 HTTP 验收与临时数据清理回退。
@@ -146,7 +147,22 @@ $trashList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts?status
 $trashRow = $trashList.posts | Where-Object { $_.id -eq $createdPostId }
 Assert-True ($null -ne $trashRow) "回收站列表可查到该文章"
 
-# 7. 永久删除
+# 7. 回收站恢复
+$restored = Post-Json "/admin/api/posts/$createdPostId/restore" @{}
+Assert-True ($restored.status -eq "restored") "恢复返回 restored（id=$($restored.id)）"
+$dbRestored = (Invoke-MysqlSql "SELECT post_status FROM ${TablePrefix}posts WHERE ID=$createdPostId;" | Select-Object -Last 1).Trim()
+Assert-True ($dbRestored -eq "publish") "恢复后 DB 状态回退为 publish（实际 $dbRestored）"
+
+# 7b. 非回收站文章再次恢复应返回 400
+try {
+    Post-Json "/admin/api/posts/$createdPostId/restore" @{} | Out-Null
+    Assert-True $false "对非回收站文章恢复应返回 400"
+} catch {
+    $code = $_.Exception.Response.StatusCode.value__
+    Assert-True ($code -eq 400) "非回收站文章恢复返回 400（实际 $code）"
+}
+
+# 8. 永久删除
 $deleted = Post-Json "/admin/api/posts/$createdPostId/delete" @{}
 Assert-True ($deleted.status -eq "deleted") "永久删除返回 deleted（id=$($deleted.id)）"
 
@@ -168,6 +184,13 @@ try {
 } catch {
     $code = $_.Exception.Response.StatusCode.value__
     Assert-True ($code -eq 404) "不存在文章移入回收站返回 404（实际 $code）"
+}
+try {
+    Post-Json "/admin/api/posts/999999/restore" @{}
+    Assert-True $false "不存在文章恢复应 404"
+} catch {
+    $code = $_.Exception.Response.StatusCode.value__
+    Assert-True ($code -eq 404) "不存在文章恢复返回 404（实际 $code）"
 }
 try {
     Post-Json "/admin/api/posts/999999/delete" @{}

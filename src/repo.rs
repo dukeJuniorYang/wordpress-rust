@@ -312,6 +312,8 @@ pub trait Repo: Send + Sync {
     async fn upsert_post(&self, request: &PostWriteRequest) -> RepoResult<i64>;
     async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> RepoResult<()>;
     async fn trash_post(&self, post_id: i64) -> RepoResult<()>;
+    /// 回收站恢复：仅 `trash` 状态文章可恢复，回退为 `publish`；非回收站文章返回 InvalidInput，不存在返回 NotFound。
+    async fn restore_post(&self, post_id: i64) -> RepoResult<()>;
     async fn delete_post_permanently(&self, post_id: i64) -> RepoResult<()>;
     async fn slug_exists(&self, post_type: &str, slug: &str, exclude_id: i64) -> RepoResult<bool>;
 
@@ -1635,8 +1637,17 @@ impl Repo for MysqlRepo {
     }
 
     async fn delete_term(&self, term_id: i64) -> RepoResult<()> {
-        if self.get_term_by_id(term_id).await?.is_none() {
+        let Some(term) = self.get_term_by_id(term_id).await? else {
             return Err(RepoError::NotFound("未找到分类或标签".to_string()));
+        };
+        let options = self.site_options().await?;
+        if term.taxonomy == "category"
+            && options.default_category > 0
+            && term.id == options.default_category
+        {
+            return Err(RepoError::InvalidInput(
+                "默认分类不可删除，请先在站点设置中更换默认分类".to_string(),
+            ));
         }
         let mut tx = self.pool.begin().await?;
 
@@ -1809,6 +1820,28 @@ impl Repo for MysqlRepo {
         let now = chrono_now_string();
         sqlx::query(&format!(
             "UPDATE {posts} SET post_status = 'trash', post_modified = ?, post_modified_gmt = ? WHERE ID = ?",
+            posts = self.posts,
+        ))
+        .bind(&now)
+        .bind(&now)
+        .bind(post_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn restore_post(&self, post_id: i64) -> RepoResult<()> {
+        let Some(row) = self.get_post_by_id(post_id).await? else {
+            return Err(RepoError::NotFound("未找到文章".to_string()));
+        };
+        if row.status != "trash" {
+            return Err(RepoError::InvalidInput(
+                "仅回收站中的文章可恢复".to_string(),
+            ));
+        }
+        let now = chrono_now_string();
+        sqlx::query(&format!(
+            "UPDATE {posts} SET post_status = 'publish', post_modified = ?, post_modified_gmt = ? WHERE ID = ?",
             posts = self.posts,
         ))
         .bind(&now)
@@ -3358,6 +3391,28 @@ impl Repo for SqliteRepo {
         Ok(())
     }
 
+    async fn restore_post(&self, post_id: i64) -> RepoResult<()> {
+        let Some(row) = self.get_post_by_id(post_id).await? else {
+            return Err(RepoError::NotFound("未找到文章".to_string()));
+        };
+        if row.status != "trash" {
+            return Err(RepoError::InvalidInput(
+                "仅回收站中的文章可恢复".to_string(),
+            ));
+        }
+        let now = chrono_now_string();
+        sqlx::query(&format!(
+            "UPDATE {posts} SET post_status = 'publish', post_modified = ?, post_modified_gmt = ? WHERE ID = ?",
+            posts = self.posts,
+        ))
+        .bind(&now)
+        .bind(&now)
+        .bind(post_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn delete_post_permanently(&self, post_id: i64) -> RepoResult<()> {
         if self.get_post_by_id(post_id).await?.is_none() {
             return Err(RepoError::NotFound("未找到文章".to_string()));
@@ -3614,8 +3669,17 @@ impl Repo for SqliteRepo {
     }
 
     async fn delete_term(&self, term_id: i64) -> RepoResult<()> {
-        if self.get_term_by_id(term_id).await?.is_none() {
+        let Some(term) = self.get_term_by_id(term_id).await? else {
             return Err(RepoError::NotFound("未找到分类或标签".to_string()));
+        };
+        let options = self.site_options().await?;
+        if term.taxonomy == "category"
+            && options.default_category > 0
+            && term.id == options.default_category
+        {
+            return Err(RepoError::InvalidInput(
+                "默认分类不可删除，请先在站点设置中更换默认分类".to_string(),
+            ));
         }
         let mut tx = self.pool.begin().await?;
 
