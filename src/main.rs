@@ -194,21 +194,24 @@ struct CommentQuery {
 /// 后台评论列表每页条数。
 const COMMENT_PER_PAGE: i64 = 10;
 
-/// 把前端状态参数归一为 repo 过滤口径：approved→已审、pending→待审、其余→不过滤。
+/// 把前端状态参数归一为 repo 过滤口径：approved→已审、pending→待审、spam/trash→对应状态，其余→不过滤。
 fn comment_approved_filter(status: Option<&str>) -> Option<&str> {
     match status.map(str::trim) {
         Some("approved") => Some("1"),
         Some("pending") => Some("0"),
+        Some("spam") => Some("spam"),
+        Some("trash") => Some("trash"),
         _ => None,
     }
 }
 
 /// 后台评论状态标签与徽标样式。
 fn comment_status_badge(approved: &str) -> String {
-    if approved == "1" {
-        r#"<span class="badge badge-approved">已审</span>"#.to_string()
-    } else {
-        r#"<span class="badge badge-pending">待审</span>"#.to_string()
+    match approved {
+        "1" => r#"<span class="badge badge-approved">已审</span>"#.to_string(),
+        "spam" => r#"<span class="badge badge-pending">垃圾</span>"#.to_string(),
+        "trash" => r#"<span class="badge badge-pending">回收站</span>"#.to_string(),
+        _ => r#"<span class="badge badge-pending">待审</span>"#.to_string(),
     }
 }
 
@@ -718,7 +721,7 @@ async fn article_list_page(
 }
 
 async fn api_post_detail(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
-    match build_detail(&state, &slug).await {
+    match build_detail(&state, &slug, 1).await {
         Ok((_, Some(detail))) => Json(detail).into_response(),
         Ok((_, None)) => not_found_json("未找到文章"),
         Err(err) => repo_error_response(err),
@@ -730,7 +733,8 @@ async fn article_detail_page(
     Path(slug): Path<String>,
     Query(notice): Query<CommentNoticeQuery>,
 ) -> Response {
-    match build_detail(&state, &slug).await {
+    let comment_page = notice.comment_page.unwrap_or(1);
+    match build_detail(&state, &slug, comment_page).await {
         Ok((options, Some(detail))) => {
             Html(render_detail(&options, &detail, notice.is_awaiting())).into_response()
         }
@@ -839,6 +843,7 @@ struct ListQuery {
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 struct CommentNoticeQuery {
     comment: Option<String>,
+    comment_page: Option<i64>,
 }
 
 impl CommentNoticeQuery {
@@ -1007,6 +1012,7 @@ async fn build_list(state: &AppState, query: ListQuery) -> RepoResult<serde_json
 async fn build_detail(
     state: &AppState,
     slug: &str,
+    comment_page: i64,
 ) -> RepoResult<(SiteOptions, Option<PostDetail>)> {
     let options = state.repo.site_options().await?;
     let Some(post) = state.repo.get_post_by_slug(slug).await? else {
@@ -1014,9 +1020,14 @@ async fn build_detail(
     };
     let author = state.repo.author(post.author_id).await?;
     let terms = state.repo.terms_for_post(post.id).await?;
+    let comment_total = state.repo.count_public_comments(post.id).await?;
+    let per_page = options.comments_per_page.max(1);
+    let comment_total_pages = ((comment_total + per_page - 1) / per_page).max(1);
+    let comment_page = comment_page.max(1).min(comment_total_pages.max(1));
+    let offset = (comment_page - 1) * per_page;
     let comments = state
         .repo
-        .comments_for_post(post.id, &options.comment_order, options.comments_per_page)
+        .comments_for_post(post.id, &options.comment_order, per_page, offset)
         .await?;
     let thumbnail = state.repo.thumbnail_for_post(post.id).await?;
     let detail = to_detail(
@@ -1025,6 +1036,8 @@ async fn build_detail(
         author.display_name,
         terms,
         comments,
+        comment_page,
+        comment_total_pages,
         thumbnail,
     );
     Ok((options, Some(detail)))
@@ -1052,12 +1065,15 @@ fn to_list_item(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn to_detail(
     options: &SiteOptions,
     post: &PostRow,
     author: String,
     terms: Vec<TermSummary>,
     comments: Vec<models::CommentRow>,
+    comment_page: i64,
+    comment_total_pages: i64,
     thumbnail: Option<models::AttachmentSummary>,
 ) -> PostDetail {
     PostDetail {
@@ -1072,6 +1088,8 @@ fn to_detail(
         comment_status: post.comment_status.clone(),
         terms,
         comments,
+        comment_page,
+        comment_total_pages,
         thumbnail,
         url: post_url(options, &post.slug, post.id),
     }
@@ -1310,23 +1328,19 @@ fn render_detail(options: &SiteOptions, detail: &PostDetail, pending_notice: boo
         })
         .collect();
 
-    let comments: Vec<String> = detail
-        .comments
+    let comment_total = detail.comments.len();
+    let tree = models::build_comment_tree(detail.comments.clone());
+    let max_depth = options.thread_comments_depth.max(1);
+    let comments: Vec<String> = tree
         .iter()
-        .map(|comment| {
-            let formatted = date_fmt::format_datetime(
-                &comment.date,
-                &options.date_format,
-                &options.time_format,
-            );
-            format!(
-                r#"<li><strong>{}</strong> · {}<p>{}</p></li>"#,
-                html_escape(&comment.author),
-                html_escape(&formatted),
-                html_escape(&comment.content)
-            )
-        })
+        .map(|node| render_comment_node(node, options, 1, max_depth))
         .collect();
+    let comment_pagination = comment_front_pagination(
+        &detail.url,
+        detail.comment_page,
+        detail.comment_total_pages,
+        pending_notice,
+    );
 
     let comments_block = if detail.comment_status == "open" {
         let form = format!(
@@ -1338,9 +1352,10 @@ fn render_detail(options: &SiteOptions, detail: &PostDetail, pending_notice: boo
             slug = html_escape(&detail.slug)
         );
         format!(
-            "<h3>评论（{}）</h3><ul>{}</ul>{}",
-            comments.len(),
+            "<h3>评论（{}）</h3><ul>{}</ul>{}{}",
+            comment_total,
             comments.join(""),
+            comment_pagination,
             form
         )
     } else {
@@ -1603,6 +1618,65 @@ fn render_admin_post_list(post_type: &str, status: Option<&str>, posts: &[PostRo
     )
 }
 
+/// 递归渲染单个评论节点；`depth` 从 1 起，达到 `max_depth` 后不再向下嵌套子回复。
+fn render_comment_node(
+    node: &models::CommentNode,
+    options: &SiteOptions,
+    depth: i64,
+    max_depth: i64,
+) -> String {
+    let comment = &node.comment;
+    let formatted =
+        date_fmt::format_datetime(&comment.date, &options.date_format, &options.time_format);
+    let children_html = if depth < max_depth && !node.children.is_empty() {
+        let inner: Vec<String> = node
+            .children
+            .iter()
+            .map(|child| render_comment_node(child, options, depth + 1, max_depth))
+            .collect();
+        format!("<ul>{}</ul>", inner.join(""))
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<li><strong>{}</strong> · {}<p>{}</p>{}</li>"#,
+        html_escape(&comment.author),
+        html_escape(&formatted),
+        html_escape(&comment.content),
+        children_html
+    )
+}
+
+/// 前台评论分页导航；保留文章上下文与待审提示参数。
+fn comment_front_pagination(base: &str, page: i64, total_pages: i64, awaiting: bool) -> String {
+    if total_pages <= 1 {
+        return String::new();
+    }
+    let notice_part = if awaiting { "&comment=awaiting" } else { "" };
+    let mut links = Vec::new();
+    if page > 1 {
+        links.push(format!(
+            r#"<a href="{base}?comment_page={prev}{notice}">上一页</a>"#,
+            base = html_escape(base),
+            prev = page - 1,
+            notice = notice_part
+        ));
+    }
+    if page < total_pages {
+        links.push(format!(
+            r#"<a href="{base}?comment_page={next}{notice}">下一页</a>"#,
+            base = html_escape(base),
+            next = page + 1,
+            notice = notice_part
+        ));
+    }
+    if links.is_empty() {
+        String::new()
+    } else {
+        format!("<nav class=\"pagination\">{}</nav>", links.join(" "))
+    }
+}
+
 /// 后台评论列表分页导航；保留当前状态筛选。
 fn comment_pagination_links(
     base: &str,
@@ -1722,6 +1796,8 @@ fn render_admin_comment_list(
       <option value="all" {sel_all}>全部</option>
       <option value="approved" {sel_approved}>已审</option>
       <option value="pending" {sel_pending}>待审</option>
+      <option value="spam" {sel_spam}>垃圾</option>
+      <option value="trash" {sel_trash}>回收站</option>
     </select>
   </label>
   <button type="submit">筛选</button>
@@ -1736,6 +1812,8 @@ fn render_admin_comment_list(
         sel_all = opt("all"),
         sel_approved = opt("approved"),
         sel_pending = opt("pending"),
+        sel_spam = opt("spam"),
+        sel_trash = opt("trash"),
         rows_html = rows_html,
         pagination = pagination,
     )
@@ -2162,6 +2240,36 @@ mod tests {
     #[test]
     fn comment_pagination_links_empty_on_single_page() {
         assert_eq!(comment_pagination_links("/admin/comments", 1, 1, None), "");
+    }
+
+    #[test]
+    fn front_comment_pagination_preserves_article_context() {
+        let html = comment_front_pagination("/posts/hello-wordpress-rust", 2, 3, true);
+        assert!(html.contains("?comment_page=1"));
+        assert!(html.contains("?comment_page=3"));
+        assert!(html.contains("comment=awaiting"));
+    }
+
+    #[test]
+    fn front_comment_pagination_empty_on_single_page() {
+        assert_eq!(comment_front_pagination("/posts/x", 1, 1, false), "");
+    }
+
+    #[test]
+    fn comment_status_filter_maps_spam_and_trash() {
+        assert_eq!(comment_approved_filter(Some("spam")), Some("spam"));
+        assert_eq!(comment_approved_filter(Some("trash")), Some("trash"));
+        assert_eq!(comment_approved_filter(Some("approved")), Some("1"));
+        assert_eq!(comment_approved_filter(Some("pending")), Some("0"));
+        assert_eq!(comment_approved_filter(Some("all")), None);
+    }
+
+    #[test]
+    fn comment_badge_labels_spam_and_trash() {
+        assert!(comment_status_badge("spam").contains("垃圾"));
+        assert!(comment_status_badge("trash").contains("回收站"));
+        assert!(comment_status_badge("1").contains("已审"));
+        assert!(comment_status_badge("0").contains("待审"));
     }
 
     #[test]

@@ -21,11 +21,13 @@ fn capabilities_meta_key(usermeta_table: &str) -> String {
     format!("{prefix}capabilities")
 }
 
-/// 后台评论状态过滤子句；`approved` 仅接受 "1"/"0"，其余取值视为不过滤。
+/// 后台评论状态过滤子句；`approved` 接受 "1"/"0"/"spam"/"trash"，其余取值视为不过滤。
 fn comment_approved_clause(approved: Option<&str>) -> &'static str {
     match approved {
         Some("1") => "AND c.comment_approved = '1'",
         Some("0") => "AND c.comment_approved = '0'",
+        Some("spam") => "AND c.comment_approved = 'spam'",
+        Some("trash") => "AND c.comment_approved = 'trash'",
         _ => "",
     }
 }
@@ -329,12 +331,16 @@ pub trait Repo: Send + Sync {
         offset: i64,
     ) -> RepoResult<Vec<PostRow>>;
     async fn count_posts_by_term(&self, term_id: i64) -> RepoResult<i64>;
+    /// 前台已批准普通评论；`order` 为 asc/desc，`limit`/`offset` 按顶级评论分页。
     async fn comments_for_post(
         &self,
         post_id: i64,
         order: &str,
         limit: i64,
+        offset: i64,
     ) -> RepoResult<Vec<CommentRow>>;
+    /// 前台该文章已批准普通评论总数（不计入待审/spam/trash），用于评论分页。
+    async fn count_public_comments(&self, post_id: i64) -> RepoResult<i64>;
     /// 新建评论；`approved` 为审核判定结果，仅已批准评论计入文章 `comment_count`。
     async fn create_comment(
         &self,
@@ -1791,6 +1797,7 @@ impl Repo for MysqlRepo {
         post_id: i64,
         order: &str,
         limit: i64,
+        offset: i64,
     ) -> RepoResult<Vec<CommentRow>> {
         let order_by = if order.eq_ignore_ascii_case("desc") {
             "ORDER BY comment_date DESC, comment_ID DESC"
@@ -1801,20 +1808,36 @@ impl Repo for MysqlRepo {
             r#"
             SELECT CAST(comment_ID AS SIGNED) AS id, CAST(comment_post_ID AS SIGNED) AS post_id, comment_author AS author,
                    CAST(comment_date AS CHAR) AS date, comment_content AS content, comment_approved AS approved,
-                   comment_type
+                   comment_type, CAST(comment_parent AS SIGNED) AS parent_id
             FROM {comments}
             WHERE comment_post_ID = ? AND comment_approved = '1' AND comment_type = 'comment'
             {order_by}
-            LIMIT ?
+            LIMIT ? OFFSET ?
             "#,
             comments = self.comments,
             order_by = order_by,
         ))
         .bind(post_id)
         .bind(limit)
+        .bind(offset)
         .fetch_all(&self.pool)
         .await?;
         Ok(comments)
+    }
+
+    async fn count_public_comments(&self, post_id: i64) -> RepoResult<i64> {
+        let row = sqlx::query(&format!(
+            r#"
+            SELECT COUNT(*) AS total FROM {comments}
+            WHERE comment_post_ID = ? AND comment_approved = '1' AND comment_type = 'comment'
+            "#,
+            comments = self.comments,
+        ))
+        .bind(post_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total)
     }
 
     async fn create_comment(
@@ -3351,6 +3374,7 @@ impl Repo for SqliteRepo {
         post_id: i64,
         order: &str,
         limit: i64,
+        offset: i64,
     ) -> RepoResult<Vec<CommentRow>> {
         let order_by = if order.eq_ignore_ascii_case("desc") {
             "ORDER BY comment_date DESC, comment_ID DESC"
@@ -3361,20 +3385,36 @@ impl Repo for SqliteRepo {
             r#"
             SELECT CAST(comment_ID AS SIGNED) AS id, CAST(comment_post_ID AS SIGNED) AS post_id, comment_author AS author,
                    CAST(comment_date AS CHAR) AS date, comment_content AS content, comment_approved AS approved,
-                   comment_type
+                   comment_type, CAST(comment_parent AS SIGNED) AS parent_id
             FROM {comments}
             WHERE comment_post_ID = ? AND comment_approved = '1' AND comment_type = 'comment'
             {order_by}
-            LIMIT ?
+            LIMIT ? OFFSET ?
             "#,
             comments = self.comments,
             order_by = order_by,
         ))
         .bind(post_id)
         .bind(limit)
+        .bind(offset)
         .fetch_all(&self.pool)
         .await?;
         Ok(comments)
+    }
+
+    async fn count_public_comments(&self, post_id: i64) -> RepoResult<i64> {
+        let row = sqlx::query(&format!(
+            r#"
+            SELECT COUNT(*) AS total FROM {comments}
+            WHERE comment_post_ID = ? AND comment_approved = '1' AND comment_type = 'comment'
+            "#,
+            comments = self.comments,
+        ))
+        .bind(post_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total)
     }
 
     async fn create_comment(

@@ -150,7 +150,7 @@ async fn detail_returns_published_post_with_terms_comments_and_thumbnail() {
         .await
         .expect("文章分类标签读取失败");
     let comments = repo
-        .comments_for_post(post.id, "asc", 50)
+        .comments_for_post(post.id, "asc", 50, 0)
         .await
         .expect("评论读取失败");
     let thumbnail = repo
@@ -179,7 +179,7 @@ async fn created_comment_appears_in_approved_list_and_updates_count() {
         .expect("文章详情查询失败")
         .expect("首篇文章应存在");
     let before = repo
-        .comments_for_post(post.id, "asc", 50)
+        .comments_for_post(post.id, "asc", 50, 0)
         .await
         .expect("评论读取失败");
     let before_count = post.comment_count;
@@ -202,7 +202,7 @@ async fn created_comment_appears_in_approved_list_and_updates_count() {
     assert!(comment_id > 0);
 
     let after = repo
-        .comments_for_post(post.id, "asc", 50)
+        .comments_for_post(post.id, "asc", 50, 0)
         .await
         .expect("回读评论失败");
     assert_eq!(after.len(), before.len() + 1);
@@ -220,6 +220,36 @@ async fn created_comment_appears_in_approved_list_and_updates_count() {
         .expect("文章回读失败")
         .expect("文章应存在");
     assert_eq!(updated.comment_count, before_count + 1);
+}
+
+#[tokio::test]
+async fn public_comment_count_pagination_offset_and_parent_id() {
+    let repo = sqlite_repo().await;
+    let post = repo
+        .get_post_by_slug("hello-wordpress-rust")
+        .await
+        .expect("文章详情查询失败")
+        .expect("首篇文章应存在");
+
+    let total = repo
+        .count_public_comments(post.id)
+        .await
+        .expect("公开评论计数失败");
+    assert_eq!(total, 2);
+
+    let first = repo
+        .comments_for_post(post.id, "asc", 1, 0)
+        .await
+        .expect("首页评论读取失败");
+    let second = repo
+        .comments_for_post(post.id, "asc", 1, 1)
+        .await
+        .expect("次页评论读取失败");
+    assert_eq!(first.len(), 1);
+    assert_eq!(second.len(), 1);
+    assert_ne!(first[0].id, second[0].id);
+    assert!(first.iter().all(|c| c.parent_id == 0));
+    assert!(second.iter().all(|c| c.parent_id == 0));
 }
 
 #[tokio::test]
@@ -557,7 +587,7 @@ async fn created_comment_persists_email_url_ip_agent_and_keeps_public_view_desen
     );
 
     let public = repo
-        .comments_for_post(post.id, "asc", 50)
+        .comments_for_post(post.id, "asc", 50, 0)
         .await
         .expect("前台评论读取失败");
     let created = public

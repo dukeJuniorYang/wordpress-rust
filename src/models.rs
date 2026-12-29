@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// 内置默认允许上传的扩展名全集（小写，逗号分隔）：图片 + 受控文档。
 pub const DEFAULT_ALLOWED_UPLOAD_MIMES: &str =
@@ -282,6 +283,66 @@ pub struct CommentRow {
     pub content: String,
     pub approved: String,
     pub comment_type: String,
+    pub parent_id: i64,
+}
+
+/// 嵌套评论树节点；仅领域/视图层使用，不承接 DB 行映射。
+#[derive(Clone, Debug, Serialize)]
+pub struct CommentNode {
+    #[serde(flatten)]
+    pub comment: CommentRow,
+    pub children: Vec<CommentNode>,
+}
+
+/// 把扁平评论行按 `comment_parent` 组装为嵌套树；父评论缺失或 `parent_id=0` 时作为根节点。
+/// 子节点顺序沿用入参顺序（查询已按日期/ID 排序）。
+pub fn build_comment_tree(rows: Vec<CommentRow>) -> Vec<CommentNode> {
+    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    let mut nodes: HashMap<i64, CommentNode> = HashMap::new();
+    for r in rows {
+        nodes.insert(
+            r.id,
+            CommentNode {
+                comment: r,
+                children: Vec::new(),
+            },
+        );
+    }
+    let mut child_ids: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut root_ids: Vec<i64> = Vec::new();
+    for id in &ids {
+        let parent = nodes[id].comment.parent_id;
+        if parent != 0 && nodes.contains_key(&parent) {
+            child_ids.entry(parent).or_default().push(*id);
+        } else {
+            root_ids.push(*id);
+        }
+    }
+
+    fn assemble(
+        node_id: i64,
+        nodes: &HashMap<i64, CommentNode>,
+        child_ids: &HashMap<i64, Vec<i64>>,
+    ) -> CommentNode {
+        let base = &nodes[&node_id];
+        let children = child_ids
+            .get(&node_id)
+            .map(|ids| {
+                ids.iter()
+                    .map(|child_id| assemble(*child_id, nodes, child_ids))
+                    .collect()
+            })
+            .unwrap_or_default();
+        CommentNode {
+            comment: base.comment.clone(),
+            children,
+        }
+    }
+
+    root_ids
+        .iter()
+        .map(|id| assemble(*id, &nodes, &child_ids))
+        .collect()
 }
 
 /// 后台评论列表摘要：额外带上所属文章标题，供后台列表展示。
@@ -419,6 +480,8 @@ pub struct PostDetail {
     pub comment_status: String,
     pub terms: Vec<TermSummary>,
     pub comments: Vec<CommentRow>,
+    pub comment_page: i64,
+    pub comment_total_pages: i64,
     pub thumbnail: Option<AttachmentSummary>,
     pub url: String,
 }
@@ -584,5 +647,49 @@ mod tests {
             "",
             ""
         ));
+    }
+
+    fn row(id: i64, parent_id: i64, author: &str) -> CommentRow {
+        CommentRow {
+            id,
+            post_id: 1,
+            author: author.to_string(),
+            date: "2026-01-01 10:00:00".to_string(),
+            content: format!("c{id}"),
+            approved: "1".to_string(),
+            comment_type: "comment".to_string(),
+            parent_id,
+        }
+    }
+
+    #[test]
+    fn builds_nested_tree_from_parent_children_links() {
+        let rows = vec![
+            row(1, 0, "甲"),
+            row(2, 1, "乙"),
+            row(3, 1, "丙"),
+            row(4, 2, "丁"),
+        ];
+        let tree = build_comment_tree(rows);
+        assert_eq!(tree.len(), 1);
+        let root = &tree[0];
+        assert_eq!(root.comment.id, 1);
+        assert_eq!(root.children.len(), 2);
+        assert_eq!(root.children[0].comment.id, 2);
+        assert_eq!(root.children[1].comment.id, 3);
+        assert_eq!(root.children[0].children.len(), 1);
+        assert_eq!(root.children[0].children[0].comment.id, 4);
+    }
+
+    #[test]
+    fn orphan_parent_falls_back_to_root_and_order_preserved() {
+        // 父评论缺失（parent_id 指向不存在的评论）时作为根节点，不丢失内容。
+        let rows = vec![row(2, 999, "乙"), row(1, 0, "甲"), row(3, 0, "丙")];
+        let tree = build_comment_tree(rows);
+        assert_eq!(tree.len(), 3);
+        assert_eq!(tree[0].comment.id, 2);
+        assert_eq!(tree[1].comment.id, 1);
+        assert_eq!(tree[2].comment.id, 3);
+        assert!(tree[0].children.is_empty());
     }
 }
