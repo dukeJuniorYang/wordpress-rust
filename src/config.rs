@@ -1,7 +1,7 @@
 use std::env;
 use std::path::PathBuf;
 
-/// 数据库后端类型。当前只接通 SQLite 样例库；MySQL/MariaDB 连接装配契约先固定。
+/// 数据库后端类型。SQLite 样例库与 MySQL/MariaDB 双侧适配器均已接通，由配置识别后端。
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum DatabaseBackend {
