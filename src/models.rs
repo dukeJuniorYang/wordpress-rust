@@ -376,6 +376,13 @@ pub struct CommentWriteRequest {
     pub content: String,
 }
 
+/// 后台评论编辑请求：回写作者与内容。
+#[derive(Clone, Debug, Deserialize)]
+pub struct CommentEditRequest {
+    pub author: String,
+    pub content: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

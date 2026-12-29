@@ -75,6 +75,15 @@ async fn main() -> anyhow::Result<()> {
         .route("/admin/api/settings", post(api_admin_settings_save))
         .route("/admin/comments", get(admin_comment_list_page))
         .route("/admin/api/comments", get(api_admin_comment_list))
+        .route("/admin/comments/{id}/edit", get(admin_comment_edit_page))
+        .route(
+            "/admin/api/comments/{id}/edit",
+            post(api_admin_comment_update),
+        )
+        .route(
+            "/admin/api/comments/{id}/delete",
+            post(api_admin_comment_delete),
+        )
         .route(
             "/admin/api/comments/{id}/approve",
             post(api_admin_comment_approve),
@@ -360,6 +369,49 @@ async fn api_admin_comment_unapprove(
 ) -> Response {
     match state.repo.set_comment_approved(id, false).await {
         Ok(()) => Json(serde_json::json!({ "id": id, "status": "unapproved" })).into_response(),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+async fn admin_comment_edit_page(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.repo.comment_admin_by_id(id).await {
+        Ok(Some(comment)) => Html(render_admin_comment_edit_form(&comment)).into_response(),
+        Ok(None) => not_found_html("未找到评论"),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+async fn api_admin_comment_update(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let author = form
+        .get("author")
+        .map(|v| v.trim())
+        .unwrap_or_default()
+        .to_string();
+    let content = form
+        .get("content")
+        .map(|v| v.trim())
+        .unwrap_or_default()
+        .to_string();
+    if content.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "评论内容不能为空" })),
+        )
+            .into_response();
+    }
+    match state.repo.update_comment(id, &author, &content).await {
+        Ok(()) => Redirect::to("/admin/comments").into_response(),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+async fn api_admin_comment_delete(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.repo.delete_comment(id).await {
+        Ok(()) => Json(serde_json::json!({ "id": id, "status": "deleted" })).into_response(),
         Err(err) => repo_error_response(err),
     }
 }
@@ -1503,7 +1555,7 @@ fn render_admin_comment_list(
                 "—".to_string()
             };
             let badge = comment_status_badge(&c.approved);
-            let action = if c.approved == "1" {
+            let approve_action = if c.approved == "1" {
                 format!(
                     r#"<form method="post" action="/admin/api/comments/{id}/unapprove" style="display:inline" onsubmit="return confirm('确认驳回该评论？')"><button type="submit">驳回</button></form>"#,
                     id = c.id,
@@ -1514,6 +1566,11 @@ fn render_admin_comment_list(
                     id = c.id,
                 )
             };
+            let action = format!(
+                r#"{approve} <a href="/admin/comments/{id}/edit">编辑</a> <form method="post" action="/admin/api/comments/{id}/delete" style="display:inline" onsubmit="return confirm('确认永久删除该评论？')"><button type="submit">删除</button></form>"#,
+                approve = approve_action,
+                id = c.id,
+            );
             format!(
                 r#"<tr>
 <td>{id}</td>
@@ -1568,6 +1625,37 @@ fn render_admin_comment_list(
         sel_pending = opt("pending"),
         rows_html = rows_html,
         pagination = pagination,
+    )
+}
+
+fn render_admin_comment_edit_form(comment: &CommentSummary) -> String {
+    let author = html_escape(&comment.author);
+    let content = html_escape(&comment.content);
+    let post_label = if comment.post_title.is_empty() {
+        format!("文章 {}", comment.post_id)
+    } else {
+        comment.post_title.clone()
+    };
+    let status = comment_status_badge(&comment.approved);
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>编辑评论</title>
+<style>body{{max-width:720px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:10px 0}}input,textarea{{width:100%}}.badge{{display:inline-block;padding:2px 8px;border-radius:6px;font-size:12px}}</style>
+<body>
+<h1>编辑评论</h1>
+<p>所属：{post_label} · 状态：{status}</p>
+<form method="post" action="/admin/api/comments/{id}/edit">
+  <label>作者<input name="author" value="{author}"></label>
+  <label>内容<textarea name="content" rows="6">{content}</textarea></label>
+  <button type="submit">保存</button>
+  <a href="/admin/comments">取消</a>
+</form>
+<p><a href="/admin/comments">返回评论列表</a></p>
+</body></html>"#,
+        id = comment.id,
+        post_label = html_escape(&post_label),
+        author = author,
+        content = content,
+        status = status,
     )
 }
 
@@ -1993,5 +2081,44 @@ mod tests {
         assert!(html.contains("示例文章"));
         assert!(html.contains("读者甲"));
         assert!(html.contains("第一条留言"));
+    }
+
+    #[test]
+    fn comment_list_renders_edit_and_delete_actions() {
+        let records = vec![CommentSummary {
+            id: 7,
+            post_id: 1,
+            post_title: "示例文章".to_string(),
+            author: "读者甲".to_string(),
+            date: "2026-01-01 10:00:00".to_string(),
+            content: "第一条留言".to_string(),
+            approved: "1".to_string(),
+            comment_type: "comment".to_string(),
+        }];
+        let html = render_admin_comment_list(&records, None, Some("all"), 1, 1);
+        assert!(html.contains("/admin/comments/7/edit"));
+        assert!(html.contains("/admin/api/comments/7/delete"));
+        assert!(html.contains("编辑"));
+        assert!(html.contains("删除"));
+    }
+
+    #[test]
+    fn comment_edit_form_renders_author_and_content() {
+        let comment = CommentSummary {
+            id: 7,
+            post_id: 1,
+            post_title: "示例文章".to_string(),
+            author: "读者甲".to_string(),
+            date: "2026-01-01 10:00:00".to_string(),
+            content: "第一条留言".to_string(),
+            approved: "1".to_string(),
+            comment_type: "comment".to_string(),
+        };
+        let html = render_admin_comment_edit_form(&comment);
+        assert!(html.contains("name=\"author\""));
+        assert!(html.contains("name=\"content\""));
+        assert!(html.contains("读者甲"));
+        assert!(html.contains("第一条留言"));
+        assert!(html.contains("/admin/api/comments/7/edit"));
     }
 }

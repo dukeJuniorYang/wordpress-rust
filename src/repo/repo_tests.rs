@@ -337,6 +337,104 @@ async fn approve_missing_comment_returns_not_found() {
 }
 
 #[tokio::test]
+async fn update_comment_writes_back_author_and_content() {
+    let repo = sqlite_repo().await;
+    let post = repo
+        .get_post_by_slug("hello-wordpress-rust")
+        .await
+        .expect("文章详情查询失败")
+        .expect("首篇文章应存在");
+    let comment_id = repo
+        .create_comment(&CommentWriteRequest {
+            post_id: post.id,
+            author: "原作者".to_string(),
+            content: "原始内容".to_string(),
+        })
+        .await
+        .expect("评论新建失败");
+
+    repo.update_comment(comment_id, " 改后作者 ", "改后内容")
+        .await
+        .expect("评论编辑失败");
+
+    let updated = repo
+        .comment_admin_by_id(comment_id)
+        .await
+        .expect("评论回读失败")
+        .expect("编辑后的评论应存在");
+    assert_eq!(updated.author, "改后作者");
+    assert_eq!(updated.content, "改后内容");
+
+    repo.delete_comment(comment_id).await.expect("清理删除失败");
+}
+
+#[tokio::test]
+async fn delete_approved_comment_decrements_post_count() {
+    let repo = sqlite_repo().await;
+    let approved = repo
+        .list_admin_comments(Some("1"), 10, 0)
+        .await
+        .expect("已审列表读取失败");
+    let target = approved.first().expect("样例库应有一条已审评论");
+    let post_before = repo
+        .get_post_by_id(target.post_id)
+        .await
+        .expect("文章回读失败")
+        .expect("文章应存在");
+    let count_before = post_before.comment_count;
+
+    repo.delete_comment(target.id)
+        .await
+        .expect("删除已审评论失败");
+
+    let post_after = repo
+        .get_post_by_id(target.post_id)
+        .await
+        .expect("文章回读失败")
+        .expect("文章应存在");
+    assert_eq!(post_after.comment_count, count_before - 1);
+    let missing = repo.comment_admin_by_id(target.id).await.expect("回读失败");
+    assert!(missing.is_none(), "删除后不应再查到该评论");
+}
+
+#[tokio::test]
+async fn delete_pending_comment_keeps_post_count() {
+    let repo = sqlite_repo().await;
+    let pending = repo
+        .list_admin_comments(Some("0"), 10, 0)
+        .await
+        .expect("待审列表读取失败");
+    let target = pending.first().expect("样例库应有一条待审评论");
+    let post_before = repo
+        .get_post_by_id(target.post_id)
+        .await
+        .expect("文章回读失败")
+        .expect("文章应存在");
+    let count_before = post_before.comment_count;
+
+    repo.delete_comment(target.id)
+        .await
+        .expect("删除待审评论失败");
+
+    let post_after = repo
+        .get_post_by_id(target.post_id)
+        .await
+        .expect("文章回读失败")
+        .expect("文章应存在");
+    assert_eq!(
+        post_after.comment_count, count_before,
+        "删除待审评论不应改变文章计数"
+    );
+}
+
+#[tokio::test]
+async fn delete_missing_comment_returns_not_found() {
+    let repo = sqlite_repo().await;
+    let result = repo.delete_comment(999999).await;
+    assert!(matches!(result, Err(RepoError::NotFound(_))));
+}
+
+#[tokio::test]
 async fn attachment_can_be_created_and_listed_with_metadata() {
     let repo = sqlite_repo().await;
     let before = repo

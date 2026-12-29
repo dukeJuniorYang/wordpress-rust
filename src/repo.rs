@@ -340,6 +340,12 @@ pub trait Repo: Send + Sync {
     /// 后台审核评论：`approved=true` 批准（待审→已审，文章计数 +1），`false` 驳回（已审→待审，计数 -1）；
     /// 状态未变时幂等不重复计数；仅作用于普通评论（`comment_type='comment'`），不存在返回 404。
     async fn set_comment_approved(&self, comment_id: i64, approved: bool) -> RepoResult<()>;
+    /// 后台编辑评论：回写作者与内容；仅普通评论，不存在返回 404。
+    async fn update_comment(&self, comment_id: i64, author: &str, content: &str) -> RepoResult<()>;
+    /// 永久删除评论；删除已批准评论时同步回退文章 `comment_count`；仅普通评论，不存在返回 404。
+    async fn delete_comment(&self, comment_id: i64) -> RepoResult<()>;
+    /// 后台按 ID 取评论摘要（供编辑页回显）。
+    async fn comment_admin_by_id(&self, comment_id: i64) -> RepoResult<Option<CommentSummary>>;
     async fn attachment_by_id(&self, attachment_id: i64) -> RepoResult<Option<AttachmentSummary>>;
     async fn thumbnail_for_post(&self, post_id: i64) -> RepoResult<Option<AttachmentSummary>>;
     /// 媒体列表；`query` 为 Some 时按标题、slug、文件名做模糊匹配，`limit`/`offset` 分页。
@@ -1809,6 +1815,95 @@ impl Repo for MysqlRepo {
         Ok(())
     }
 
+    async fn update_comment(&self, comment_id: i64, author: &str, content: &str) -> RepoResult<()> {
+        let row = sqlx::query(&format!(
+            "SELECT comment_type AS comment_type FROM {comments} WHERE comment_ID = ?",
+            comments = self.comments,
+        ))
+        .bind(comment_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let row = match row {
+            Some(row) => row,
+            None => return Err(RepoError::NotFound("未找到评论".to_string())),
+        };
+        let comment_type: String = row.try_get("comment_type")?;
+        if comment_type != "comment" {
+            return Err(RepoError::InvalidInput("仅支持普通评论编辑".to_string()));
+        }
+        sqlx::query(&format!(
+            "UPDATE {comments} SET comment_author = ?, comment_content = ? WHERE comment_ID = ?",
+            comments = self.comments,
+        ))
+        .bind(author.trim())
+        .bind(content)
+        .bind(comment_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_comment(&self, comment_id: i64) -> RepoResult<()> {
+        let row = sqlx::query(&format!(
+            r#"SELECT CAST(c.comment_post_ID AS SIGNED) AS post_id, c.comment_approved AS approved,
+                      c.comment_type AS comment_type
+               FROM {comments} c WHERE c.comment_ID = ?"#,
+            comments = self.comments,
+        ))
+        .bind(comment_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let row = match row {
+            Some(row) => row,
+            None => return Err(RepoError::NotFound("未找到评论".to_string())),
+        };
+        let post_id: i64 = row.try_get("post_id")?;
+        let approved: String = row.try_get("approved")?;
+        let comment_type: String = row.try_get("comment_type")?;
+        if comment_type != "comment" {
+            return Err(RepoError::InvalidInput("仅支持普通评论删除".to_string()));
+        }
+
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&format!(
+            "DELETE FROM {comments} WHERE comment_ID = ?",
+            comments = self.comments,
+        ))
+        .bind(comment_id)
+        .execute(&mut *tx)
+        .await?;
+
+        if approved == "1" {
+            sqlx::query(&format!(
+                "UPDATE {posts} SET comment_count = comment_count - 1 WHERE ID = ?",
+                posts = self.posts,
+            ))
+            .bind(post_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn comment_admin_by_id(&self, comment_id: i64) -> RepoResult<Option<CommentSummary>> {
+        let row = sqlx::query_as::<_, CommentSummary>(&format!(
+            r#"SELECT CAST(c.comment_ID AS SIGNED) AS id, CAST(c.comment_post_ID AS SIGNED) AS post_id,
+                      COALESCE(p.post_title, '') AS post_title, c.comment_author AS author,
+                      CAST(c.comment_date AS CHAR) AS date, c.comment_content AS content,
+                      c.comment_approved AS approved, c.comment_type AS comment_type
+               FROM {comments} c
+               LEFT JOIN {posts} p ON p.ID = c.comment_post_ID
+               WHERE c.comment_ID = ? AND c.comment_type = 'comment'"#,
+            comments = self.comments,
+            posts = self.posts,
+        ))
+        .bind(comment_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
     async fn attachment_by_id(&self, attachment_id: i64) -> RepoResult<Option<AttachmentSummary>> {
         let row = sqlx::query(&format!(
             r#"
@@ -3218,6 +3313,95 @@ impl Repo for SqliteRepo {
 
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn update_comment(&self, comment_id: i64, author: &str, content: &str) -> RepoResult<()> {
+        let row = sqlx::query(&format!(
+            "SELECT comment_type AS comment_type FROM {comments} WHERE comment_ID = ?",
+            comments = self.comments,
+        ))
+        .bind(comment_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let row = match row {
+            Some(row) => row,
+            None => return Err(RepoError::NotFound("未找到评论".to_string())),
+        };
+        let comment_type: String = row.try_get("comment_type")?;
+        if comment_type != "comment" {
+            return Err(RepoError::InvalidInput("仅支持普通评论编辑".to_string()));
+        }
+        sqlx::query(&format!(
+            "UPDATE {comments} SET comment_author = ?, comment_content = ? WHERE comment_ID = ?",
+            comments = self.comments,
+        ))
+        .bind(author.trim())
+        .bind(content)
+        .bind(comment_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn delete_comment(&self, comment_id: i64) -> RepoResult<()> {
+        let row = sqlx::query(&format!(
+            r#"SELECT CAST(c.comment_post_ID AS SIGNED) AS post_id, c.comment_approved AS approved,
+                      c.comment_type AS comment_type
+               FROM {comments} c WHERE c.comment_ID = ?"#,
+            comments = self.comments,
+        ))
+        .bind(comment_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let row = match row {
+            Some(row) => row,
+            None => return Err(RepoError::NotFound("未找到评论".to_string())),
+        };
+        let post_id: i64 = row.try_get("post_id")?;
+        let approved: String = row.try_get("approved")?;
+        let comment_type: String = row.try_get("comment_type")?;
+        if comment_type != "comment" {
+            return Err(RepoError::InvalidInput("仅支持普通评论删除".to_string()));
+        }
+
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(&format!(
+            "DELETE FROM {comments} WHERE comment_ID = ?",
+            comments = self.comments,
+        ))
+        .bind(comment_id)
+        .execute(&mut *tx)
+        .await?;
+
+        if approved == "1" {
+            sqlx::query(&format!(
+                "UPDATE {posts} SET comment_count = comment_count - 1 WHERE ID = ?",
+                posts = self.posts,
+            ))
+            .bind(post_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn comment_admin_by_id(&self, comment_id: i64) -> RepoResult<Option<CommentSummary>> {
+        let row = sqlx::query_as::<_, CommentSummary>(&format!(
+            r#"SELECT CAST(c.comment_ID AS SIGNED) AS id, CAST(c.comment_post_ID AS SIGNED) AS post_id,
+                      COALESCE(p.post_title, '') AS post_title, c.comment_author AS author,
+                      CAST(c.comment_date AS CHAR) AS date, c.comment_content AS content,
+                      c.comment_approved AS approved, c.comment_type AS comment_type
+               FROM {comments} c
+               LEFT JOIN {posts} p ON p.ID = c.comment_post_ID
+               WHERE c.comment_ID = ? AND c.comment_type = 'comment'"#,
+            comments = self.comments,
+            posts = self.posts,
+        ))
+        .bind(comment_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
     }
 
     async fn list_attachments(
