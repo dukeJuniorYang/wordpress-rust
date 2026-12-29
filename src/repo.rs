@@ -601,11 +601,18 @@ impl SqliteRepo {
 
             CREATE INDEX IF NOT EXISTS {posts}_type_status_date ON {posts} (post_type, post_status, post_date, ID);
             CREATE INDEX IF NOT EXISTS {posts}_post_author ON {posts} (post_author);
+            CREATE INDEX IF NOT EXISTS {posts}_post_name ON {posts} (post_name);
+            CREATE INDEX IF NOT EXISTS {posts}_post_type ON {posts} (post_type);
+            CREATE INDEX IF NOT EXISTS {posts}_post_parent ON {posts} (post_parent);
             CREATE INDEX IF NOT EXISTS {users}_user_login ON {users} (user_login);
             CREATE INDEX IF NOT EXISTS {users}_user_nicename ON {users} (user_nicename);
+            CREATE INDEX IF NOT EXISTS {term_taxonomy}_term_id ON {term_taxonomy} (term_id);
             CREATE INDEX IF NOT EXISTS {term_taxonomy}_taxonomy ON {term_taxonomy} (taxonomy);
             CREATE INDEX IF NOT EXISTS {term_relationships}_tt ON {term_relationships} (term_taxonomy_id, object_id);
             CREATE INDEX IF NOT EXISTS {postmeta}_post_key ON {postmeta} (post_id, meta_key);
+            CREATE INDEX IF NOT EXISTS {postmeta}_meta_key ON {postmeta} (meta_key);
+            CREATE INDEX IF NOT EXISTS {comments}_comment_post_ID ON {comments} (comment_post_ID);
+            CREATE INDEX IF NOT EXISTS {comments}_comment_approved ON {comments} (comment_approved);
             "#,
             options = self.options,
             users = self.users,
