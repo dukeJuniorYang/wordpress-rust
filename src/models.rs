@@ -663,6 +663,9 @@ pub struct CommentWriteRequest {
     /// 关联注册用户 ID；前台访客评论为 0，登录用户评论通路后续接线。
     #[serde(default)]
     pub user_id: i64,
+    /// 父评论 ID（`comment_parent`）；0 为顶级评论。提交时校验父评论存在且同属一篇文章。
+    #[serde(default)]
+    pub parent_id: i64,
 }
 
 /// 后台评论编辑请求：回写作者与内容。

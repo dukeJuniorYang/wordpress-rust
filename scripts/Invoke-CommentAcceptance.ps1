@@ -35,6 +35,12 @@ Resolve-RegressionConfig
 $ErrorActionPreference = "Stop"
 $failures = New-Object System.Collections.Generic.List[string]
 $createdCommentId = 0
+$childCommentId = 0
+$orphanCommentId = 0
+$escapedChildAuthor = ""
+$escapedChildContent = ""
+$escapedOrphanAuthor = ""
+$escapedOrphanContent = ""
 
 function Assert-True([bool]$condition, [string]$message) {
     if ($condition) {
@@ -65,8 +71,9 @@ function Get-ResponseHeader($response, [string]$name) {
     return $null
 }
 
-function Post-CommentForm([string]$slug, [string]$author, [string]$content) {
+function Post-CommentForm([string]$slug, [string]$author, [string]$content, [int64]$parentId = 0) {
     $body = "author=" + [uri]::EscapeDataString($author) + "&content=" + [uri]::EscapeDataString($content)
+    if ($parentId -gt 0) { $body += "&comment_parent=" + $parentId }
     Invoke-WebRequest -UseBasicParsing -Method Post "$BaseUrl/posts/$slug/comments" `
         -ContentType "application/x-www-form-urlencoded" -Body $body -MaximumRedirection 0
 }
@@ -126,6 +133,34 @@ Assert-True ($approved -eq 1) "新评论为已批准 comment 类型"
 $countAfter = Get-Scalar "SELECT comment_count FROM ${TablePrefix}posts WHERE ID=$openPostId;"
 Assert-True ($countAfter -eq $baselineCount + 1) "文章评论计数同步 +1（基线 $baselineCount，当前 $countAfter）"
 
+# 6.1 提交子评论（挂在父评论下），核验 parent_id 归属
+$childAuthor = "回归子评论"
+$childContent = "回复父级的临时留言"
+try {
+    Post-CommentForm $OpenSlug $childAuthor $childContent $createdCommentId | Out-Null
+} catch {
+    # 303 跳转由异常通道捕获，此处只需落库结果
+}
+$escapedChildAuthor = $childAuthor.Replace("'", "''")
+$escapedChildContent = $childContent.Replace("'", "''")
+$childCommentId = Get-Scalar "SELECT comment_ID FROM ${TablePrefix}comments WHERE comment_post_ID=$openPostId AND comment_author='$escapedChildAuthor' AND comment_content='$escapedChildContent' ORDER BY comment_ID DESC LIMIT 1;"
+Assert-True ($childCommentId -gt 0) "子评论已落库（id=$childCommentId）"
+$childParent = Get-Scalar "SELECT comment_parent FROM ${TablePrefix}comments WHERE comment_ID=$childCommentId;"
+Assert-True ($childParent -eq $createdCommentId) "子评论挂在父评论下（parent=$childParent，期望 $createdCommentId）"
+
+# 6.2 提交指向不存在父评论的回复，应回落为顶级评论（parent_id=0）
+$orphanAuthor = "回归孤儿回复"
+$orphanContent = "指向不存在父级的临时留言"
+try {
+    Post-CommentForm $OpenSlug $orphanAuthor $orphanContent 999999999 | Out-Null
+} catch { }
+$escapedOrphanAuthor = $orphanAuthor.Replace("'", "''")
+$escapedOrphanContent = $orphanContent.Replace("'", "''")
+$orphanCommentId = Get-Scalar "SELECT comment_ID FROM ${TablePrefix}comments WHERE comment_post_ID=$openPostId AND comment_author='$escapedOrphanAuthor' AND comment_content='$escapedOrphanContent' ORDER BY comment_ID DESC LIMIT 1;"
+Assert-True ($orphanCommentId -gt 0) "非法父级回复已落库（id=$orphanCommentId）"
+$orphanParent = Get-Scalar "SELECT comment_parent FROM ${TablePrefix}comments WHERE comment_ID=$orphanCommentId;"
+Assert-True ($orphanParent -eq 0) "父评论不存在时回落顶级评论（parent=$orphanParent，期望 0）"
+
 # 7. 关闭评论文章提交返回 403
 try {
     $resp = Post-CommentForm $ClosedSlug $MarkerAuthor $MarkerContent
@@ -155,11 +190,15 @@ try {
 
 # 10. 清理：删除临时评论并回退评论计数
 try {
-    if ($createdCommentId -gt 0) {
-        Invoke-MysqlSql "DELETE FROM ${TablePrefix}comments WHERE comment_ID=$createdCommentId;" | Out-Null
+    foreach ($cid in @($createdCommentId, $childCommentId, $orphanCommentId)) {
+        if ($cid -gt 0) {
+            Invoke-MysqlSql "DELETE FROM ${TablePrefix}comments WHERE comment_ID=$cid;" | Out-Null
+        }
     }
     # 兜底：清理任何残留标记评论
     Invoke-MysqlSql "DELETE FROM ${TablePrefix}comments WHERE comment_author='$escapedAuthor' AND comment_content='$escapedContent';" | Out-Null
+    Invoke-MysqlSql "DELETE FROM ${TablePrefix}comments WHERE comment_author='$escapedChildAuthor' AND comment_content='$escapedChildContent';" | Out-Null
+    Invoke-MysqlSql "DELETE FROM ${TablePrefix}comments WHERE comment_author='$escapedOrphanAuthor' AND comment_content='$escapedOrphanContent';" | Out-Null
     Invoke-MysqlSql "UPDATE ${TablePrefix}posts SET comment_count=$baselineCount WHERE ID=$openPostId;" | Out-Null
 } finally {
     # 即便中断也尝试回退计数，避免基线漂移

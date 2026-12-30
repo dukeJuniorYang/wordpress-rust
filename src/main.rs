@@ -1098,9 +1098,13 @@ async fn article_detail_page(
 ) -> Response {
     let comment_page = notice.comment_page.unwrap_or(1);
     match build_detail(&state, &slug, comment_page).await {
-        Ok((options, Some(detail))) => {
-            Html(render_detail(&options, &detail, notice.is_awaiting())).into_response()
-        }
+        Ok((options, Some(detail))) => Html(render_detail(
+            &options,
+            &detail,
+            notice.is_awaiting(),
+            notice.replyto,
+        ))
+        .into_response(),
         Ok((_, None)) => not_found_html("未找到文章"),
         Err(err) => repo_error_response(err),
     }
@@ -1141,6 +1145,19 @@ async fn comment_submit(
 
     let email = form.get("email").map(|v| v.trim().to_string());
     let url = form.get("url").map(|v| v.trim().to_string());
+    let parent_raw = form
+        .get("comment_parent")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    let parent_id = if parent_raw > 0 {
+        match state.repo.comment_post_id(parent_raw).await {
+            Ok(Some(pid)) if pid == post.id => parent_raw,
+            Ok(_) => 0,
+            Err(err) => return repo_error_response(err),
+        }
+    } else {
+        0
+    };
     let agent = headers
         .get(axum::http::header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -1157,6 +1174,7 @@ async fn comment_submit(
         comment_ip: Some(client_ip),
         agent,
         user_id: 0,
+        parent_id,
     };
 
     let options = match state.repo.site_options().await {
@@ -1226,6 +1244,7 @@ struct ListQuery {
 struct CommentNoticeQuery {
     comment: Option<String>,
     comment_page: Option<i64>,
+    replyto: Option<i64>,
 }
 
 impl CommentNoticeQuery {
@@ -1754,7 +1773,12 @@ fn render_term_list(payload: &serde_json::Value) -> String {
     )
 }
 
-fn render_detail(options: &SiteOptions, detail: &PostDetail, pending_notice: bool) -> String {
+fn render_detail(
+    options: &SiteOptions,
+    detail: &PostDetail,
+    pending_notice: bool,
+    replyto: Option<i64>,
+) -> String {
     let formatted_date =
         date_fmt::format_datetime(&detail.date, &options.date_format, &options.time_format);
     let formatted_modified =
@@ -1796,14 +1820,19 @@ fn render_detail(options: &SiteOptions, detail: &PostDetail, pending_notice: boo
         pending_notice,
     );
 
+    let parent_field = replyto
+        .map(|pid| format!(r#"<input type="hidden" name="comment_parent" value="{pid}">"#))
+        .unwrap_or_default();
     let comments_block = if detail.comment_status == "open" {
         let form = format!(
             r#"<form method="post" action="/posts/{slug}/comments" class="comment-form">
+  {parent_field}
   <label>姓名 <input name="author" required maxlength="60"></label>
   <label>评论 <textarea name="content" required rows="4"></textarea></label>
   <button type="submit">提交评论</button>
 </form>"#,
-            slug = html_escape(&detail.slug)
+            slug = html_escape(&detail.slug),
+            parent_field = parent_field,
         );
         format!(
             "<h3>评论（{}）</h3><ul>{}</ul>{}{}",
@@ -2328,11 +2357,12 @@ fn render_comment_node(
         String::new()
     };
     format!(
-        r#"<li><strong>{}</strong> · {}<p>{}</p>{}</li>"#,
+        r#"<li><strong>{}</strong> · {} <a href="?replyto={cid}">回复</a><p>{}</p>{}</li>"#,
         html_escape(&comment.author),
         html_escape(&formatted),
         html_escape(&comment.content),
-        children_html
+        children_html,
+        cid = comment.id,
     )
 }
 

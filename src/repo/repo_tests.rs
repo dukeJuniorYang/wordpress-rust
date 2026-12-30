@@ -213,6 +213,7 @@ async fn created_comment_appears_in_approved_list_and_updates_count() {
                 comment_ip: None,
                 agent: None,
                 user_id: 0,
+                parent_id: 0,
             },
             CommentVerdict::Approved,
         )
@@ -272,6 +273,82 @@ async fn public_comment_count_pagination_offset_and_parent_id() {
 }
 
 #[tokio::test]
+async fn child_comment_persists_parent_and_comment_post_id_resolves_post() {
+    let repo = sqlite_repo().await;
+    let post = repo
+        .get_post_by_slug("hello-wordpress-rust")
+        .await
+        .expect("文章详情查询失败")
+        .expect("首篇文章应存在");
+
+    let parent_id = repo
+        .create_comment(
+            &CommentWriteRequest {
+                post_id: post.id,
+                author: "父评论者".into(),
+                content: "父级留言".into(),
+                email: None,
+                url: None,
+                comment_ip: None,
+                agent: None,
+                user_id: 0,
+                parent_id: 0,
+            },
+            CommentVerdict::Approved,
+        )
+        .await
+        .expect("父评论落库失败");
+
+    let child_id = repo
+        .create_comment(
+            &CommentWriteRequest {
+                post_id: post.id,
+                author: "子评论者".into(),
+                content: "回复父级留言".into(),
+                email: None,
+                url: None,
+                comment_ip: None,
+                agent: None,
+                user_id: 0,
+                parent_id,
+            },
+            CommentVerdict::Approved,
+        )
+        .await
+        .expect("子评论落库失败");
+
+    let comments = repo
+        .comments_for_post(post.id, "asc", 50, 0)
+        .await
+        .expect("评论回读失败");
+    let parent = comments
+        .iter()
+        .find(|c| c.id == parent_id)
+        .expect("父评论应在列表");
+    let child = comments
+        .iter()
+        .find(|c| c.id == child_id)
+        .expect("子评论应在列表");
+    assert_eq!(parent.parent_id, 0);
+    assert_eq!(child.parent_id, parent_id);
+
+    assert_eq!(
+        repo.comment_post_id(parent_id).await.expect("归属查询失败"),
+        Some(post.id)
+    );
+    assert_eq!(
+        repo.comment_post_id(child_id).await.expect("归属查询失败"),
+        Some(post.id)
+    );
+    assert_eq!(
+        repo.comment_post_id(i64::MAX)
+            .await
+            .expect("缺失归属查询失败"),
+        None
+    );
+}
+
+#[tokio::test]
 async fn pending_comment_does_not_increment_count_and_history_reflects_approval() {
     let repo = sqlite_repo().await;
     let post = repo
@@ -292,6 +369,7 @@ async fn pending_comment_does_not_increment_count_and_history_reflects_approval(
                 comment_ip: None,
                 agent: None,
                 user_id: 0,
+                parent_id: 0,
             },
             CommentVerdict::Pending,
         )
@@ -355,6 +433,7 @@ async fn spam_comment_is_persisted_and_not_counted_as_public() {
                 comment_ip: None,
                 agent: None,
                 user_id: 0,
+                parent_id: 0,
             },
             CommentVerdict::Spam,
         )
@@ -416,6 +495,7 @@ async fn comment_history_registered_user_matches_by_user_id() {
             comment_ip: None,
             agent: None,
             user_id: uid,
+            parent_id: 0,
         },
         CommentVerdict::Approved,
     )
@@ -465,6 +545,7 @@ async fn comment_history_guest_matches_author_and_email_pair() {
             comment_ip: None,
             agent: None,
             user_id: 0,
+            parent_id: 0,
         },
         CommentVerdict::Approved,
     )
@@ -509,6 +590,7 @@ async fn comment_history_empty_email_falls_back_to_author() {
             comment_ip: None,
             agent: None,
             user_id: 0,
+            parent_id: 0,
         },
         CommentVerdict::Approved,
     )
@@ -730,6 +812,7 @@ async fn update_comment_writes_back_author_and_content() {
                 comment_ip: None,
                 agent: None,
                 user_id: 0,
+                parent_id: 0,
             },
             CommentVerdict::Approved,
         )
@@ -771,6 +854,7 @@ async fn created_comment_persists_email_url_ip_agent_and_keeps_public_view_desen
                 comment_ip: Some("203.0.113.9".to_string()),
                 agent: Some("rust-test-agent/1.0".to_string()),
                 user_id: 0,
+                parent_id: 0,
             },
             CommentVerdict::Approved,
         )
@@ -1102,6 +1186,7 @@ async fn attachment_delete_removes_record_and_meta_and_404s_missing() {
             comment_ip: None,
             agent: None,
             user_id: 0,
+            parent_id: 0,
         },
         CommentVerdict::Approved,
     )

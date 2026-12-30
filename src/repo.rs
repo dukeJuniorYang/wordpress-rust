@@ -447,6 +447,8 @@ pub trait Repo: Send + Sync {
         request: &CommentWriteRequest,
         verdict: CommentVerdict,
     ) -> RepoResult<i64>;
+    /// 按评论 ID 查所属文章 ID；父评论归属校验用，不限审核状态；未命中返回 `Ok(None)`。
+    async fn comment_post_id(&self, comment_id: i64) -> RepoResult<Option<i64>>;
     /// 按邮箱查注册用户 ID（对齐 WP `get_user_by('email')`）；未命中返回 `Ok(None)`。
     async fn user_id_by_email(&self, email: &str) -> RepoResult<Option<i64>>;
     /// 曾批准作者豁免查询，对齐 WP `check_comment()` 口径：
@@ -2498,7 +2500,7 @@ impl Repo for MysqlRepo {
                 comment_post_ID, comment_author, comment_author_email, comment_author_url,
                 comment_author_IP, comment_agent, comment_date, comment_date_gmt,
                 comment_content, comment_approved, comment_type, comment_parent, user_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'comment', 0, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'comment', ?, ?)
             "#,
             comments = self.comments,
         )))
@@ -2512,6 +2514,7 @@ impl Repo for MysqlRepo {
         .bind(&now)
         .bind(&request.content)
         .bind(approved_flag)
+        .bind(request.parent_id)
         .bind(request.user_id)
         .execute(&mut *tx)
         .await?;
@@ -2533,6 +2536,17 @@ impl Repo for MysqlRepo {
 
         tx.commit().await?;
         Ok(comment_id)
+    }
+
+    async fn comment_post_id(&self, comment_id: i64) -> RepoResult<Option<i64>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT CAST(comment_post_ID AS SIGNED) AS post_id FROM {comments} WHERE comment_ID = ? LIMIT 1",
+            comments = self.comments,
+        )))
+        .bind(comment_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.try_get::<i64, _>("post_id")).transpose()?)
     }
 
     async fn user_id_by_email(&self, email: &str) -> RepoResult<Option<i64>> {
@@ -4866,7 +4880,7 @@ impl Repo for SqliteRepo {
                 comment_post_ID, comment_author, comment_author_email, comment_author_url,
                 comment_author_IP, comment_agent, comment_date, comment_date_gmt,
                 comment_content, comment_approved, comment_type, comment_parent, user_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'comment', 0, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'comment', ?, ?)
             "#,
             comments = self.comments,
         )))
@@ -4880,6 +4894,7 @@ impl Repo for SqliteRepo {
         .bind(&now)
         .bind(&request.content)
         .bind(approved_flag)
+        .bind(request.parent_id)
         .bind(request.user_id)
         .execute(&mut *tx)
         .await?;
@@ -4901,6 +4916,17 @@ impl Repo for SqliteRepo {
 
         tx.commit().await?;
         Ok(comment_id)
+    }
+
+    async fn comment_post_id(&self, comment_id: i64) -> RepoResult<Option<i64>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT CAST(comment_post_ID AS SIGNED) AS post_id FROM {comments} WHERE comment_ID = ? LIMIT 1",
+            comments = self.comments,
+        )))
+        .bind(comment_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.try_get::<i64, _>("post_id")).transpose()?)
     }
 
     async fn user_id_by_email(&self, email: &str) -> RepoResult<Option<i64>> {
