@@ -54,13 +54,7 @@ function Assert-True([bool]$condition, [string]$message) {
 }
 
 function Invoke-MysqlSql([string]$sql) {
-    $docker = "C:\Program Files\Docker\Docker\resources\bin\docker.exe"
-    $mysqlArgs = @(
-        "exec", "-i", $Container, "mysql",
-        "-u", $DbUser, "-p$DbPassword", $DbName,
-        "--default-character-set=utf8mb4"
-    )
-    $sql | & $docker @mysqlArgs
+    Invoke-DbQuery $sql
 }
 
 function Get-Scalar([string]$sql) {

@@ -12,7 +12,7 @@
     6. 清理：删除全部临时评论，回退 user_pass 占位符。
 
   前置：服务已按真实库环境变量启动（默认 http://127.0.0.1:8080），MySQL 容器在运行。
-  脚本不编译、不启动服务、不重建数据库；临时数据作者/内容均用 ASCII，规避 docker exec 中文编码问题。
+  脚本不编译、不启动服务、不重建数据库；临时数据作者/内容均用 ASCII，规避 stdin 中文编码问题。
 
 .EXAMPLE
   pwsh -File scripts/Invoke-CommentThreadPaginationAcceptance.ps1
@@ -50,12 +50,7 @@ function Assert-True([bool]$condition, [string]$message) {
 }
 
 function Invoke-MysqlSql([string]$sql) {
-    $mysqlArgs = @(
-        "exec", "-i", $Container, "mysql",
-        "-u", $DbUser, "-p$DbPassword", $DbName,
-        "--default-character-set=utf8mb4"
-    )
-    $sql | & docker @mysqlArgs
+    Invoke-DbQuery $sql
 }
 
 function Get-Scalar([string]$sql) {

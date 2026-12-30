@@ -122,6 +122,9 @@ if ($Regression) {
         }
     }
 
+    # 回归脚本经 db_query 二进制 TCP 直连库；先构建该辅助 bin（target/debug），脚本经 common 解析路径。
+    Invoke-Step "cargo build --bin db_query" { cargo build --bin db_query }
+
     $scripts = Get-ChildItem -Path $PSScriptRoot -Filter "Invoke-*Acceptance.ps1" | Sort-Object Name
     Write-Host "`n==> 真实库回归脚本 $($scripts.Count) 条" -ForegroundColor Cyan
     foreach ($script in $scripts) {

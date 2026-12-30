@@ -35,7 +35,7 @@ $ErrorActionPreference = "Stop"
 $failures = New-Object System.Collections.Generic.List[string]
 $tempPageId = 0
 
-# 临时页面全部使用 ASCII 标题/内容，避免中文经 docker 标准输入落库编码导致按名清理失效。
+# 临时页面全部使用 ASCII 标题/内容，避免中文经 stdin 落库编码导致按名清理失效。
 $tempSlug = "reg-blog-page"
 $tempMarker = "TEMP_BLOG_PAGE_MARKER"
 
@@ -49,12 +49,7 @@ function Assert-True([bool]$condition, [string]$message) {
 }
 
 function Invoke-MysqlSql([string]$sql) {
-    $mysqlArgs = @(
-        "exec", "-i", $Container, "mysql",
-        "-u", "root", "-p$DbRootPassword", $DbName,
-        "--default-character-set=utf8mb4"
-    )
-    $sql | & docker @mysqlArgs
+    Invoke-DbQuery $sql
 }
 
 function Get-Scalar([string]$sql) {

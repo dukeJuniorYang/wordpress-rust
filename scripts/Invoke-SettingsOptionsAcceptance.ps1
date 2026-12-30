@@ -48,12 +48,7 @@ function Assert-True([bool]$condition, [string]$message) {
 }
 
 function Invoke-MysqlSql([string]$sql) {
-    $mysqlArgs = @(
-        "exec", "-i", $Container, "mysql",
-        "-u", $DbUser, "-p$DbPassword", $DbName,
-        "--default-character-set=utf8mb4"
-    )
-    $sql | & docker @mysqlArgs
+    Invoke-DbQuery $sql
 }
 
 function Get-ResponseHeader($response, [string]$name) {

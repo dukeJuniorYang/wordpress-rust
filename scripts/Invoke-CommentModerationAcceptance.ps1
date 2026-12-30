@@ -42,12 +42,7 @@ function Assert-True([bool]$condition, [string]$message) {
 }
 
 function Invoke-MysqlSql([string]$sql) {
-    $mysqlArgs = @(
-        "exec", "-i", $Container, "mysql",
-        "-u", "root", "-p$DbRootPassword", $DbName,
-        "--default-character-set=utf8mb4"
-    )
-    $sql | & docker @mysqlArgs
+    Invoke-DbQuery $sql
 }
 
 function Get-Scalar([string]$sql) {
@@ -99,7 +94,7 @@ $originalModeration = Get-Option "comment_moderation"
 $originalKeys = Get-Option "moderation_keys"
 Write-Host "基线：评论 $baselineComments 条，文章 $openPostId 计数 $baselineCount"
 
-# ASCII 标记作者，避免中文经 docker 标准输入落库编码导致按名清理失效。
+# ASCII 标记作者，避免中文经 stdin 落库编码导致按名清理失效。
 $authorA = "reg-pending-visitor"
 $contentA = "pending note without keyword"
 $authorB = "reg-keyword-visitor"

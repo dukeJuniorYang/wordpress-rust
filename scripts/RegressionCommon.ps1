@@ -54,4 +54,45 @@ function Resolve-RegressionConfig {
             }
         }
     }
+
+    # 把连接相关脚本变量同步回进程环境变量，供 db_query 二进制子进程继承（env 缺失时回填）。
+    $envSync = [ordered]@{
+        DbName         = "DB_NAME"
+        DbUser         = "DB_USER"
+        DbPassword     = "DB_PASSWORD"
+        DbRootPassword = "DB_ROOT_PASSWORD"
+        TablePrefix    = "WP_TABLE_PREFIX"
+    }
+    foreach ($entry in $envSync.GetEnumerator()) {
+        $varName = $entry.Key
+        $envName = $entry.Value
+        if (Test-Path "Variable:\$varName") {
+            $value = Get-Variable -Name $varName -ValueOnly
+            if (-not [string]::IsNullOrWhiteSpace($value) -and [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($envName))) {
+                [Environment]::SetEnvironmentVariable($envName, $value)
+            }
+        }
+    }
+}
+
+# 回归编排专用 SQL 执行器（Rust 二进制，经 TCP 直连 MySQL/MariaDB，不再走 docker exec）。
+$RegressionDbQueryBin = $null
+
+function Get-DbQueryBin {
+    if ($RegressionDbQueryBin) { return $RegressionDbQueryBin }
+    if (-not [string]::IsNullOrWhiteSpace($env:WP_DB_QUERY_BIN)) {
+        $RegressionDbQueryBin = $env:WP_DB_QUERY_BIN
+        return $RegressionDbQueryBin
+    }
+    $binaryName = if ($IsWindows) { "db_query.exe" } else { "db_query" }
+    $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
+    $RegressionDbQueryBin = Join-Path $repoRoot (Join-Path "target/debug" $binaryName)
+    return $RegressionDbQueryBin
+}
+
+# 经 stdin 把一条 SQL 交给 db_query 二进制执行，返回 stdout 行（与原 docker exec mysql 口径一致）。
+function Invoke-DbQuery {
+    param([string]$sql)
+    $bin = Get-DbQueryBin
+    $sql | & $bin
 }
