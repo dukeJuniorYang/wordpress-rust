@@ -1,0 +1,43 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+# S1 静态门禁：仅 fmt / clippy / 单元与集成测试，不接数据库、不起后台进程。
+# 门禁逻辑只维护在 scripts/Invoke-Gate.ps1，本工作流不复制 fmt/clippy/test 判断。
+# S2 真实库回归、S3 release 构建归档尚未接线（见 docs/16 §2）。
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (stable, clippy, rustfmt)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: System C compiler (SQLite bundled)
+        run: sudo apt-get update && sudo apt-get install -y gcc
+
+      - name: Install PowerShell 7 (Linux runner)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wget apt-transport-https
+          wget -q "https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/packages-microsoft-prod.deb" -O /tmp/pwsh.deb
+          sudo dpkg -i /tmp/pwsh.deb
+          sudo apt-get update
+          sudo apt-get install -y powershell
+
+      - name: Format check (cargo fmt --check)
+        run: pwsh -File scripts/Invoke-Gate.ps1 -SkipClippy -SkipTest
+
+      - name: Clippy (cargo clippy --all-targets)
+        run: pwsh -File scripts/Invoke-Gate.ps1 -SkipFmt -SkipTest
+
+      - name: Unit / integration tests (cargo test)
+        run: pwsh -File scripts/Invoke-Gate.ps1 -SkipFmt -SkipClippy
