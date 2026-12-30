@@ -1925,6 +1925,8 @@ async fn settings_save_and_read_back_persists_minimal_config() {
         moderation_keys: "spam, casino".to_string(),
         comment_max_links: 2,
         disallowed_keys: "viagra, casino".to_string(),
+        comments_notify: true,
+        moderation_notify: false,
         admin_email: "admin@example.test".to_string(),
         default_category: 2,
         page_for_privacy_policy: 3,
@@ -1956,6 +1958,8 @@ async fn settings_save_and_read_back_persists_minimal_config() {
     assert_eq!(updated.moderation_keys, "spam, casino");
     assert_eq!(updated.comment_max_links, 2);
     assert_eq!(updated.disallowed_keys, "viagra, casino");
+    assert!(updated.comments_notify);
+    assert!(!updated.moderation_notify);
     assert_eq!(updated.admin_email, "admin@example.test");
     assert_eq!(updated.default_category, 2);
     assert_eq!(updated.page_for_privacy_policy, 3);
@@ -2375,6 +2379,8 @@ impl SettingsWriteTestExt for SiteOptions {
             moderation_keys: self.moderation_keys,
             comment_max_links: self.comment_max_links,
             disallowed_keys: self.disallowed_keys,
+            comments_notify: self.comments_notify,
+            moderation_notify: self.moderation_notify,
             admin_email: self.admin_email,
             default_category: self.default_category,
             page_for_privacy_policy: self.page_for_privacy_policy,

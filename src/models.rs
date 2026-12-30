@@ -39,6 +39,10 @@ pub struct SiteOptions {
     pub comment_max_links: i64,
     /// 不允许评论关键词（换行 / 空白分隔）；命中任一即标记为垃圾（对齐 WP `disallowed_keys`）。
     pub disallowed_keys: String,
+    /// 新评论发布后通知管理员（对齐 WP `comments_notify`，缺省开启）。
+    pub comments_notify: bool,
+    /// 评论进入待审时通知管理员（对齐 WP `moderation_notify`，缺省开启）。
+    pub moderation_notify: bool,
     /// 站点管理员邮箱（对齐 WP `admin_email`）。
     pub admin_email: String,
     /// 新文章默认分类 ID（对齐 WP `default_category`；缺省 1，即未分类）。
@@ -579,6 +583,12 @@ pub struct SettingsWriteRequest {
     /// 不允许评论关键词（`disallowed_keys`）。
     #[serde(default)]
     pub disallowed_keys: String,
+    /// 新评论发布后通知管理员（`comments_notify`，缺省开启；库内无记录时读取侧视为开）。
+    #[serde(default)]
+    pub comments_notify: bool,
+    /// 评论进入待审时通知管理员（`moderation_notify`，缺省开启；库内无记录时读取侧视为开）。
+    #[serde(default)]
+    pub moderation_notify: bool,
     /// 站点管理员邮箱（`admin_email`）。
     #[serde(default)]
     pub admin_email: String,

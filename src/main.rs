@@ -1,7 +1,7 @@
 use wordpress_rust::{
     auth, config, date_fmt,
     error::{RepoError, RepoResult},
-    logging, media, models, repo, request_trace, state, util,
+    logging, mail, media, models, repo, request_trace, state, util,
 };
 
 use auth::AdminAuth;
@@ -14,11 +14,15 @@ use axum::{
     routing::{get, post},
 };
 use config::{AppConfig, DatabaseBackend};
+use mail::{
+    NotificationKind, NullMailer, build_comment_approved_notify, build_comment_moderation_notify,
+    comment_notification_kind,
+};
 use models::{
-    AttachmentRecord, AttachmentSummary, Author, Capability, CommentSummary, CommentWriteRequest,
-    PostDetail, PostListItem, PostRow, PostWriteRequest, SettingsWriteRequest, SiteOptions,
-    TermSummary, TermWriteRequest, count_comment_links, decide_comment_verdict, disallowed_key_hit,
-    moderation_key_hit,
+    AttachmentRecord, AttachmentSummary, Author, Capability, CommentSummary, CommentVerdict,
+    CommentWriteRequest, PostDetail, PostListItem, PostRow, PostWriteRequest, SettingsWriteRequest,
+    SiteOptions, TermSummary, TermWriteRequest, count_comment_links, decide_comment_verdict,
+    disallowed_key_hit, moderation_key_hit,
 };
 use repo::{MysqlRepo, Repo, SqliteRepo};
 use std::collections::HashMap;
@@ -40,11 +44,14 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let auth = Arc::new(AdminAuth::new());
+    // 一期邮件通道未接真实 SMTP：注入空发送器；后续接入时按 `MailConfig::enabled()` 切换实现。
+    let mailer: Arc<dyn mail::Mailer> = Arc::new(NullMailer);
     let state = AppState {
         repo,
         auth: auth.clone(),
         upload_dir: config.upload_dir.clone(),
         trusted_proxies: config.trusted_proxies.clone(),
+        mailer,
     };
 
     // 前台与登录/退出无需鉴权；后台按路由组能力分组放行（见 T-08-3 / Q8）。
@@ -1226,6 +1233,7 @@ async fn comment_submit(
 
     match state.repo.create_comment(&request, verdict).await {
         Ok(_) => {
+            send_comment_notification(&state, &options, &post, &request, verdict).await;
             let target = if verdict.counts_as_approved() {
                 format!("/posts/{}", slug)
             } else {
@@ -1234,6 +1242,54 @@ async fn comment_submit(
             Redirect::to(&target).into_response()
         }
         Err(err) => repo_error_response(err),
+    }
+}
+
+/// 按评论判定结果与站点通知开关组装管理员邮件并交发送端口；收件人为空或开关关闭时不发信。
+///
+/// 一期发送端口为空实现，此处只完成决策与邮件构建，真实 SMTP 外发随通道切片后置。
+async fn send_comment_notification(
+    state: &AppState,
+    options: &SiteOptions,
+    post: &PostRow,
+    request: &CommentWriteRequest,
+    verdict: CommentVerdict,
+) {
+    let Some(kind) =
+        comment_notification_kind(verdict, options.comments_notify, options.moderation_notify)
+    else {
+        return;
+    };
+    let recipient = options.admin_email.trim().to_string();
+    if recipient.is_empty() {
+        return;
+    }
+    let home = options.home.trim().trim_end_matches('/');
+    let post_url = if home.is_empty() {
+        format!("/posts/{}", post.slug)
+    } else {
+        format!("{}/posts/{}", home, post.slug)
+    };
+    let mail = match kind {
+        NotificationKind::Approved => build_comment_approved_notify(
+            &options.title,
+            &post.title,
+            &request.author,
+            &request.content,
+            &post_url,
+            &recipient,
+        ),
+        NotificationKind::Moderation => build_comment_moderation_notify(
+            &options.title,
+            &post.title,
+            &request.author,
+            &request.content,
+            &post_url,
+            &recipient,
+        ),
+    };
+    if let Err(err) = state.mailer.send(&mail).await {
+        tracing::warn!(error = %err, "评论通知邮件发送失败");
     }
 }
 
@@ -1940,6 +1996,8 @@ fn render_settings_page(options: &SiteOptions) -> String {
     <label>审核黑名单关键词（换行 / 空白分隔）<textarea name="moderation_keys" rows="3">{moderation_keys}</textarea></label>
     <label>单条评论最多外链数（0 不限制）<input name="comment_max_links" type="number" min="0" value="{max_links}"></label>
     <label>不允许评论关键词（换行 / 空白分隔，命中标记为垃圾）<textarea name="disallowed_keys" rows="3">{disallowed_keys}</textarea></label>
+    <label><input type="checkbox" name="comments_notify" value="1" {comments_notify_checked}> 新评论发布后通知管理员</label>
+    <label><input type="checkbox" name="moderation_notify" value="1" {moderation_notify_checked}> 评论进入待审时通知管理员</label>
   </section>
   <section><h2>隐私</h2>
     <label>隐私政策页页面 ID<input name="page_for_privacy_policy" type="number" min="0" value="{privacy_page}"></label>
@@ -2000,6 +2058,16 @@ fn render_settings_page(options: &SiteOptions) -> String {
         moderation_keys = html_escape(&options.moderation_keys),
         max_links = options.comment_max_links,
         disallowed_keys = html_escape(&options.disallowed_keys),
+        comments_notify_checked = if options.comments_notify {
+            "checked"
+        } else {
+            ""
+        },
+        moderation_notify_checked = if options.moderation_notify {
+            "checked"
+        } else {
+            ""
+        },
         privacy_page = options.page_for_privacy_policy,
         posts_per_page = options.posts_per_page,
         show_posts = selected(options.show_on_front == "posts"),

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::auth::AdminAuth;
+use crate::mail::Mailer;
 use crate::repo::Repo;
 
 /// Axum 全局状态。字段对装配层与处理器可见，构造在 `main.rs` 完成。
@@ -14,4 +15,6 @@ pub struct AppState {
     pub upload_dir: PathBuf,
     /// 可信反向代理 IP 清单（空 = 不信任代理，IP 恒取直连地址）。
     pub trusted_proxies: Vec<String>,
+    /// 邮件发送端口；一期缺省为空实现，真实 SMTP 通道后置。
+    pub mailer: Arc<dyn Mailer>,
 }

@@ -94,6 +94,8 @@ function New-Patch($baseline, [hashtable]$overrides) {
         moderation_keys             = $baseline.moderation_keys
         comment_max_links            = $baseline.comment_max_links
         disallowed_keys             = $baseline.disallowed_keys
+        comments_notify             = $baseline.comments_notify
+        moderation_notify           = $baseline.moderation_notify
         admin_email                 = $baseline.admin_email
         default_category            = $baseline.default_category
         page_for_privacy_policy     = $baseline.page_for_privacy_policy
@@ -155,6 +157,8 @@ try {
         large_size_h            = 700
         comment_max_links       = 2
         disallowed_keys         = "casino"
+        comments_notify         = $false
+        moderation_notify       = $true
     }
     $save = Post-Json "/admin/api/settings" $patch
     Assert-True ($save.status -eq "saved") "保存新选项返回 saved（实际 $($save.status)）"
@@ -173,6 +177,8 @@ try {
     Assert-True ($updated.large_size_h -eq 700) "大尺寸高回读一致（实际 $($updated.large_size_h)）"
     Assert-True ($updated.comment_max_links -eq 2) "外链阈值回读一致（实际 $($updated.comment_max_links)）"
     Assert-True ($updated.disallowed_keys -eq "casino") "不允许关键词回读一致（实际 $($updated.disallowed_keys)）"
+    Assert-True (-not $updated.comments_notify) "新评论通知开关关闭已落库（实际 $($updated.comments_notify)）"
+    Assert-True ($updated.moderation_notify) "待审通知开关开启已落库（实际 $($updated.moderation_notify)）"
 
     # 4. 非法枚举与负值归一化。
     $badPatch = New-Patch $updated @{
@@ -226,6 +232,8 @@ Assert-True ($restored.large_size_w -eq $baseline.large_size_w) "结束后大尺
 Assert-True ($restored.large_size_h -eq $baseline.large_size_h) "结束后大尺寸高回退基线"
 Assert-True ($restored.comment_max_links -eq $baseline.comment_max_links) "结束后外链阈值回退基线"
 Assert-True ($restored.disallowed_keys -eq $baseline.disallowed_keys) "结束后不允许关键词回退基线"
+Assert-True ($restored.comments_notify -eq $baseline.comments_notify) "结束后新评论通知开关回退基线"
+Assert-True ($restored.moderation_notify -eq $baseline.moderation_notify) "结束后待审通知开关回退基线"
 
 Write-Host ""
 if ($failures.Count -eq 0) {

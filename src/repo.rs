@@ -182,6 +182,9 @@ fn options_from_map(map: &HashMap<String, String>) -> SiteOptions {
     let moderation_keys = get("moderation_keys");
     let comment_max_links = get("comment_max_links").parse::<i64>().unwrap_or(0).max(0);
     let disallowed_keys = get("disallowed_keys");
+    // WP 两个通知开关缺省开启；仅显式 "0" 视为关闭。
+    let comments_notify = get("comments_notify") != "0";
+    let moderation_notify = get("moderation_notify") != "0";
     let admin_email = get("admin_email");
     let default_category = get("default_category").parse::<i64>().unwrap_or(1).max(0);
     let page_for_privacy_policy = get("wp_page_for_privacy_policy")
@@ -239,6 +242,8 @@ fn options_from_map(map: &HashMap<String, String>) -> SiteOptions {
         moderation_keys,
         comment_max_links,
         disallowed_keys,
+        comments_notify,
+        moderation_notify,
         admin_email,
         default_category,
         page_for_privacy_policy,
@@ -1096,6 +1101,22 @@ impl Repo for MysqlRepo {
             (
                 "disallowed_keys",
                 request.disallowed_keys.trim().to_string(),
+            ),
+            (
+                "comments_notify",
+                if request.comments_notify {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                },
+            ),
+            (
+                "moderation_notify",
+                if request.moderation_notify {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                },
             ),
             ("admin_email", request.admin_email.trim().to_string()),
             (
@@ -3313,6 +3334,22 @@ impl Repo for SqliteRepo {
             (
                 "disallowed_keys",
                 request.disallowed_keys.trim().to_string(),
+            ),
+            (
+                "comments_notify",
+                if request.comments_notify {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                },
+            ),
+            (
+                "moderation_notify",
+                if request.moderation_notify {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                },
             ),
             ("admin_email", request.admin_email.trim().to_string()),
             (

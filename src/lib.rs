@@ -7,6 +7,7 @@ pub mod config;
 pub mod date_fmt;
 pub mod error;
 pub mod logging;
+pub mod mail;
 pub mod media;
 pub mod migrations;
 pub mod models;
