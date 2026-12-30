@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   覆盖 T-09-1 / T-09-2：站点邮箱、默认分类、隐私页、搜索引擎可见性、新评论默认状态、
-  缩略图尺寸等选项回读一致；非法评论状态归一化 `open`、负值尺寸归 0；结束回退基线。
+  缩略图 / 中等 / 大尺寸等选项回读一致；非法评论状态归一化 `open`、负值尺寸归 0；结束回退基线。
     1. 登录后台读取设置基线；
     2. 写入一组新选项值，回读断言命中；
     3. 写入非法枚举与负值，回读断言归一化；
@@ -99,6 +99,10 @@ function New-Patch($baseline, [hashtable]$overrides) {
         default_comment_status      = $baseline.default_comment_status
         thumbnail_size_w            = $baseline.thumbnail_size_w
         thumbnail_size_h            = $baseline.thumbnail_size_h
+        medium_size_w               = $baseline.medium_size_w
+        medium_size_h               = $baseline.medium_size_h
+        large_size_w                = $baseline.large_size_w
+        large_size_h                = $baseline.large_size_h
     }
     foreach ($key in $overrides.Keys) { $body[$key] = $overrides[$key] }
     return $body
@@ -143,6 +147,10 @@ try {
         default_comment_status  = "closed"
         thumbnail_size_w        = 120
         thumbnail_size_h        = 90
+        medium_size_w           = 260
+        medium_size_h           = 200
+        large_size_w            = 900
+        large_size_h            = 700
     }
     $save = Post-Json "/admin/api/settings" $patch
     Assert-True ($save.status -eq "saved") "保存新选项返回 saved（实际 $($save.status)）"
@@ -155,6 +163,10 @@ try {
     Assert-True ($updated.default_comment_status -eq "closed") "新评论默认状态回读 closed（实际 $($updated.default_comment_status)）"
     Assert-True ($updated.thumbnail_size_w -eq 120) "缩略图宽回读一致（实际 $($updated.thumbnail_size_w)）"
     Assert-True ($updated.thumbnail_size_h -eq 90) "缩略图高回读一致（实际 $($updated.thumbnail_size_h)）"
+    Assert-True ($updated.medium_size_w -eq 260) "中等尺寸宽回读一致（实际 $($updated.medium_size_w)）"
+    Assert-True ($updated.medium_size_h -eq 200) "中等尺寸高回读一致（实际 $($updated.medium_size_h)）"
+    Assert-True ($updated.large_size_w -eq 900) "大尺寸宽回读一致（实际 $($updated.large_size_w)）"
+    Assert-True ($updated.large_size_h -eq 700) "大尺寸高回读一致（实际 $($updated.large_size_h)）"
 
     # 4. 非法枚举与负值归一化。
     $badPatch = New-Patch $updated @{
@@ -163,6 +175,10 @@ try {
         page_for_privacy_policy = -3
         thumbnail_size_w       = -1
         thumbnail_size_h       = -2
+        medium_size_w          = -3
+        medium_size_h          = -4
+        large_size_w           = -5
+        large_size_h           = -6
     }
     Post-Json "/admin/api/settings" $badPatch | Out-Null
     $normalized = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers @{ Cookie = $sessionCookie }
@@ -171,6 +187,10 @@ try {
     Assert-True ($normalized.page_for_privacy_policy -eq 0) "负隐私页 ID 归 0（实际 $($normalized.page_for_privacy_policy)）"
     Assert-True ($normalized.thumbnail_size_w -eq 0) "负缩略图宽归 0（实际 $($normalized.thumbnail_size_w)）"
     Assert-True ($normalized.thumbnail_size_h -eq 0) "负缩略图高归 0（实际 $($normalized.thumbnail_size_h)）"
+    Assert-True ($normalized.medium_size_w -eq 0) "负中等尺寸宽归 0（实际 $($normalized.medium_size_w)）"
+    Assert-True ($normalized.medium_size_h -eq 0) "负中等尺寸高归 0（实际 $($normalized.medium_size_h)）"
+    Assert-True ($normalized.large_size_w -eq 0) "负大尺寸宽归 0（实际 $($normalized.large_size_w)）"
+    Assert-True ($normalized.large_size_h -eq 0) "负大尺寸高归 0（实际 $($normalized.large_size_h)）"
 } finally {
     # 5. 回退基线设置与管理员口令哈希。
     if ($sessionCookie) {
@@ -192,6 +212,10 @@ Assert-True ($restored.blog_public -eq $baseline.blog_public) "结束后搜索�
 Assert-True ($restored.default_comment_status -eq $baseline.default_comment_status) "结束后评论默认状态回退基线"
 Assert-True ($restored.thumbnail_size_w -eq $baseline.thumbnail_size_w) "结束后缩略图宽回退基线"
 Assert-True ($restored.thumbnail_size_h -eq $baseline.thumbnail_size_h) "结束后缩略图高回退基线"
+Assert-True ($restored.medium_size_w -eq $baseline.medium_size_w) "结束后中等尺寸宽回退基线"
+Assert-True ($restored.medium_size_h -eq $baseline.medium_size_h) "结束后中等尺寸高回退基线"
+Assert-True ($restored.large_size_w -eq $baseline.large_size_w) "结束后大尺寸宽回退基线"
+Assert-True ($restored.large_size_h -eq $baseline.large_size_h) "结束后大尺寸高回退基线"
 
 Write-Host ""
 if ($failures.Count -eq 0) {

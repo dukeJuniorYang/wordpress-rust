@@ -1841,6 +1841,10 @@ fn render_settings_page(options: &SiteOptions) -> String {
   <section><h2>媒体</h2>
     <label>缩略图宽度（像素）<input name="thumbnail_size_w" type="number" min="0" value="{thumb_w}"></label>
     <label>缩略图高度（像素）<input name="thumbnail_size_h" type="number" min="0" value="{thumb_h}"></label>
+    <label>中等尺寸宽度（像素）<input name="medium_size_w" type="number" min="0" value="{med_w}"></label>
+    <label>中等尺寸高度（像素）<input name="medium_size_h" type="number" min="0" value="{med_h}"></label>
+    <label>大尺寸宽度（像素）<input name="large_size_w" type="number" min="0" value="{lg_w}"></label>
+    <label>大尺寸高度（像素）<input name="large_size_h" type="number" min="0" value="{lg_h}"></label>
     <label>允许上传类型（扩展名逗号分隔，留空用默认全集）<input name="allowed_upload_mimes" value="{allowed_mimes}" placeholder="{default_mimes}"></label>
   </section>
   <section><h2>讨论</h2>
@@ -1882,6 +1886,10 @@ fn render_settings_page(options: &SiteOptions) -> String {
         default_category = options.default_category,
         thumb_w = options.thumbnail_size_w,
         thumb_h = options.thumbnail_size_h,
+        med_w = options.medium_size_w,
+        med_h = options.medium_size_h,
+        lg_w = options.large_size_w,
+        lg_h = options.large_size_h,
         allowed_mimes = html_escape(&options.allowed_upload_mimes),
         default_mimes = crate::models::DEFAULT_ALLOWED_UPLOAD_MIMES,
         comments_per_page = options.comments_per_page,

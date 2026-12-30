@@ -29,10 +29,43 @@ pub struct MediaQuery {
 }
 
 pub const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
-const THUMBNAIL_MAX: u32 = 150;
-const MEDIUM_MAX: u32 = 300;
-const LARGE_MAX: u32 = 1024;
 const MAX_IMAGE_DIMENSION: u32 = 12_000;
+
+/// 派生档边界尺寸（像素宽）；高度按比例 fit，不放大原图。
+#[derive(Clone, Copy, Debug)]
+pub struct DerivedSizes {
+    pub thumbnail: u32,
+    pub medium: u32,
+    pub large: u32,
+}
+
+impl DerivedSizes {
+    const DEFAULT_THUMBNAIL: u32 = 150;
+    const DEFAULT_MEDIUM: u32 = 300;
+    const DEFAULT_LARGE: u32 = 1024;
+
+    /// 默认三档尺寸（对齐 WP `thumbnail_size_w` / `medium_size_w` / `large_size_w` 缺省）。
+    pub fn defaults() -> Self {
+        Self {
+            thumbnail: Self::DEFAULT_THUMBNAIL,
+            medium: Self::DEFAULT_MEDIUM,
+            large: Self::DEFAULT_LARGE,
+        }
+    }
+
+    /// 从站点选项构造；宽度 ≤0 时回退对应默认档，避免零边界生成异常派生图。
+    pub fn from_options(options: &crate::models::SiteOptions) -> Self {
+        let normalize = |value: i64, default: u32| {
+            let value = value.max(0) as u32;
+            if value == 0 { default } else { value }
+        };
+        Self {
+            thumbnail: normalize(options.thumbnail_size_w, Self::DEFAULT_THUMBNAIL),
+            medium: normalize(options.medium_size_w, Self::DEFAULT_MEDIUM),
+            large: normalize(options.large_size_w, Self::DEFAULT_LARGE),
+        }
+    }
+}
 const MEDIA_PER_PAGE: i64 = 10;
 const UPLOAD_URL_PREFIX: &str = "/wp-content/uploads";
 
@@ -482,6 +515,7 @@ async fn store_media(
     original_filename: &str,
     bytes: &[u8],
     allowed: &[String],
+    sizes: DerivedSizes,
 ) -> Result<StoredMedia, String> {
     if bytes.is_empty() {
         return Err("上传文件为空".to_string());
@@ -501,7 +535,7 @@ async fn store_media(
     if let Some(doc_mime) = document_mime(ext) {
         store_document(upload_dir, original_filename, ext, doc_mime, bytes).await
     } else {
-        store_image(upload_dir, original_filename, bytes).await
+        store_image(upload_dir, original_filename, bytes, sizes).await
     }
 }
 
@@ -514,6 +548,7 @@ async fn store_image(
     upload_dir: &FsPath,
     original_filename: &str,
     bytes: &[u8],
+    derived_sizes: DerivedSizes,
 ) -> Result<StoredMedia, String> {
     let (format, mime_type, ext) = detect_image_type(bytes)?;
     let (img, orientation, icc) = decode_normalized(bytes, format)?;
@@ -566,9 +601,9 @@ async fn store_image(
     let mut sizes = BTreeMap::new();
     let mut derived = Vec::new();
     for (label, max) in [
-        ("thumbnail", THUMBNAIL_MAX),
-        ("medium", MEDIUM_MAX),
-        ("large", LARGE_MAX),
+        ("thumbnail", derived_sizes.thumbnail),
+        ("medium", derived_sizes.medium),
+        ("large", derived_sizes.large),
     ] {
         match build_derived_size(&img, max, &base, ext, mime_type, &target_dir) {
             Ok(Some((size, path))) => {
@@ -734,9 +769,16 @@ async fn process_upload(
         .unwrap_or("")
         .trim()
         .to_string();
-    let stored = store_media(&state.upload_dir, &original_filename, &bytes, &allowed)
-        .await
-        .map_err(UploadFailure::bad_request)?;
+    let derived_sizes = DerivedSizes::from_options(&options);
+    let stored = store_media(
+        &state.upload_dir,
+        &original_filename,
+        &bytes,
+        &allowed,
+        derived_sizes,
+    )
+    .await
+    .map_err(UploadFailure::bad_request)?;
 
     let title = if title_input.trim().is_empty() {
         if original_stem.is_empty() {
@@ -1470,9 +1512,15 @@ mod tests {
     async fn store_media_writes_original_and_thumbnail_metadata() {
         let dir = test_upload_dir("store");
         let bytes = png_bytes(300, 200);
-        let stored = store_media(&dir, "My Photo.png", &bytes, &default_allowed())
-            .await
-            .expect("存储测试图片失败");
+        let stored = store_media(
+            &dir,
+            "My Photo.png",
+            &bytes,
+            &default_allowed(),
+            DerivedSizes::defaults(),
+        )
+        .await
+        .expect("存储测试图片失败");
 
         assert_eq!(stored.mime_type, "image/png");
         assert_eq!(stored.base, "my-photo");
@@ -1498,9 +1546,15 @@ mod tests {
             "300 宽原图不放大，不生成 large"
         );
 
-        let second = store_media(&dir, "My Photo.png", &bytes, &default_allowed())
-            .await
-            .expect("重复文件名应自动追加后缀");
+        let second = store_media(
+            &dir,
+            "My Photo.png",
+            &bytes,
+            &default_allowed(),
+            DerivedSizes::defaults(),
+        )
+        .await
+        .expect("重复文件名应自动追加后缀");
         assert_eq!(second.base, "my-photo-2");
         assert!(second.file_abs.exists());
 
@@ -1511,9 +1565,15 @@ mod tests {
     async fn store_media_generates_medium_and_large_for_large_original() {
         let dir = test_upload_dir("large");
         let bytes = png_bytes(1600, 1000);
-        let stored = store_media(&dir, "Big Photo.png", &bytes, &default_allowed())
-            .await
-            .expect("大图存储失败");
+        let stored = store_media(
+            &dir,
+            "Big Photo.png",
+            &bytes,
+            &default_allowed(),
+            DerivedSizes::defaults(),
+        )
+        .await
+        .expect("大图存储失败");
 
         let thumbnail = stored
             .metadata
@@ -1528,9 +1588,10 @@ mod tests {
         let large = stored.metadata.sizes.get("large").expect("应生成 large 档");
 
         assert_eq!((thumbnail.width, thumbnail.height), (150, 94));
-        assert!(medium.width <= MEDIUM_MAX && medium.height <= MEDIUM_MAX);
+        let defaults = DerivedSizes::defaults();
+        assert!(medium.width <= defaults.medium && medium.height <= defaults.medium);
         assert!(medium.width < 1600, "medium 应小于原图");
-        assert!(large.width <= LARGE_MAX && large.height <= LARGE_MAX);
+        assert!(large.width <= defaults.large && large.height <= defaults.large);
         assert!(large.width < 1600, "large 应小于原图");
         assert_eq!(
             stored.derived.len(),
@@ -1545,11 +1606,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn store_media_uses_configured_derived_sizes() {
+        let dir = test_upload_dir("custom-sizes");
+        let bytes = png_bytes(1600, 1000);
+        let custom = DerivedSizes {
+            thumbnail: 100,
+            medium: 200,
+            large: 500,
+        };
+        let stored = store_media(&dir, "Custom Photo.png", &bytes, &default_allowed(), custom)
+            .await
+            .expect("自定义尺寸存储失败");
+
+        let thumbnail = stored
+            .metadata
+            .sizes
+            .get("thumbnail")
+            .expect("应生成 thumbnail");
+        let medium = stored
+            .metadata
+            .sizes
+            .get("medium")
+            .expect("应生成 medium 档");
+        let large = stored.metadata.sizes.get("large").expect("应生成 large 档");
+
+        assert!(thumbnail.width <= custom.thumbnail && thumbnail.height <= custom.thumbnail);
+        assert!(medium.width <= custom.medium && medium.height <= custom.medium);
+        assert!(large.width <= custom.large && large.height <= custom.large);
+
+        std::fs::remove_dir_all(&dir).expect("应能清理测试目录");
+    }
+
+    #[tokio::test]
     async fn store_media_rejects_non_image_bytes() {
         let dir = test_upload_dir("reject");
-        let err = store_media(&dir, "fake.png", b"not an image", &default_allowed())
-            .await
-            .expect_err("伪造图片应被拒绝");
+        let err = store_media(
+            &dir,
+            "fake.png",
+            b"not an image",
+            &default_allowed(),
+            DerivedSizes::defaults(),
+        )
+        .await
+        .expect_err("伪造图片应被拒绝");
         assert!(err.contains("无法识别"));
         assert!(
             !dir.join("2026").exists()
@@ -1581,9 +1680,15 @@ mod tests {
     async fn store_document_writes_file_without_derivatives() {
         let dir = test_upload_dir("document");
         let bytes = b"%PDF-1.7 minimal placeholder".to_vec();
-        let stored = store_media(&dir, "Quarterly Report.pdf", &bytes, &default_allowed())
-            .await
-            .expect("受控 PDF 文档应能存储");
+        let stored = store_media(
+            &dir,
+            "Quarterly Report.pdf",
+            &bytes,
+            &default_allowed(),
+            DerivedSizes::defaults(),
+        )
+        .await
+        .expect("受控 PDF 文档应能存储");
 
         assert_eq!(stored.mime_type, "application/pdf");
         assert_eq!(stored.base, "quarterly-report");
@@ -1609,6 +1714,7 @@ mod tests {
             "payload.exe",
             b"MZ\x00\x00 payload",
             &default_allowed(),
+            DerivedSizes::defaults(),
         )
         .await
         .expect_err("不受控扩展名应被拒绝");
@@ -1623,16 +1729,28 @@ mod tests {
 
         // 清单收窄为仅图片：受控文档扩展名应被前置拒绝。
         let image_only: Vec<String> = vec!["png".to_string(), "jpg".to_string()];
-        let err = store_media(&dir, "note.txt", &bytes, &image_only)
-            .await
-            .expect_err("清单不含文档时应拒绝");
+        let err = store_media(
+            &dir,
+            "note.txt",
+            &bytes,
+            &image_only,
+            DerivedSizes::defaults(),
+        )
+        .await
+        .expect_err("清单不含文档时应拒绝");
         assert!(err.contains("不在允许上传"));
 
         // 清单显式包含 txt 后可落库。
         let txt_allowed: Vec<String> = vec!["txt".to_string()];
-        let stored = store_media(&dir, "note.txt", &bytes, &txt_allowed)
-            .await
-            .expect("清单含 txt 时应允许落库");
+        let stored = store_media(
+            &dir,
+            "note.txt",
+            &bytes,
+            &txt_allowed,
+            DerivedSizes::defaults(),
+        )
+        .await
+        .expect("清单含 txt 时应允许落库");
         assert_eq!(stored.mime_type, "text/plain");
         assert!(stored.file_abs.exists());
 
@@ -1690,6 +1808,7 @@ mod tests {
             "fake.pdf",
             b"plain text disguised as pdf",
             &default_allowed(),
+            DerivedSizes::defaults(),
         )
         .await
         .expect_err("魔数不符的文档应被拒绝");
@@ -1828,9 +1947,15 @@ mod tests {
     async fn store_image_reencodes_non_trivial_orientation_and_clears_exif() {
         let dir = test_upload_dir("reencode");
         let jpeg = jpeg_with_exif_orientation(6); // Rotate90，300×200
-        let stored = store_media(&dir, "rotated.jpg", &jpeg, &default_allowed())
-            .await
-            .expect("带方向 JPEG 应能存储");
+        let stored = store_media(
+            &dir,
+            "rotated.jpg",
+            &jpeg,
+            &default_allowed(),
+            DerivedSizes::defaults(),
+        )
+        .await
+        .expect("带方向 JPEG 应能存储");
 
         assert_eq!((stored.metadata.width, stored.metadata.height), (200, 300));
         assert!(stored.metadata.filesize > 0);

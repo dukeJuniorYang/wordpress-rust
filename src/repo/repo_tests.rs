@@ -1791,6 +1791,10 @@ async fn settings_save_and_read_back_persists_minimal_config() {
         default_comment_status: "closed".to_string(),
         thumbnail_size_w: 120,
         thumbnail_size_h: 90,
+        medium_size_w: 260,
+        medium_size_h: 200,
+        large_size_w: 900,
+        large_size_h: 700,
     };
 
     repo.save_site_settings(&request)
@@ -1816,6 +1820,10 @@ async fn settings_save_and_read_back_persists_minimal_config() {
     assert_eq!(updated.default_comment_status, "closed");
     assert_eq!(updated.thumbnail_size_w, 120);
     assert_eq!(updated.thumbnail_size_h, 90);
+    assert_eq!(updated.medium_size_w, 260);
+    assert_eq!(updated.medium_size_h, 200);
+    assert_eq!(updated.large_size_w, 900);
+    assert_eq!(updated.large_size_h, 700);
 
     repo.save_site_settings(&original.into_write_request())
         .await
@@ -1832,6 +1840,10 @@ async fn settings_options_normalize_invalid_enum_and_negative_sizes() {
     request.page_for_privacy_policy = -3;
     request.thumbnail_size_w = -1;
     request.thumbnail_size_h = -2;
+    request.medium_size_w = -3;
+    request.medium_size_h = -4;
+    request.large_size_w = -5;
+    request.large_size_h = -6;
 
     repo.save_site_settings(&request)
         .await
@@ -1843,6 +1855,10 @@ async fn settings_options_normalize_invalid_enum_and_negative_sizes() {
     assert_eq!(updated.page_for_privacy_policy, 0);
     assert_eq!(updated.thumbnail_size_w, 0);
     assert_eq!(updated.thumbnail_size_h, 0);
+    assert_eq!(updated.medium_size_w, 0);
+    assert_eq!(updated.medium_size_h, 0);
+    assert_eq!(updated.large_size_w, 0);
+    assert_eq!(updated.large_size_h, 0);
 
     repo.save_site_settings(&original.into_write_request())
         .await
@@ -2221,6 +2237,10 @@ impl SettingsWriteTestExt for SiteOptions {
             default_comment_status: self.default_comment_status,
             thumbnail_size_w: self.thumbnail_size_w,
             thumbnail_size_h: self.thumbnail_size_h,
+            medium_size_w: self.medium_size_w,
+            medium_size_h: self.medium_size_h,
+            large_size_w: self.large_size_w,
+            large_size_h: self.large_size_h,
         }
     }
 }

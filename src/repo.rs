@@ -190,6 +190,10 @@ fn options_from_map(map: &HashMap<String, String>) -> SiteOptions {
     let default_comment_status = normalize_comment_status(&get("default_comment_status"));
     let thumbnail_size_w = get("thumbnail_size_w").parse::<i64>().unwrap_or(150).max(0);
     let thumbnail_size_h = get("thumbnail_size_h").parse::<i64>().unwrap_or(150).max(0);
+    let medium_size_w = get("medium_size_w").parse::<i64>().unwrap_or(300).max(0);
+    let medium_size_h = get("medium_size_h").parse::<i64>().unwrap_or(300).max(0);
+    let large_size_w = get("large_size_w").parse::<i64>().unwrap_or(1024).max(0);
+    let large_size_h = get("large_size_h").parse::<i64>().unwrap_or(1024).max(0);
 
     SiteOptions {
         title: get("blogname"),
@@ -238,6 +242,10 @@ fn options_from_map(map: &HashMap<String, String>) -> SiteOptions {
         default_comment_status,
         thumbnail_size_w,
         thumbnail_size_h,
+        medium_size_w,
+        medium_size_h,
+        large_size_w,
+        large_size_h,
     }
 }
 
@@ -1104,6 +1112,10 @@ impl Repo for MysqlRepo {
                 "thumbnail_size_h",
                 request.thumbnail_size_h.max(0).to_string(),
             ),
+            ("medium_size_w", request.medium_size_w.max(0).to_string()),
+            ("medium_size_h", request.medium_size_h.max(0).to_string()),
+            ("large_size_w", request.large_size_w.max(0).to_string()),
+            ("large_size_h", request.large_size_h.max(0).to_string()),
         ];
 
         for (name, value) in settings {
@@ -3297,6 +3309,10 @@ impl Repo for SqliteRepo {
                 "thumbnail_size_h",
                 request.thumbnail_size_h.max(0).to_string(),
             ),
+            ("medium_size_w", request.medium_size_w.max(0).to_string()),
+            ("medium_size_h", request.medium_size_h.max(0).to_string()),
+            ("large_size_w", request.large_size_w.max(0).to_string()),
+            ("large_size_h", request.large_size_h.max(0).to_string()),
         ];
 
         for (name, value) in settings {

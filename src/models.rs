@@ -48,6 +48,12 @@ pub struct SiteOptions {
     /// 缩略图宽 / 高（像素，对齐 WP `thumbnail_size_w` / `thumbnail_size_h`）。
     pub thumbnail_size_w: i64,
     pub thumbnail_size_h: i64,
+    /// 中等尺寸宽 / 高（像素，对齐 WP `medium_size_w` / `medium_size_h`，缺省 300）。
+    pub medium_size_w: i64,
+    pub medium_size_h: i64,
+    /// 大尺寸宽 / 高（像素，对齐 WP `large_size_w` / `large_size_h`，缺省 1024）。
+    pub large_size_w: i64,
+    pub large_size_h: i64,
 }
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
@@ -583,6 +589,16 @@ pub struct SettingsWriteRequest {
     pub thumbnail_size_w: i64,
     #[serde(default)]
     pub thumbnail_size_h: i64,
+    /// 中等尺寸宽 / 高（像素）。
+    #[serde(default)]
+    pub medium_size_w: i64,
+    #[serde(default)]
+    pub medium_size_h: i64,
+    /// 大尺寸宽 / 高（像素）。
+    #[serde(default)]
+    pub large_size_w: i64,
+    #[serde(default)]
+    pub large_size_h: i64,
 }
 
 /// `comment_previously_approved` 缺省回退值：WP 默认开启豁免。
