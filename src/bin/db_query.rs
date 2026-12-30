@@ -59,7 +59,9 @@ async fn main() -> anyhow::Result<()> {
         .eq_ignore_ascii_case("select");
 
     if is_select {
-        let rows = sqlx::query(&sql).fetch_all(&pool).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&pool)
+            .await?;
         for row in rows {
             let mut values = Vec::new();
             for index in 0..row.len() {
@@ -68,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", values.join("\t"));
         }
     } else {
-        sqlx::query(&sql).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await?;
     }
 
     Ok(())

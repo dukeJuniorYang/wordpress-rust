@@ -542,7 +542,7 @@ impl MysqlRepo {
     }
 
     async fn recompute_term_counts(&self) -> anyhow::Result<()> {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             UPDATE {term_taxonomy} tt SET count = (
                 SELECT COUNT(*) FROM {term_relationships} tr
@@ -554,7 +554,7 @@ impl MysqlRepo {
             term_taxonomy = self.term_taxonomy,
             term_relationships = self.term_relationships,
             posts = self.posts,
-        ))
+        )))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -607,7 +607,7 @@ impl SqliteRepo {
     }
 
     async fn recompute_term_counts(&self) -> anyhow::Result<()> {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             UPDATE {term_taxonomy} SET count = (
                 SELECT COUNT(*) FROM {term_relationships} tr
@@ -619,14 +619,14 @@ impl SqliteRepo {
             term_taxonomy = self.term_taxonomy,
             term_relationships = self.term_relationships,
             posts = self.posts,
-        ))
+        )))
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
     async fn init_schema(&self) -> anyhow::Result<()> {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             CREATE TABLE IF NOT EXISTS {options} (
                 option_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -751,7 +751,7 @@ impl SqliteRepo {
             comments = self.comments,
             postmeta = self.postmeta,
             usermeta = self.usermeta,
-        ))
+        )))
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -771,7 +771,7 @@ impl SqliteRepo {
             self.users.as_str(),
             self.options.as_str(),
         ] {
-            sqlx::query(&format!("DELETE FROM {table}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
                 .execute(&mut *tx)
                 .await?;
         }
@@ -796,10 +796,10 @@ impl SqliteRepo {
             ("page_for_posts", s.page_for_posts.to_string()),
         ];
         for (name, value) in options {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {options} (option_name, option_value, autoload) VALUES (?, ?, 'yes')",
                 options = self.options,
-            ))
+            )))
             .bind(name)
             .bind(value)
             .execute(&mut *tx)
@@ -807,10 +807,10 @@ impl SqliteRepo {
         }
 
         for user in &seed.users {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {users} (ID, user_login, user_pass, user_nicename, user_email, user_url, user_registered, display_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 users = self.users,
-            ))
+            )))
             .bind(user.id)
             .bind(&user.user_login)
             .bind(&user.user_pass)
@@ -822,10 +822,10 @@ impl SqliteRepo {
             .execute(&mut *tx)
             .await?;
 
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {usermeta} (user_id, meta_key, meta_value) VALUES (?, ?, ?)",
                 usermeta = self.usermeta,
-            ))
+            )))
             .bind(user.id)
             .bind(capabilities_meta_key(&self.usermeta))
             .bind("a:1:{s:13:\"administrator\";b:1;}")
@@ -838,10 +838,10 @@ impl SqliteRepo {
                 ("last_name", user.last_name.as_str()),
             ] {
                 if !meta_value.is_empty() {
-                    sqlx::query(&format!(
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
                         "INSERT INTO {usermeta} (user_id, meta_key, meta_value) VALUES (?, ?, ?)",
                         usermeta = self.usermeta,
-                    ))
+                    )))
                     .bind(user.id)
                     .bind(meta_key)
                     .bind(meta_value)
@@ -852,19 +852,19 @@ impl SqliteRepo {
         }
 
         for term in &seed.terms {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {terms} (term_id, name, slug, term_group) VALUES (?, ?, ?, 0)",
                 terms = self.terms,
-            ))
+            )))
             .bind(term.term_id)
             .bind(&term.name)
             .bind(&term.slug)
             .execute(&mut *tx)
             .await?;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {term_taxonomy} (term_taxonomy_id, term_id, taxonomy, description, parent, count) VALUES (?, ?, ?, ?, ?, ?)",
                 term_taxonomy = self.term_taxonomy,
-            ))
+            )))
             .bind(term.term_id)
             .bind(term.term_id)
             .bind(&term.taxonomy)
@@ -876,7 +876,7 @@ impl SqliteRepo {
         }
 
         for post in &seed.posts {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"
                 INSERT INTO {posts} (
                     ID, post_author, post_date, post_content, post_title, post_excerpt,
@@ -885,7 +885,7 @@ impl SqliteRepo {
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 "#,
                 posts = self.posts,
-            ))
+            )))
             .bind(post.id)
             .bind(post.post_author)
             .bind(&post.post_date)
@@ -905,10 +905,10 @@ impl SqliteRepo {
             .await?;
 
             for term_id in &post.terms {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "INSERT INTO {term_relationships} (object_id, term_taxonomy_id, term_order) VALUES (?, ?, 0)",
                     term_relationships = self.term_relationships,
-                ))
+                )))
                 .bind(post.id)
                 .bind(term_id)
                 .execute(&mut *tx)
@@ -917,10 +917,10 @@ impl SqliteRepo {
         }
 
         for meta in &seed.postmeta {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {postmeta} (meta_id, post_id, meta_key, meta_value) VALUES (?, ?, ?, ?)",
                 postmeta = self.postmeta,
-            ))
+            )))
             .bind(meta.meta_id)
             .bind(meta.post_id)
             .bind(&meta.meta_key)
@@ -930,7 +930,7 @@ impl SqliteRepo {
         }
 
         for comment in &seed.comments {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"
                 INSERT INTO {comments} (
                     comment_ID, comment_post_ID, comment_author, comment_author_email,
@@ -939,7 +939,7 @@ impl SqliteRepo {
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 "#,
                 comments = self.comments,
-            ))
+            )))
             .bind(comment.id)
             .bind(comment.post_id)
             .bind(&comment.author)
@@ -963,10 +963,10 @@ impl SqliteRepo {
 #[async_trait]
 impl Repo for MysqlRepo {
     async fn schema_version(&self) -> RepoResult<i64> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT COALESCE(MAX(version), 0) AS version FROM {table}",
             table = self.schema_version,
-        ))
+        )))
         .fetch_one(&self.pool)
         .await?;
         let version: i64 = row.try_get("version")?;
@@ -974,8 +974,8 @@ impl Repo for MysqlRepo {
     }
 
     async fn migrate_schema(&self) -> RepoResult<i64> {
-        sqlx::query(&migrations::mysql_create_version_table_sql(
-            &self.schema_version,
+        sqlx::query(sqlx::AssertSqlSafe(
+            migrations::mysql_create_version_table_sql(&self.schema_version),
         ))
         .execute(&self.pool)
         .await?;
@@ -983,10 +983,10 @@ impl Repo for MysqlRepo {
         // 前向迁移占位：当前注册计划为空；后续版本 DDL 按后端在此循环内追加。
         for _ in migrations::pending_versions(current, CURRENT_SCHEMA_VERSION) {}
         if current < CURRENT_SCHEMA_VERSION {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {table} (version) VALUES (?)",
                 table = self.schema_version,
-            ))
+            )))
             .bind(CURRENT_SCHEMA_VERSION)
             .execute(&self.pool)
             .await?;
@@ -995,10 +995,10 @@ impl Repo for MysqlRepo {
     }
 
     async fn site_options(&self) -> RepoResult<SiteOptions> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT option_name, option_value FROM {options}",
             options = self.options,
-        ))
+        )))
         .fetch_all(&self.pool)
         .await?;
 
@@ -1107,13 +1107,13 @@ impl Repo for MysqlRepo {
         ];
 
         for (name, value) in settings {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"
                 INSERT INTO {options} (option_name, option_value, autoload) VALUES (?, ?, 'yes')
                 ON DUPLICATE KEY UPDATE option_value = VALUES(option_value)
                 "#,
                 options = self.options,
-            ))
+            )))
             .bind(name)
             .bind(value)
             .execute(&mut *tx)
@@ -1149,7 +1149,7 @@ impl Repo for MysqlRepo {
             posts = self.posts,
             order = order,
         );
-        let mut query = sqlx::query_as::<_, PostRow>(&sql);
+        let mut query = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(sql));
         for id in &sticky_binds {
             query = query.bind(*id);
         }
@@ -1159,10 +1159,10 @@ impl Repo for MysqlRepo {
     }
 
     async fn count_published_posts(&self) -> RepoResult<i64> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) AS total FROM {posts} WHERE post_type = 'post' AND post_status = 'publish'",
             posts = self.posts,
-        ))
+        )))
         .fetch_one(&self.pool)
         .await?;
         let total: i64 = row.try_get("total")?;
@@ -1171,7 +1171,7 @@ impl Repo for MysqlRepo {
 
     async fn get_post_by_slug(&self, slug: &str) -> RepoResult<Option<PostRow>> {
         let slug = crate::util::normalize_path_slug(slug);
-        let post = sqlx::query_as::<_, PostRow>(&format!(
+        let post = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT {columns}
             FROM {posts}
@@ -1179,7 +1179,7 @@ impl Repo for MysqlRepo {
             "#,
             columns = post_select_columns_mysql(),
             posts = self.posts,
-        ))
+        )))
         .bind(slug)
         .fetch_optional(&self.pool)
         .await?;
@@ -1188,7 +1188,7 @@ impl Repo for MysqlRepo {
 
     async fn get_page_by_slug(&self, slug: &str) -> RepoResult<Option<PostRow>> {
         let slug = crate::util::normalize_path_slug(slug);
-        let post = sqlx::query_as::<_, PostRow>(&format!(
+        let post = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT {columns}
             FROM {posts}
@@ -1196,7 +1196,7 @@ impl Repo for MysqlRepo {
             "#,
             columns = post_select_columns_mysql(),
             posts = self.posts,
-        ))
+        )))
         .bind(slug)
         .fetch_optional(&self.pool)
         .await?;
@@ -1204,7 +1204,7 @@ impl Repo for MysqlRepo {
     }
 
     async fn list_pages(&self) -> RepoResult<Vec<PostRow>> {
-        let pages = sqlx::query_as::<_, PostRow>(&format!(
+        let pages = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT {columns}
             FROM {posts}
@@ -1213,17 +1213,17 @@ impl Repo for MysqlRepo {
             "#,
             columns = post_select_columns_mysql(),
             posts = self.posts,
-        ))
+        )))
         .fetch_all(&self.pool)
         .await?;
         Ok(pages)
     }
 
     async fn author_display_meta(&self, user_id: i64) -> RepoResult<HashMap<String, String>> {
-        let result = sqlx::query(&format!(
+        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT meta_key, meta_value FROM {usermeta} WHERE user_id = ?",
             usermeta = self.usermeta,
-        ))
+        )))
         .bind(user_id)
         .fetch_all(&self.pool)
         .await;
@@ -1242,10 +1242,10 @@ impl Repo for MysqlRepo {
     }
 
     async fn author(&self, author_id: i64) -> RepoResult<Author> {
-        let row = sqlx::query_as::<_, UserNameRow>(&format!(
+        let row = sqlx::query_as::<_, UserNameRow>(sqlx::AssertSqlSafe(format!(
             "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login FROM {users} WHERE ID = ?",
             users = self.users,
-        ))
+        )))
         .bind(author_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -1287,7 +1287,7 @@ impl Repo for MysqlRepo {
             "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login FROM {users} WHERE ID IN ({placeholders})",
             users = self.users,
         );
-        let mut user_query = sqlx::query_as::<_, UserNameRow>(&users_sql);
+        let mut user_query = sqlx::query_as::<_, UserNameRow>(sqlx::AssertSqlSafe(users_sql));
         for id in author_ids {
             user_query = user_query.bind(*id);
         }
@@ -1297,7 +1297,7 @@ impl Repo for MysqlRepo {
             "SELECT CAST(user_id AS SIGNED) AS user_id, meta_key, meta_value FROM {usermeta} WHERE user_id IN ({placeholders})",
             usermeta = self.usermeta,
         );
-        let mut meta_query = sqlx::query(&meta_sql);
+        let mut meta_query = sqlx::query(sqlx::AssertSqlSafe(meta_sql));
         for id in author_ids {
             meta_query = meta_query.bind(*id);
         }
@@ -1347,10 +1347,10 @@ impl Repo for MysqlRepo {
     }
 
     async fn author_by_nicename(&self, nicename: &str) -> RepoResult<Option<Author>> {
-        let row = sqlx::query_as::<_, UserNameRow>(&format!(
+        let row = sqlx::query_as::<_, UserNameRow>(sqlx::AssertSqlSafe(format!(
             "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login FROM {users} WHERE user_nicename = ? LIMIT 1",
             users = self.users,
-        ))
+        )))
         .bind(nicename)
         .fetch_optional(&self.pool)
         .await?;
@@ -1376,10 +1376,10 @@ impl Repo for MysqlRepo {
     }
 
     async fn admin_credentials_by_login(&self, login: &str) -> RepoResult<Option<AdminCredential>> {
-        let row = sqlx::query_as::<_, AdminCredential>(&format!(
+        let row = sqlx::query_as::<_, AdminCredential>(sqlx::AssertSqlSafe(format!(
             "SELECT CAST(ID AS SIGNED) AS id, user_login, display_name, user_pass FROM {users} WHERE user_login = ? LIMIT 1",
             users = self.users,
-        ))
+        )))
         .bind(login)
         .fetch_optional(&self.pool)
         .await?;
@@ -1388,10 +1388,10 @@ impl Repo for MysqlRepo {
 
     async fn user_capabilities_meta(&self, user_id: i64) -> RepoResult<Option<String>> {
         let meta_key = capabilities_meta_key(&self.usermeta);
-        let result = sqlx::query(&format!(
+        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT meta_value FROM {usermeta} WHERE user_id = ? AND meta_key = ? LIMIT 1",
             usermeta = self.usermeta,
-        ))
+        )))
         .bind(user_id)
         .bind(meta_key)
         .fetch_optional(&self.pool)
@@ -1409,10 +1409,10 @@ impl Repo for MysqlRepo {
     }
 
     async fn update_user_password_hash(&self, user_id: i64, password_hash: &str) -> RepoResult<()> {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {users} SET user_pass = ? WHERE ID = ?",
             users = self.users,
-        ))
+        )))
         .bind(password_hash)
         .bind(user_id)
         .execute(&self.pool)
@@ -1421,10 +1421,10 @@ impl Repo for MysqlRepo {
     }
 
     async fn list_admin_users(&self) -> RepoResult<Vec<AdminUserView>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT CAST(ID AS SIGNED) AS id, user_login, user_email, display_name, user_nicename FROM {users} ORDER BY ID ASC",
             users = self.users,
-        ))
+        )))
         .fetch_all(&self.pool)
         .await?;
         let mut users = Vec::with_capacity(rows.len());
@@ -1447,10 +1447,10 @@ impl Repo for MysqlRepo {
     }
 
     async fn admin_user_login_taken(&self, login: &str) -> RepoResult<bool> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) AS total FROM {users} WHERE user_login = ?",
             users = self.users,
-        ))
+        )))
         .bind(login)
         .fetch_one(&self.pool)
         .await?;
@@ -1464,13 +1464,13 @@ impl Repo for MysqlRepo {
         }
         let now = chrono_now_string();
         let mut tx = self.pool.begin().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             INSERT INTO {users} (ID, user_login, user_pass, user_nicename, user_email, user_url, user_registered, display_name)
             VALUES (NULL, ?, ?, ?, ?, '', ?, ?)
             "#,
             users = self.users,
-        ))
+        )))
         .bind(&input.user_login)
         .bind(&input.password_hash)
         .bind(&input.user_login)
@@ -1486,10 +1486,10 @@ impl Repo for MysqlRepo {
         let user_id: i64 = id_row.try_get("id")?;
 
         let capabilities = serialize_capabilities(&input.roles);
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {usermeta} (user_id, meta_key, meta_value) VALUES (?, ?, ?)",
             usermeta = self.usermeta,
-        ))
+        )))
         .bind(user_id)
         .bind(capabilities_meta_key(&self.usermeta))
         .bind(&capabilities)
@@ -1497,10 +1497,10 @@ impl Repo for MysqlRepo {
         .await?;
 
         if !input.display_name.is_empty() {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {usermeta} (user_id, meta_key, meta_value) VALUES (?, 'nickname', ?)",
                 usermeta = self.usermeta,
-            ))
+            )))
             .bind(user_id)
             .bind(&input.display_name)
             .execute(&mut *tx)
@@ -1512,10 +1512,10 @@ impl Repo for MysqlRepo {
     }
 
     async fn update_admin_user(&self, id: i64, input: &AdminUserUpdate) -> RepoResult<bool> {
-        let exists = sqlx::query(&format!(
+        let exists = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT ID FROM {users} WHERE ID = ?",
             users = self.users
-        ))
+        )))
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
@@ -1523,10 +1523,10 @@ impl Repo for MysqlRepo {
             return Ok(false);
         }
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {users} SET display_name = ?, user_email = ? WHERE ID = ?",
             users = self.users,
-        ))
+        )))
         .bind(&input.display_name)
         .bind(&input.user_email)
         .bind(id)
@@ -1535,20 +1535,20 @@ impl Repo for MysqlRepo {
 
         if let Some(roles) = &input.roles {
             let serialized = serialize_capabilities(roles);
-            let updated = sqlx::query(&format!(
+            let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE {usermeta} SET meta_value = ? WHERE user_id = ? AND meta_key = ?",
                 usermeta = self.usermeta,
-            ))
+            )))
             .bind(&serialized)
             .bind(id)
             .bind(capabilities_meta_key(&self.usermeta))
             .execute(&self.pool)
             .await?;
             if updated.rows_affected() == 0 {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "INSERT INTO {usermeta} (user_id, meta_key, meta_value) VALUES (?, ?, ?)",
                     usermeta = self.usermeta,
-                ))
+                )))
                 .bind(id)
                 .bind(capabilities_meta_key(&self.usermeta))
                 .bind(&serialized)
@@ -1569,7 +1569,7 @@ impl Repo for MysqlRepo {
         limit: i64,
         offset: i64,
     ) -> RepoResult<Vec<PostRow>> {
-        let posts = sqlx::query_as::<_, PostRow>(&format!(
+        let posts = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT {columns}
             FROM {posts}
@@ -1579,7 +1579,7 @@ impl Repo for MysqlRepo {
             "#,
             columns = post_select_columns_mysql(),
             posts = self.posts,
-        ))
+        )))
         .bind(author_id)
         .bind(limit)
         .bind(offset)
@@ -1589,10 +1589,10 @@ impl Repo for MysqlRepo {
     }
 
     async fn count_posts_by_author(&self, author_id: i64) -> RepoResult<i64> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) AS total FROM {posts} WHERE post_author = ? AND post_type = 'post' AND post_status = 'publish'",
             posts = self.posts,
-        ))
+        )))
         .bind(author_id)
         .fetch_one(&self.pool)
         .await?;
@@ -1607,7 +1607,7 @@ impl Repo for MysqlRepo {
         offset: i64,
     ) -> RepoResult<Vec<PostRow>> {
         let like = format!("%{}%", escape_like(keyword));
-        let posts = sqlx::query_as::<_, PostRow>(&format!(
+        let posts = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT {columns}
             FROM {posts}
@@ -1618,7 +1618,7 @@ impl Repo for MysqlRepo {
             "#,
             columns = post_select_columns_mysql(),
             posts = self.posts,
-        ))
+        )))
         .bind(&like)
         .bind(&like)
         .bind(&like)
@@ -1630,14 +1630,14 @@ impl Repo for MysqlRepo {
     }
 
     async fn post_distribution(&self) -> RepoResult<Vec<(String, i64)>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT post_type, post_status, COUNT(*) AS total
             FROM {posts}
             GROUP BY post_type, post_status
             "#,
             posts = self.posts,
-        ))
+        )))
         .fetch_all(&self.pool)
         .await?;
         let mut distribution = Vec::new();
@@ -1671,7 +1671,7 @@ impl Repo for MysqlRepo {
             posts = self.posts,
             status = status_clause,
         );
-        let mut query = sqlx::query_as::<_, PostRow>(&sql).bind(post_type);
+        let mut query = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(sql)).bind(post_type);
         if let Some(status) = status {
             query = query.bind(status);
         }
@@ -1691,7 +1691,7 @@ impl Repo for MysqlRepo {
             posts = self.posts,
             status = status_clause,
         );
-        let mut query = sqlx::query(&sql).bind(post_type);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(post_type);
         if let Some(status) = status {
             query = query.bind(status);
         }
@@ -1701,7 +1701,7 @@ impl Repo for MysqlRepo {
     }
 
     async fn get_post_by_id(&self, post_id: i64) -> RepoResult<Option<PostRow>> {
-        let post = sqlx::query_as::<_, PostRow>(&format!(
+        let post = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT {columns}
             FROM {posts}
@@ -1709,7 +1709,7 @@ impl Repo for MysqlRepo {
             "#,
             columns = post_select_columns_mysql(),
             posts = self.posts,
-        ))
+        )))
         .bind(post_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -1717,7 +1717,7 @@ impl Repo for MysqlRepo {
     }
 
     async fn list_admin_terms(&self, taxonomy: Option<&str>) -> RepoResult<Vec<TermSummary>> {
-        let terms = sqlx::query_as::<_, TermSummary>(&format!(
+        let terms = sqlx::query_as::<_, TermSummary>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy,
                    tt.description, CAST(tt.parent AS SIGNED) AS parent_id, tt.count
@@ -1728,7 +1728,7 @@ impl Repo for MysqlRepo {
             "#,
             terms = self.terms,
             term_taxonomy = self.term_taxonomy,
-        ))
+        )))
         .bind(taxonomy)
         .bind(taxonomy)
         .fetch_all(&self.pool)
@@ -1737,7 +1737,7 @@ impl Repo for MysqlRepo {
     }
 
     async fn get_term_by_id(&self, term_id: i64) -> RepoResult<Option<TermSummary>> {
-        let term = sqlx::query_as::<_, TermSummary>(&format!(
+        let term = sqlx::query_as::<_, TermSummary>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy,
                    tt.description, CAST(tt.parent AS SIGNED) AS parent_id, tt.count
@@ -1748,7 +1748,7 @@ impl Repo for MysqlRepo {
             "#,
             terms = self.terms,
             term_taxonomy = self.term_taxonomy,
-        ))
+        )))
         .bind(term_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -1765,7 +1765,7 @@ impl Repo for MysqlRepo {
         let parent = request.parent_id.max(0);
 
         // 对齐 WP：同 taxonomy 下 slug 或 name 已存在时复用已有术语，不重复建。
-        if let Some(row) = sqlx::query(&format!(
+        if let Some(row) = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT CAST(t.term_id AS SIGNED) AS id FROM {terms} t
             JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
@@ -1774,7 +1774,7 @@ impl Repo for MysqlRepo {
             "#,
             terms = self.terms,
             term_taxonomy = self.term_taxonomy,
-        ))
+        )))
         .bind(&taxonomy)
         .bind(&slug)
         .bind(&request.name)
@@ -1786,10 +1786,10 @@ impl Repo for MysqlRepo {
         }
 
         let mut tx = self.pool.begin().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {terms} (name, slug, term_group) VALUES (?, ?, 0)",
             terms = self.terms,
-        ))
+        )))
         .bind(&request.name)
         .bind(&slug)
         .execute(&mut *tx)
@@ -1800,10 +1800,10 @@ impl Repo for MysqlRepo {
             .await?;
         let term_id: i64 = id_row.try_get("id")?;
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {term_taxonomy} (term_id, taxonomy, description, parent, count) VALUES (?, ?, ?, ?, 0)",
             term_taxonomy = self.term_taxonomy,
-        ))
+        )))
         .bind(term_id)
         .bind(&taxonomy)
         .bind(&request.description)
@@ -1829,20 +1829,20 @@ impl Repo for MysqlRepo {
         let parent = request.parent_id.max(0);
         let mut tx = self.pool.begin().await?;
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {terms} SET name = ?, slug = ? WHERE term_id = ?",
             terms = self.terms,
-        ))
+        )))
         .bind(&request.name)
         .bind(&slug)
         .bind(term_id)
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {term_taxonomy} SET taxonomy = ?, description = ?, parent = ? WHERE term_id = ?",
             term_taxonomy = self.term_taxonomy,
-        ))
+        )))
         .bind(&taxonomy)
         .bind(&request.description)
         .bind(parent)
@@ -1870,28 +1870,28 @@ impl Repo for MysqlRepo {
         }
         let mut tx = self.pool.begin().await?;
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {term_relationships} WHERE term_taxonomy_id IN (SELECT term_taxonomy_id FROM {term_taxonomy} WHERE term_id = ?)",
             term_relationships = self.term_relationships,
             term_taxonomy = self.term_taxonomy,
-        ))
+        )))
         .bind(term_id)
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {term_taxonomy} WHERE term_id = ?",
             term_taxonomy = self.term_taxonomy,
-        ))
+        )))
         .bind(term_id)
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {terms} WHERE term_id = ? AND NOT EXISTS (SELECT 1 FROM {term_taxonomy} tt WHERE tt.term_id = ?)",
             terms = self.terms,
             term_taxonomy = self.term_taxonomy,
-        ))
+        )))
         .bind(term_id)
         .bind(term_id)
         .execute(&mut *tx)
@@ -1919,7 +1919,7 @@ impl Repo for MysqlRepo {
             .await?;
 
         let mut tx = self.pool.begin().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             INSERT INTO {posts} (
                 post_author, post_date, post_date_gmt, post_content, post_title,
@@ -1930,7 +1930,7 @@ impl Repo for MysqlRepo {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 0, ?, ?, '')
             "#,
             posts = self.posts,
-        ))
+        )))
         .bind(author_id)
         .bind(&now)
         .bind(&now)
@@ -1954,10 +1954,10 @@ impl Repo for MysqlRepo {
         let post_id: i64 = id_row.try_get("id")?;
 
         for term_id in &request.terms {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {term_relationships} (object_id, term_taxonomy_id, term_order) VALUES (?, ?, 0)",
                 term_relationships = self.term_relationships,
-            ))
+            )))
             .bind(post_id)
             .bind(term_id)
             .execute(&mut *tx)
@@ -1989,7 +1989,7 @@ impl Repo for MysqlRepo {
         let mut tx = self.pool.begin().await?;
 
         // 覆盖前把当前内容存为修订快照（post_type='revision'，post_parent 指向主文章）。
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             INSERT INTO {posts} (
                 post_author, post_date, post_date_gmt, post_content, post_title,
@@ -2000,7 +2000,7 @@ impl Repo for MysqlRepo {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'revision', '', '', '', ?, ?, ?, '')
             "#,
             posts = self.posts,
-        ))
+        )))
         .bind(existing.author_id)
         .bind(&existing.date)
         .bind(&existing.date)
@@ -2018,7 +2018,7 @@ impl Repo for MysqlRepo {
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             UPDATE {posts}
             SET post_title = ?, post_content = ?, post_excerpt = ?, post_name = ?,
@@ -2027,7 +2027,7 @@ impl Repo for MysqlRepo {
             WHERE ID = ?
             "#,
             posts = self.posts,
-        ))
+        )))
         .bind(&request.title)
         .bind(&request.content)
         .bind(&request.excerpt)
@@ -2041,19 +2041,19 @@ impl Repo for MysqlRepo {
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {term_relationships} WHERE object_id = ?",
             term_relationships = self.term_relationships,
-        ))
+        )))
         .bind(post_id)
         .execute(&mut *tx)
         .await?;
 
         for term_id in &request.terms {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {term_relationships} (object_id, term_taxonomy_id, term_order) VALUES (?, ?, 0)",
                 term_relationships = self.term_relationships,
-            ))
+            )))
             .bind(post_id)
             .bind(term_id)
             .execute(&mut *tx)
@@ -2067,7 +2067,7 @@ impl Repo for MysqlRepo {
     }
 
     async fn list_revisions(&self, parent_id: i64) -> RepoResult<Vec<PostRow>> {
-        let rows = sqlx::query_as::<_, PostRow>(&format!(
+        let rows = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT {columns}
             FROM {posts}
@@ -2076,7 +2076,7 @@ impl Repo for MysqlRepo {
             "#,
             columns = post_select_columns_mysql(),
             posts = self.posts,
-        ))
+        )))
         .bind(parent_id)
         .fetch_all(&self.pool)
         .await?;
@@ -2088,10 +2088,10 @@ impl Repo for MysqlRepo {
             return Err(RepoError::NotFound("未找到文章".to_string()));
         }
         let now = chrono_now_string();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {posts} SET post_status = 'trash', post_modified = ?, post_modified_gmt = ? WHERE ID = ?",
             posts = self.posts,
-        ))
+        )))
         .bind(&now)
         .bind(&now)
         .bind(post_id)
@@ -2110,10 +2110,10 @@ impl Repo for MysqlRepo {
             ));
         }
         let now = chrono_now_string();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {posts} SET post_status = 'publish', post_modified = ?, post_modified_gmt = ? WHERE ID = ?",
             posts = self.posts,
-        ))
+        )))
         .bind(&now)
         .bind(&now)
         .bind(post_id)
@@ -2123,10 +2123,10 @@ impl Repo for MysqlRepo {
     }
 
     async fn sticky_post_ids(&self) -> RepoResult<Vec<i64>> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT option_value FROM {options} WHERE option_name = 'sticky_posts'",
             options = self.options,
-        ))
+        )))
         .fetch_optional(&self.pool)
         .await?;
         let raw: Option<String> = match row {
@@ -2153,11 +2153,11 @@ impl Repo for MysqlRepo {
             .map(|id| id.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {options} (option_name, option_value, autoload) VALUES ('sticky_posts', ?, 'yes')
              ON DUPLICATE KEY UPDATE option_value = VALUES(option_value)",
             options = self.options,
-        ))
+        )))
         .bind(&value)
         .execute(&self.pool)
         .await?;
@@ -2169,48 +2169,48 @@ impl Repo for MysqlRepo {
             return Err(RepoError::NotFound("未找到文章".to_string()));
         }
         let mut tx = self.pool.begin().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {term_relationships} WHERE object_id = ?",
             term_relationships = self.term_relationships,
-        ))
+        )))
         .bind(post_id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {postmeta} WHERE post_id = ?",
             postmeta = self.postmeta,
-        ))
+        )))
         .bind(post_id)
         .execute(&mut *tx)
         .await?;
         // 级联清理该主文章的修订快照及其关系 / 元数据。
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {term_relationships} WHERE object_id IN (SELECT ID FROM {posts} WHERE post_type = 'revision' AND post_parent = ?)",
             term_relationships = self.term_relationships,
             posts = self.posts,
-        ))
+        )))
         .bind(post_id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {postmeta} WHERE post_id IN (SELECT ID FROM {posts} WHERE post_type = 'revision' AND post_parent = ?)",
             postmeta = self.postmeta,
             posts = self.posts,
-        ))
+        )))
         .bind(post_id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {posts} WHERE post_type = 'revision' AND post_parent = ?",
             posts = self.posts,
-        ))
+        )))
         .bind(post_id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {posts} WHERE ID = ?",
             posts = self.posts,
-        ))
+        )))
         .bind(post_id)
         .execute(&mut *tx)
         .await?;
@@ -2220,10 +2220,10 @@ impl Repo for MysqlRepo {
     }
 
     async fn slug_exists(&self, post_type: &str, slug: &str, exclude_id: i64) -> RepoResult<bool> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) AS n FROM {posts} WHERE post_type = ? AND post_name = ? AND ID <> ?",
             posts = self.posts,
-        ))
+        )))
         .bind(post_type)
         .bind(slug)
         .bind(exclude_id)
@@ -2237,10 +2237,10 @@ impl Repo for MysqlRepo {
         match thumbnail_id {
             None => Ok(()),
             Some(id) if id <= 0 => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "DELETE FROM {postmeta} WHERE post_id = ? AND meta_key = '_thumbnail_id'",
                     postmeta = self.postmeta,
-                ))
+                )))
                 .bind(post_id)
                 .execute(&self.pool)
                 .await?;
@@ -2250,29 +2250,29 @@ impl Repo for MysqlRepo {
                 if self.attachment_by_id(id).await?.is_none() {
                     return Err(RepoError::InvalidInput("封面附件不存在".to_string()));
                 }
-                let existing = sqlx::query(&format!(
+                let existing = sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT meta_id FROM {postmeta} WHERE post_id = ? AND meta_key = '_thumbnail_id' LIMIT 1",
                     postmeta = self.postmeta,
-                ))
+                )))
                 .bind(post_id)
                 .fetch_optional(&self.pool)
                 .await?;
                 match existing {
                     Some(_) => {
-                        sqlx::query(&format!(
+                        sqlx::query(sqlx::AssertSqlSafe(format!(
                             "UPDATE {postmeta} SET meta_value = ? WHERE post_id = ? AND meta_key = '_thumbnail_id'",
                             postmeta = self.postmeta,
-                        ))
+                        )))
                         .bind(id.to_string())
                         .bind(post_id)
                         .execute(&self.pool)
                         .await?;
                     }
                     None => {
-                        sqlx::query(&format!(
+                        sqlx::query(sqlx::AssertSqlSafe(format!(
                             "INSERT INTO {postmeta} (post_id, meta_key, meta_value) VALUES (?, '_thumbnail_id', ?)",
                             postmeta = self.postmeta,
-                        ))
+                        )))
                         .bind(post_id)
                         .bind(id.to_string())
                         .execute(&self.pool)
@@ -2285,7 +2285,7 @@ impl Repo for MysqlRepo {
     }
 
     async fn terms_for_post(&self, post_id: i64) -> RepoResult<Vec<TermSummary>> {
-        let terms = sqlx::query_as::<_, TermSummary>(&format!(
+        let terms = sqlx::query_as::<_, TermSummary>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy, tt.description, CAST(tt.parent AS SIGNED) AS parent_id, tt.count
             FROM {terms} t
@@ -2297,7 +2297,7 @@ impl Repo for MysqlRepo {
             terms = self.terms,
             term_taxonomy = self.term_taxonomy,
             term_relationships = self.term_relationships,
-        ))
+        )))
         .bind(post_id)
         .fetch_all(&self.pool)
         .await?;
@@ -2326,7 +2326,7 @@ impl Repo for MysqlRepo {
             term_taxonomy = self.term_taxonomy,
             term_relationships = self.term_relationships,
         );
-        let mut query = sqlx::query_as::<_, TermForPostRow>(&sql);
+        let mut query = sqlx::query_as::<_, TermForPostRow>(sqlx::AssertSqlSafe(sql));
         for id in post_ids {
             query = query.bind(*id);
         }
@@ -2347,7 +2347,7 @@ impl Repo for MysqlRepo {
 
     async fn term_by_slug(&self, taxonomy: &str, slug: &str) -> RepoResult<Option<TermSummary>> {
         let slug = crate::util::normalize_path_slug(slug);
-        let term = sqlx::query_as::<_, TermSummary>(&format!(
+        let term = sqlx::query_as::<_, TermSummary>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy, tt.description, CAST(tt.parent AS SIGNED) AS parent_id, tt.count
             FROM {terms} t
@@ -2357,7 +2357,7 @@ impl Repo for MysqlRepo {
             "#,
             terms = self.terms,
             term_taxonomy = self.term_taxonomy,
-        ))
+        )))
         .bind(taxonomy)
         .bind(slug)
         .fetch_optional(&self.pool)
@@ -2371,7 +2371,7 @@ impl Repo for MysqlRepo {
         limit: i64,
         offset: i64,
     ) -> RepoResult<Vec<PostRow>> {
-        let posts = sqlx::query_as::<_, PostRow>(&format!(
+        let posts = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT {columns}
             FROM {posts} p
@@ -2384,7 +2384,7 @@ impl Repo for MysqlRepo {
             columns = post_select_columns_mysql(),
             posts = self.posts,
             term_relationships = self.term_relationships,
-        ))
+        )))
         .bind(term_id)
         .bind(limit)
         .bind(offset)
@@ -2394,7 +2394,7 @@ impl Repo for MysqlRepo {
     }
 
     async fn count_posts_by_term(&self, term_id: i64) -> RepoResult<i64> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT COUNT(*) AS total
             FROM {posts} p
@@ -2404,7 +2404,7 @@ impl Repo for MysqlRepo {
             "#,
             posts = self.posts,
             term_relationships = self.term_relationships,
-        ))
+        )))
         .bind(term_id)
         .fetch_one(&self.pool)
         .await?;
@@ -2424,7 +2424,7 @@ impl Repo for MysqlRepo {
         } else {
             "ORDER BY comment_date ASC, comment_ID ASC"
         };
-        let comments = sqlx::query_as::<_, CommentRow>(&format!(
+        let comments = sqlx::query_as::<_, CommentRow>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT CAST(comment_ID AS SIGNED) AS id, CAST(comment_post_ID AS SIGNED) AS post_id, comment_author AS author,
                    CAST(comment_date AS CHAR) AS date, comment_content AS content, comment_approved AS approved,
@@ -2436,7 +2436,7 @@ impl Repo for MysqlRepo {
             "#,
             comments = self.comments,
             order_by = order_by,
-        ))
+        )))
         .bind(post_id)
         .bind(limit)
         .bind(offset)
@@ -2446,13 +2446,13 @@ impl Repo for MysqlRepo {
     }
 
     async fn count_public_comments(&self, post_id: i64) -> RepoResult<i64> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT COUNT(*) AS total FROM {comments}
             WHERE comment_post_ID = ? AND comment_approved = '1' AND comment_type = 'comment'
             "#,
             comments = self.comments,
-        ))
+        )))
         .bind(post_id)
         .fetch_one(&self.pool)
         .await?;
@@ -2468,7 +2468,7 @@ impl Repo for MysqlRepo {
         let now = chrono_now_string();
         let approved_flag = if approved { "1" } else { "0" };
         let mut tx = self.pool.begin().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             INSERT INTO {comments} (
                 comment_post_ID, comment_author, comment_author_email, comment_author_url,
@@ -2477,7 +2477,7 @@ impl Repo for MysqlRepo {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'comment', 0, ?)
             "#,
             comments = self.comments,
-        ))
+        )))
         .bind(request.post_id)
         .bind(request.author.trim())
         .bind(request.email.as_deref().unwrap_or_default())
@@ -2498,10 +2498,10 @@ impl Repo for MysqlRepo {
         let comment_id: i64 = id_row.try_get("id")?;
 
         if approved {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE {posts} SET comment_count = comment_count + 1 WHERE ID = ?",
                 posts = self.posts,
-            ))
+            )))
             .bind(request.post_id)
             .execute(&mut *tx)
             .await?;
@@ -2512,10 +2512,10 @@ impl Repo for MysqlRepo {
     }
 
     async fn user_id_by_email(&self, email: &str) -> RepoResult<Option<i64>> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT CAST(ID AS SIGNED) AS id FROM {users} WHERE user_email = ? LIMIT 1",
             users = self.users,
-        ))
+        )))
         .bind(email.trim())
         .fetch_optional(&self.pool)
         .await?;
@@ -2527,29 +2527,29 @@ impl Repo for MysqlRepo {
         let email = email.trim();
         if !email.is_empty() {
             if let Some(uid) = self.user_id_by_email(email).await? {
-                let row = sqlx::query(&format!(
+                let row = sqlx::query(sqlx::AssertSqlSafe(format!(
                     r#"SELECT 1 FROM {comments} WHERE user_id = ? AND comment_approved = '1' AND comment_type = 'comment' LIMIT 1"#,
                     comments = self.comments,
-                ))
+                )))
                 .bind(uid)
                 .fetch_optional(&self.pool)
                 .await?;
                 return Ok(row.is_some());
             }
-            let row = sqlx::query(&format!(
+            let row = sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"SELECT 1 FROM {comments} WHERE comment_author = ? AND comment_author_email = ? AND comment_approved = '1' AND comment_type = 'comment' LIMIT 1"#,
                 comments = self.comments,
-            ))
+            )))
             .bind(author)
             .bind(email)
             .fetch_optional(&self.pool)
             .await?;
             return Ok(row.is_some());
         }
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"SELECT 1 FROM {comments} WHERE comment_author = ? AND comment_approved = '1' AND comment_type = 'comment' LIMIT 1"#,
             comments = self.comments,
-        ))
+        )))
         .bind(author)
         .fetch_optional(&self.pool)
         .await?;
@@ -2563,7 +2563,7 @@ impl Repo for MysqlRepo {
         offset: i64,
     ) -> RepoResult<Vec<CommentSummary>> {
         let approved_clause = comment_approved_clause(approved);
-        let rows = sqlx::query_as::<_, CommentSummary>(&format!(
+        let rows = sqlx::query_as::<_, CommentSummary>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT CAST(c.comment_ID AS SIGNED) AS id, CAST(c.comment_post_ID AS SIGNED) AS post_id,
                    COALESCE(p.post_title, '') AS post_title, c.comment_author AS author,
@@ -2579,7 +2579,7 @@ impl Repo for MysqlRepo {
             comments = self.comments,
             posts = self.posts,
             approved = approved_clause,
-        ))
+        )))
         .bind(limit)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -2589,7 +2589,7 @@ impl Repo for MysqlRepo {
 
     async fn count_admin_comments(&self, approved: Option<&str>) -> RepoResult<i64> {
         let approved_clause = comment_approved_clause(approved);
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT COUNT(*) AS total
             FROM {comments} c
@@ -2598,7 +2598,7 @@ impl Repo for MysqlRepo {
             "#,
             comments = self.comments,
             approved = approved_clause,
-        ))
+        )))
         .fetch_one(&self.pool)
         .await?;
         let total: i64 = row.try_get("total")?;
@@ -2607,7 +2607,7 @@ impl Repo for MysqlRepo {
 
     async fn set_comment_approved(&self, comment_id: i64, approved: bool) -> RepoResult<()> {
         let target = if approved { "1" } else { "0" };
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT CAST(c.comment_post_ID AS SIGNED) AS post_id, c.comment_approved AS approved,
                    c.comment_type AS comment_type
@@ -2615,7 +2615,7 @@ impl Repo for MysqlRepo {
             WHERE c.comment_ID = ?
             "#,
             comments = self.comments,
-        ))
+        )))
         .bind(comment_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -2634,10 +2634,10 @@ impl Repo for MysqlRepo {
         }
 
         let mut tx = self.pool.begin().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {comments} SET comment_approved = ? WHERE comment_ID = ?",
             comments = self.comments,
-        ))
+        )))
         .bind(target)
         .bind(comment_id)
         .execute(&mut *tx)
@@ -2654,7 +2654,7 @@ impl Repo for MysqlRepo {
                 posts = self.posts
             )
         };
-        sqlx::query(&count_sql)
+        sqlx::query(sqlx::AssertSqlSafe(count_sql))
             .bind(post_id)
             .execute(&mut *tx)
             .await?;
@@ -2664,10 +2664,10 @@ impl Repo for MysqlRepo {
     }
 
     async fn update_comment(&self, comment_id: i64, author: &str, content: &str) -> RepoResult<()> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT comment_type AS comment_type FROM {comments} WHERE comment_ID = ?",
             comments = self.comments,
-        ))
+        )))
         .bind(comment_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -2679,10 +2679,10 @@ impl Repo for MysqlRepo {
         if comment_type != "comment" {
             return Err(RepoError::InvalidInput("仅支持普通评论编辑".to_string()));
         }
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {comments} SET comment_author = ?, comment_content = ? WHERE comment_ID = ?",
             comments = self.comments,
-        ))
+        )))
         .bind(author.trim())
         .bind(content)
         .bind(comment_id)
@@ -2692,12 +2692,12 @@ impl Repo for MysqlRepo {
     }
 
     async fn delete_comment(&self, comment_id: i64) -> RepoResult<()> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"SELECT CAST(c.comment_post_ID AS SIGNED) AS post_id, c.comment_approved AS approved,
                       c.comment_type AS comment_type
                FROM {comments} c WHERE c.comment_ID = ?"#,
             comments = self.comments,
-        ))
+        )))
         .bind(comment_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -2713,19 +2713,19 @@ impl Repo for MysqlRepo {
         }
 
         let mut tx = self.pool.begin().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {comments} WHERE comment_ID = ?",
             comments = self.comments,
-        ))
+        )))
         .bind(comment_id)
         .execute(&mut *tx)
         .await?;
 
         if approved == "1" {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE {posts} SET comment_count = comment_count - 1 WHERE ID = ?",
                 posts = self.posts,
-            ))
+            )))
             .bind(post_id)
             .execute(&mut *tx)
             .await?;
@@ -2735,7 +2735,7 @@ impl Repo for MysqlRepo {
     }
 
     async fn comment_admin_by_id(&self, comment_id: i64) -> RepoResult<Option<CommentSummary>> {
-        let row = sqlx::query_as::<_, CommentSummary>(&format!(
+        let row = sqlx::query_as::<_, CommentSummary>(sqlx::AssertSqlSafe(format!(
             r#"SELECT CAST(c.comment_ID AS SIGNED) AS id, CAST(c.comment_post_ID AS SIGNED) AS post_id,
                       COALESCE(p.post_title, '') AS post_title, c.comment_author AS author,
                       CAST(c.comment_date AS CHAR) AS date, c.comment_content AS content,
@@ -2745,7 +2745,7 @@ impl Repo for MysqlRepo {
                WHERE c.comment_ID = ? AND c.comment_type = 'comment'"#,
             comments = self.comments,
             posts = self.posts,
-        ))
+        )))
         .bind(comment_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -2753,7 +2753,7 @@ impl Repo for MysqlRepo {
     }
 
     async fn attachment_by_id(&self, attachment_id: i64) -> RepoResult<Option<AttachmentSummary>> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT CAST(p.ID AS SIGNED) AS id, p.post_title AS title, p.post_name AS slug,
                    p.post_mime_type AS mime_type, CAST(p.post_parent AS SIGNED) AS parent_id,
@@ -2767,7 +2767,7 @@ impl Repo for MysqlRepo {
             "#,
             posts = self.posts,
             postmeta = self.postmeta,
-        ))
+        )))
         .bind(attachment_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -2808,7 +2808,7 @@ impl Repo for MysqlRepo {
             posts = self.posts,
             postmeta = self.postmeta,
         );
-        let row = sqlx::query_as::<_, AttachmentRecord>(&sql)
+        let row = sqlx::query_as::<_, AttachmentRecord>(sqlx::AssertSqlSafe(sql))
             .bind(attachment_id)
             .fetch_optional(&self.pool)
             .await?;
@@ -2816,14 +2816,14 @@ impl Repo for MysqlRepo {
     }
 
     async fn thumbnail_for_post(&self, post_id: i64) -> RepoResult<Option<AttachmentSummary>> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT meta_value FROM {postmeta}
             WHERE post_id = ? AND meta_key = '_thumbnail_id'
             LIMIT 1
             "#,
             postmeta = self.postmeta,
-        ))
+        )))
         .bind(post_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -2852,7 +2852,7 @@ impl Repo for MysqlRepo {
             "#,
             postmeta = self.postmeta,
         );
-        let mut meta_query = sqlx::query(&meta_sql);
+        let mut meta_query = sqlx::query(sqlx::AssertSqlSafe(meta_sql));
         for id in post_ids {
             meta_query = meta_query.bind(*id);
         }
@@ -2891,7 +2891,7 @@ impl Repo for MysqlRepo {
                 posts = self.posts,
                 postmeta = self.postmeta,
             );
-            let mut attach_query = sqlx::query(&a_sql);
+            let mut attach_query = sqlx::query(sqlx::AssertSqlSafe(a_sql));
             for id in &attach_ids {
                 attach_query = attach_query.bind(*id);
             }
@@ -2955,7 +2955,7 @@ impl Repo for MysqlRepo {
             postmeta = self.postmeta,
             where_clause = where_clause,
         );
-        let mut sql_query = sqlx::query_as::<_, AttachmentRecord>(&sql);
+        let mut sql_query = sqlx::query_as::<_, AttachmentRecord>(sqlx::AssertSqlSafe(sql));
         if let Some(like) = &like {
             sql_query = sql_query.bind(like).bind(like).bind(like);
         }
@@ -2985,7 +2985,7 @@ impl Repo for MysqlRepo {
             postmeta = self.postmeta,
             where_clause = where_clause,
         );
-        let mut sql_query = sqlx::query(&sql);
+        let mut sql_query = sqlx::query(sqlx::AssertSqlSafe(sql));
         if let Some(like) = &like {
             sql_query = sql_query.bind(like).bind(like).bind(like);
         }
@@ -2999,31 +2999,31 @@ impl Repo for MysqlRepo {
             return Err(RepoError::NotFound("未找到附件".to_string()));
         }
         let mut tx = self.pool.begin().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {term_relationships} WHERE object_id = ?",
             term_relationships = self.term_relationships,
-        ))
+        )))
         .bind(attachment_id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {comments} WHERE comment_post_ID = ?",
             comments = self.comments,
-        ))
+        )))
         .bind(attachment_id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {postmeta} WHERE post_id = ?",
             postmeta = self.postmeta,
-        ))
+        )))
         .bind(attachment_id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {posts} WHERE ID = ? AND post_type = 'attachment'",
             posts = self.posts,
-        ))
+        )))
         .bind(attachment_id)
         .execute(&mut *tx)
         .await?;
@@ -3039,7 +3039,7 @@ impl Repo for MysqlRepo {
         let now = chrono_now_string();
         let guid = format!("/wp-content/uploads/{}", request.file_path);
         let mut tx = self.pool.begin().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             INSERT INTO {posts} (
                 post_author, post_date, post_date_gmt, post_content, post_title, post_excerpt,
@@ -3049,7 +3049,7 @@ impl Repo for MysqlRepo {
             ) VALUES (?, ?, ?, '', ?, '', 'inherit', 'closed', 'closed', '', ?, '', '', ?, ?, '', ?, ?, 0, 'attachment', ?, 0)
             "#,
             posts = self.posts,
-        ))
+        )))
         .bind(request.author_id)
         .bind(&now)
         .bind(&now)
@@ -3073,10 +3073,10 @@ impl Repo for MysqlRepo {
             ("_wp_attachment_metadata", request.metadata_json.as_str()),
         ];
         for (key, value) in metas {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {postmeta} (post_id, meta_key, meta_value) VALUES (?, ?, ?)",
                 postmeta = self.postmeta,
-            ))
+            )))
             .bind(attachment_id)
             .bind(key)
             .bind(value)
@@ -3102,14 +3102,14 @@ impl Repo for MysqlRepo {
         let now = chrono_now_string();
         let mut tx = self.pool.begin().await?;
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             UPDATE {posts}
             SET post_title = ?, post_parent = ?, post_modified = ?, post_modified_gmt = ?
             WHERE ID = ? AND post_type = 'attachment'
             "#,
             posts = self.posts,
-        ))
+        )))
         .bind(&request.title)
         .bind(request.parent_id)
         .bind(&now)
@@ -3118,29 +3118,29 @@ impl Repo for MysqlRepo {
         .execute(&mut *tx)
         .await?;
 
-        let existing_alt = sqlx::query(&format!(
+        let existing_alt = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT meta_id FROM {postmeta} WHERE post_id = ? AND meta_key = '_wp_attachment_image_alt' LIMIT 1",
             postmeta = self.postmeta,
-        ))
+        )))
         .bind(attachment_id)
         .fetch_optional(&mut *tx)
         .await?;
         match existing_alt {
             Some(_) => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "UPDATE {postmeta} SET meta_value = ? WHERE post_id = ? AND meta_key = '_wp_attachment_image_alt'",
                     postmeta = self.postmeta,
-                ))
+                )))
                 .bind(&request.alt)
                 .bind(attachment_id)
                 .execute(&mut *tx)
                 .await?;
             }
             None => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "INSERT INTO {postmeta} (post_id, meta_key, meta_value) VALUES (?, '_wp_attachment_image_alt', ?)",
                     postmeta = self.postmeta,
-                ))
+                )))
                 .bind(attachment_id)
                 .bind(&request.alt)
                 .execute(&mut *tx)
@@ -3156,10 +3156,10 @@ impl Repo for MysqlRepo {
 #[async_trait]
 impl Repo for SqliteRepo {
     async fn schema_version(&self) -> RepoResult<i64> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT COALESCE(MAX(version), 0) AS version FROM {table}",
             table = self.schema_version,
-        ))
+        )))
         .fetch_one(&self.pool)
         .await?;
         let version: i64 = row.try_get("version")?;
@@ -3167,8 +3167,8 @@ impl Repo for SqliteRepo {
     }
 
     async fn migrate_schema(&self) -> RepoResult<i64> {
-        sqlx::query(&migrations::sqlite_create_version_table_sql(
-            &self.schema_version,
+        sqlx::query(sqlx::AssertSqlSafe(
+            migrations::sqlite_create_version_table_sql(&self.schema_version),
         ))
         .execute(&self.pool)
         .await?;
@@ -3176,10 +3176,10 @@ impl Repo for SqliteRepo {
         // 前向迁移占位：当前注册计划为空；后续版本 DDL 按后端在此循环内追加。
         for _ in migrations::pending_versions(current, CURRENT_SCHEMA_VERSION) {}
         if current < CURRENT_SCHEMA_VERSION {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {table} (version) VALUES (?)",
                 table = self.schema_version,
-            ))
+            )))
             .bind(CURRENT_SCHEMA_VERSION)
             .execute(&self.pool)
             .await?;
@@ -3188,10 +3188,10 @@ impl Repo for SqliteRepo {
     }
 
     async fn site_options(&self) -> RepoResult<SiteOptions> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT option_name, option_value FROM {options}",
             options = self.options,
-        ))
+        )))
         .fetch_all(&self.pool)
         .await?;
 
@@ -3300,13 +3300,13 @@ impl Repo for SqliteRepo {
         ];
 
         for (name, value) in settings {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"
                 INSERT INTO {options} (option_name, option_value, autoload) VALUES (?, ?, 'yes')
                 ON CONFLICT(option_name) DO UPDATE SET option_value = excluded.option_value
                 "#,
                 options = self.options,
-            ))
+            )))
             .bind(name)
             .bind(value)
             .execute(&mut *tx)
@@ -3342,7 +3342,7 @@ impl Repo for SqliteRepo {
             posts = self.posts,
             order = order,
         );
-        let mut query = sqlx::query_as::<_, PostRow>(&sql);
+        let mut query = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(sql));
         for id in &sticky_binds {
             query = query.bind(*id);
         }
@@ -3352,10 +3352,10 @@ impl Repo for SqliteRepo {
     }
 
     async fn count_published_posts(&self) -> RepoResult<i64> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) AS total FROM {posts} WHERE post_type = 'post' AND post_status = 'publish'",
             posts = self.posts,
-        ))
+        )))
         .fetch_one(&self.pool)
         .await?;
         let total: i64 = row.try_get("total")?;
@@ -3364,7 +3364,7 @@ impl Repo for SqliteRepo {
 
     async fn get_post_by_slug(&self, slug: &str) -> RepoResult<Option<PostRow>> {
         let slug = crate::util::normalize_path_slug(slug);
-        let post = sqlx::query_as::<_, PostRow>(&format!(
+        let post = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT {columns}
             FROM {posts}
@@ -3372,7 +3372,7 @@ impl Repo for SqliteRepo {
             "#,
             columns = post_select_columns(),
             posts = self.posts,
-        ))
+        )))
         .bind(slug)
         .fetch_optional(&self.pool)
         .await?;
@@ -3381,7 +3381,7 @@ impl Repo for SqliteRepo {
 
     async fn get_page_by_slug(&self, slug: &str) -> RepoResult<Option<PostRow>> {
         let slug = crate::util::normalize_path_slug(slug);
-        let post = sqlx::query_as::<_, PostRow>(&format!(
+        let post = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT {columns}
             FROM {posts}
@@ -3389,7 +3389,7 @@ impl Repo for SqliteRepo {
             "#,
             columns = post_select_columns(),
             posts = self.posts,
-        ))
+        )))
         .bind(slug)
         .fetch_optional(&self.pool)
         .await?;
@@ -3397,7 +3397,7 @@ impl Repo for SqliteRepo {
     }
 
     async fn list_pages(&self) -> RepoResult<Vec<PostRow>> {
-        let pages = sqlx::query_as::<_, PostRow>(&format!(
+        let pages = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT {columns}
             FROM {posts}
@@ -3406,17 +3406,17 @@ impl Repo for SqliteRepo {
             "#,
             columns = post_select_columns(),
             posts = self.posts,
-        ))
+        )))
         .fetch_all(&self.pool)
         .await?;
         Ok(pages)
     }
 
     async fn author_display_meta(&self, user_id: i64) -> RepoResult<HashMap<String, String>> {
-        let result = sqlx::query(&format!(
+        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT meta_key, meta_value FROM {usermeta} WHERE user_id = ?",
             usermeta = self.usermeta,
-        ))
+        )))
         .bind(user_id)
         .fetch_all(&self.pool)
         .await;
@@ -3435,10 +3435,10 @@ impl Repo for SqliteRepo {
     }
 
     async fn author(&self, author_id: i64) -> RepoResult<Author> {
-        let row = sqlx::query_as::<_, UserNameRow>(&format!(
+        let row = sqlx::query_as::<_, UserNameRow>(sqlx::AssertSqlSafe(format!(
             "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login FROM {users} WHERE ID = ?",
             users = self.users,
-        ))
+        )))
         .bind(author_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -3480,7 +3480,7 @@ impl Repo for SqliteRepo {
             "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login FROM {users} WHERE ID IN ({placeholders})",
             users = self.users,
         );
-        let mut user_query = sqlx::query_as::<_, UserNameRow>(&users_sql);
+        let mut user_query = sqlx::query_as::<_, UserNameRow>(sqlx::AssertSqlSafe(users_sql));
         for id in author_ids {
             user_query = user_query.bind(*id);
         }
@@ -3490,7 +3490,7 @@ impl Repo for SqliteRepo {
             "SELECT CAST(user_id AS SIGNED) AS user_id, meta_key, meta_value FROM {usermeta} WHERE user_id IN ({placeholders})",
             usermeta = self.usermeta,
         );
-        let mut meta_query = sqlx::query(&meta_sql);
+        let mut meta_query = sqlx::query(sqlx::AssertSqlSafe(meta_sql));
         for id in author_ids {
             meta_query = meta_query.bind(*id);
         }
@@ -3540,10 +3540,10 @@ impl Repo for SqliteRepo {
     }
 
     async fn author_by_nicename(&self, nicename: &str) -> RepoResult<Option<Author>> {
-        let row = sqlx::query_as::<_, UserNameRow>(&format!(
+        let row = sqlx::query_as::<_, UserNameRow>(sqlx::AssertSqlSafe(format!(
             "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login FROM {users} WHERE user_nicename = ? LIMIT 1",
             users = self.users,
-        ))
+        )))
         .bind(nicename)
         .fetch_optional(&self.pool)
         .await?;
@@ -3569,10 +3569,10 @@ impl Repo for SqliteRepo {
     }
 
     async fn admin_credentials_by_login(&self, login: &str) -> RepoResult<Option<AdminCredential>> {
-        let row = sqlx::query_as::<_, AdminCredential>(&format!(
+        let row = sqlx::query_as::<_, AdminCredential>(sqlx::AssertSqlSafe(format!(
             "SELECT CAST(ID AS SIGNED) AS id, user_login, display_name, user_pass FROM {users} WHERE user_login = ? LIMIT 1",
             users = self.users,
-        ))
+        )))
         .bind(login)
         .fetch_optional(&self.pool)
         .await?;
@@ -3581,10 +3581,10 @@ impl Repo for SqliteRepo {
 
     async fn user_capabilities_meta(&self, user_id: i64) -> RepoResult<Option<String>> {
         let meta_key = capabilities_meta_key(&self.usermeta);
-        let result = sqlx::query(&format!(
+        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT meta_value FROM {usermeta} WHERE user_id = ? AND meta_key = ? LIMIT 1",
             usermeta = self.usermeta,
-        ))
+        )))
         .bind(user_id)
         .bind(meta_key)
         .fetch_optional(&self.pool)
@@ -3602,10 +3602,10 @@ impl Repo for SqliteRepo {
     }
 
     async fn update_user_password_hash(&self, user_id: i64, password_hash: &str) -> RepoResult<()> {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {users} SET user_pass = ? WHERE ID = ?",
             users = self.users,
-        ))
+        )))
         .bind(password_hash)
         .bind(user_id)
         .execute(&self.pool)
@@ -3614,10 +3614,10 @@ impl Repo for SqliteRepo {
     }
 
     async fn list_admin_users(&self) -> RepoResult<Vec<AdminUserView>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT CAST(ID AS SIGNED) AS id, user_login, user_email, display_name, user_nicename FROM {users} ORDER BY ID ASC",
             users = self.users,
-        ))
+        )))
         .fetch_all(&self.pool)
         .await?;
         let mut users = Vec::with_capacity(rows.len());
@@ -3640,10 +3640,10 @@ impl Repo for SqliteRepo {
     }
 
     async fn admin_user_login_taken(&self, login: &str) -> RepoResult<bool> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) AS total FROM {users} WHERE user_login = ?",
             users = self.users,
-        ))
+        )))
         .bind(login)
         .fetch_one(&self.pool)
         .await?;
@@ -3657,13 +3657,13 @@ impl Repo for SqliteRepo {
         }
         let now = chrono_now_string();
         let mut tx = self.pool.begin().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             INSERT INTO {users} (user_login, user_pass, user_nicename, user_email, user_url, user_registered, display_name)
             VALUES (?, ?, ?, ?, '', ?, ?)
             "#,
             users = self.users,
-        ))
+        )))
         .bind(&input.user_login)
         .bind(&input.password_hash)
         .bind(&input.user_login)
@@ -3679,10 +3679,10 @@ impl Repo for SqliteRepo {
         let user_id: i64 = id_row.try_get("id")?;
 
         let capabilities = serialize_capabilities(&input.roles);
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {usermeta} (user_id, meta_key, meta_value) VALUES (?, ?, ?)",
             usermeta = self.usermeta,
-        ))
+        )))
         .bind(user_id)
         .bind(capabilities_meta_key(&self.usermeta))
         .bind(&capabilities)
@@ -3690,10 +3690,10 @@ impl Repo for SqliteRepo {
         .await?;
 
         if !input.display_name.is_empty() {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {usermeta} (user_id, meta_key, meta_value) VALUES (?, 'nickname', ?)",
                 usermeta = self.usermeta,
-            ))
+            )))
             .bind(user_id)
             .bind(&input.display_name)
             .execute(&mut *tx)
@@ -3705,10 +3705,10 @@ impl Repo for SqliteRepo {
     }
 
     async fn update_admin_user(&self, id: i64, input: &AdminUserUpdate) -> RepoResult<bool> {
-        let exists = sqlx::query(&format!(
+        let exists = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT ID FROM {users} WHERE ID = ?",
             users = self.users
-        ))
+        )))
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
@@ -3716,10 +3716,10 @@ impl Repo for SqliteRepo {
             return Ok(false);
         }
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {users} SET display_name = ?, user_email = ? WHERE ID = ?",
             users = self.users,
-        ))
+        )))
         .bind(&input.display_name)
         .bind(&input.user_email)
         .bind(id)
@@ -3728,20 +3728,20 @@ impl Repo for SqliteRepo {
 
         if let Some(roles) = &input.roles {
             let serialized = serialize_capabilities(roles);
-            let updated = sqlx::query(&format!(
+            let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE {usermeta} SET meta_value = ? WHERE user_id = ? AND meta_key = ?",
                 usermeta = self.usermeta,
-            ))
+            )))
             .bind(&serialized)
             .bind(id)
             .bind(capabilities_meta_key(&self.usermeta))
             .execute(&self.pool)
             .await?;
             if updated.rows_affected() == 0 {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "INSERT INTO {usermeta} (user_id, meta_key, meta_value) VALUES (?, ?, ?)",
                     usermeta = self.usermeta,
-                ))
+                )))
                 .bind(id)
                 .bind(capabilities_meta_key(&self.usermeta))
                 .bind(&serialized)
@@ -3762,7 +3762,7 @@ impl Repo for SqliteRepo {
         limit: i64,
         offset: i64,
     ) -> RepoResult<Vec<PostRow>> {
-        let posts = sqlx::query_as::<_, PostRow>(&format!(
+        let posts = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT {columns}
             FROM {posts}
@@ -3772,7 +3772,7 @@ impl Repo for SqliteRepo {
             "#,
             columns = post_select_columns(),
             posts = self.posts,
-        ))
+        )))
         .bind(author_id)
         .bind(limit)
         .bind(offset)
@@ -3782,10 +3782,10 @@ impl Repo for SqliteRepo {
     }
 
     async fn count_posts_by_author(&self, author_id: i64) -> RepoResult<i64> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) AS total FROM {posts} WHERE post_author = ? AND post_type = 'post' AND post_status = 'publish'",
             posts = self.posts,
-        ))
+        )))
         .bind(author_id)
         .fetch_one(&self.pool)
         .await?;
@@ -3800,7 +3800,7 @@ impl Repo for SqliteRepo {
         offset: i64,
     ) -> RepoResult<Vec<PostRow>> {
         let pattern = format!("%{}%", escape_like(keyword));
-        let posts = sqlx::query_as::<_, PostRow>(&format!(
+        let posts = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT {columns}
             FROM {posts}
@@ -3811,7 +3811,7 @@ impl Repo for SqliteRepo {
             "#,
             columns = post_select_columns(),
             posts = self.posts,
-        ))
+        )))
         .bind(&pattern)
         .bind(&pattern)
         .bind(&pattern)
@@ -3843,7 +3843,7 @@ impl Repo for SqliteRepo {
             posts = self.posts,
             status = status_clause,
         );
-        let mut query = sqlx::query_as::<_, PostRow>(&sql).bind(post_type);
+        let mut query = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(sql)).bind(post_type);
         if let Some(status) = status {
             query = query.bind(status);
         }
@@ -3863,7 +3863,7 @@ impl Repo for SqliteRepo {
             posts = self.posts,
             status = status_clause,
         );
-        let mut query = sqlx::query(&sql).bind(post_type);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(post_type);
         if let Some(status) = status {
             query = query.bind(status);
         }
@@ -3873,7 +3873,7 @@ impl Repo for SqliteRepo {
     }
 
     async fn get_post_by_id(&self, post_id: i64) -> RepoResult<Option<PostRow>> {
-        let post = sqlx::query_as::<_, PostRow>(&format!(
+        let post = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT {columns}
             FROM {posts}
@@ -3881,7 +3881,7 @@ impl Repo for SqliteRepo {
             "#,
             columns = post_select_columns(),
             posts = self.posts,
-        ))
+        )))
         .bind(post_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -3905,7 +3905,7 @@ impl Repo for SqliteRepo {
             .await?;
 
         let mut tx = self.pool.begin().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             INSERT INTO {posts} (
                 post_author, post_date, post_content, post_title, post_excerpt,
@@ -3914,7 +3914,7 @@ impl Repo for SqliteRepo {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '')
             "#,
             posts = self.posts,
-        ))
+        )))
         .bind(author_id)
         .bind(&now)
         .bind(&request.content)
@@ -3936,10 +3936,10 @@ impl Repo for SqliteRepo {
         let post_id: i64 = id.try_get("id")?;
 
         for term_id in &request.terms {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {term_relationships} (object_id, term_taxonomy_id, term_order) VALUES (?, ?, 0)",
                 term_relationships = self.term_relationships,
-            ))
+            )))
             .bind(post_id)
             .bind(term_id)
             .execute(&mut *tx)
@@ -3971,7 +3971,7 @@ impl Repo for SqliteRepo {
         let mut tx = self.pool.begin().await?;
 
         // 覆盖前把当前内容存为修订快照（post_type='revision'，post_parent 指向主文章）。
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             INSERT INTO {posts} (
                 post_author, post_date, post_date_gmt, post_content, post_title,
@@ -3982,7 +3982,7 @@ impl Repo for SqliteRepo {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'revision', '', '', '', ?, ?, ?, '')
             "#,
             posts = self.posts,
-        ))
+        )))
         .bind(existing.author_id)
         .bind(&existing.date)
         .bind(&existing.date)
@@ -4000,7 +4000,7 @@ impl Repo for SqliteRepo {
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             UPDATE {posts}
             SET post_title = ?, post_content = ?, post_excerpt = ?, post_name = ?,
@@ -4008,7 +4008,7 @@ impl Repo for SqliteRepo {
             WHERE ID = ?
             "#,
             posts = self.posts,
-        ))
+        )))
         .bind(&request.title)
         .bind(&request.content)
         .bind(&request.excerpt)
@@ -4021,19 +4021,19 @@ impl Repo for SqliteRepo {
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {term_relationships} WHERE object_id = ?",
             term_relationships = self.term_relationships,
-        ))
+        )))
         .bind(post_id)
         .execute(&mut *tx)
         .await?;
 
         for term_id in &request.terms {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {term_relationships} (object_id, term_taxonomy_id, term_order) VALUES (?, ?, 0)",
                 term_relationships = self.term_relationships,
-            ))
+            )))
             .bind(post_id)
             .bind(term_id)
             .execute(&mut *tx)
@@ -4047,7 +4047,7 @@ impl Repo for SqliteRepo {
     }
 
     async fn list_revisions(&self, parent_id: i64) -> RepoResult<Vec<PostRow>> {
-        let rows = sqlx::query_as::<_, PostRow>(&format!(
+        let rows = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT {columns}
             FROM {posts}
@@ -4056,7 +4056,7 @@ impl Repo for SqliteRepo {
             "#,
             columns = post_select_columns(),
             posts = self.posts,
-        ))
+        )))
         .bind(parent_id)
         .fetch_all(&self.pool)
         .await?;
@@ -4068,10 +4068,10 @@ impl Repo for SqliteRepo {
             return Err(RepoError::NotFound("未找到文章".to_string()));
         }
         let now = chrono_now_string();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {posts} SET post_status = 'trash', post_modified = ?, post_modified_gmt = ? WHERE ID = ?",
             posts = self.posts,
-        ))
+        )))
         .bind(&now)
         .bind(&now)
         .bind(post_id)
@@ -4090,10 +4090,10 @@ impl Repo for SqliteRepo {
             ));
         }
         let now = chrono_now_string();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {posts} SET post_status = 'publish', post_modified = ?, post_modified_gmt = ? WHERE ID = ?",
             posts = self.posts,
-        ))
+        )))
         .bind(&now)
         .bind(&now)
         .bind(post_id)
@@ -4103,10 +4103,10 @@ impl Repo for SqliteRepo {
     }
 
     async fn sticky_post_ids(&self) -> RepoResult<Vec<i64>> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT option_value FROM {options} WHERE option_name = 'sticky_posts'",
             options = self.options,
-        ))
+        )))
         .fetch_optional(&self.pool)
         .await?;
         let raw: Option<String> = match row {
@@ -4133,11 +4133,11 @@ impl Repo for SqliteRepo {
             .map(|id| id.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {options} (option_name, option_value, autoload) VALUES ('sticky_posts', ?, 'yes')
              ON CONFLICT(option_name) DO UPDATE SET option_value = excluded.option_value",
             options = self.options,
-        ))
+        )))
         .bind(&value)
         .execute(&self.pool)
         .await?;
@@ -4149,48 +4149,48 @@ impl Repo for SqliteRepo {
             return Err(RepoError::NotFound("未找到文章".to_string()));
         }
         let mut tx = self.pool.begin().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {term_relationships} WHERE object_id = ?",
             term_relationships = self.term_relationships,
-        ))
+        )))
         .bind(post_id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {postmeta} WHERE post_id = ?",
             postmeta = self.postmeta,
-        ))
+        )))
         .bind(post_id)
         .execute(&mut *tx)
         .await?;
         // 级联清理该主文章的修订快照及其关系 / 元数据。
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {term_relationships} WHERE object_id IN (SELECT ID FROM {posts} WHERE post_type = 'revision' AND post_parent = ?)",
             term_relationships = self.term_relationships,
             posts = self.posts,
-        ))
+        )))
         .bind(post_id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {postmeta} WHERE post_id IN (SELECT ID FROM {posts} WHERE post_type = 'revision' AND post_parent = ?)",
             postmeta = self.postmeta,
             posts = self.posts,
-        ))
+        )))
         .bind(post_id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {posts} WHERE post_type = 'revision' AND post_parent = ?",
             posts = self.posts,
-        ))
+        )))
         .bind(post_id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {posts} WHERE ID = ?",
             posts = self.posts,
-        ))
+        )))
         .bind(post_id)
         .execute(&mut *tx)
         .await?;
@@ -4200,10 +4200,10 @@ impl Repo for SqliteRepo {
     }
 
     async fn slug_exists(&self, post_type: &str, slug: &str, exclude_id: i64) -> RepoResult<bool> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) AS n FROM {posts} WHERE post_type = ? AND post_name = ? AND ID <> ?",
             posts = self.posts,
-        ))
+        )))
         .bind(post_type)
         .bind(slug)
         .bind(exclude_id)
@@ -4217,10 +4217,10 @@ impl Repo for SqliteRepo {
         match thumbnail_id {
             None => Ok(()),
             Some(id) if id <= 0 => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "DELETE FROM {postmeta} WHERE post_id = ? AND meta_key = '_thumbnail_id'",
                     postmeta = self.postmeta,
-                ))
+                )))
                 .bind(post_id)
                 .execute(&self.pool)
                 .await?;
@@ -4230,29 +4230,29 @@ impl Repo for SqliteRepo {
                 if self.attachment_by_id(id).await?.is_none() {
                     return Err(RepoError::InvalidInput("封面附件不存在".to_string()));
                 }
-                let existing = sqlx::query(&format!(
+                let existing = sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT meta_id FROM {postmeta} WHERE post_id = ? AND meta_key = '_thumbnail_id' LIMIT 1",
                     postmeta = self.postmeta,
-                ))
+                )))
                 .bind(post_id)
                 .fetch_optional(&self.pool)
                 .await?;
                 match existing {
                     Some(_) => {
-                        sqlx::query(&format!(
+                        sqlx::query(sqlx::AssertSqlSafe(format!(
                             "UPDATE {postmeta} SET meta_value = ? WHERE post_id = ? AND meta_key = '_thumbnail_id'",
                             postmeta = self.postmeta,
-                        ))
+                        )))
                         .bind(id.to_string())
                         .bind(post_id)
                         .execute(&self.pool)
                         .await?;
                     }
                     None => {
-                        sqlx::query(&format!(
+                        sqlx::query(sqlx::AssertSqlSafe(format!(
                             "INSERT INTO {postmeta} (post_id, meta_key, meta_value) VALUES (?, '_thumbnail_id', ?)",
                             postmeta = self.postmeta,
-                        ))
+                        )))
                         .bind(post_id)
                         .bind(id.to_string())
                         .execute(&self.pool)
@@ -4265,7 +4265,7 @@ impl Repo for SqliteRepo {
     }
 
     async fn post_distribution(&self) -> RepoResult<Vec<(String, i64)>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT post_type || ':' || post_status AS bucket, COUNT(*) AS total
             FROM {posts}
@@ -4273,7 +4273,7 @@ impl Repo for SqliteRepo {
             ORDER BY post_type, post_status
             "#,
             posts = self.posts,
-        ))
+        )))
         .fetch_all(&self.pool)
         .await?;
         let mut result = Vec::with_capacity(rows.len());
@@ -4286,7 +4286,7 @@ impl Repo for SqliteRepo {
     }
 
     async fn list_admin_terms(&self, taxonomy: Option<&str>) -> RepoResult<Vec<TermSummary>> {
-        let terms = sqlx::query_as::<_, TermSummary>(&format!(
+        let terms = sqlx::query_as::<_, TermSummary>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT t.term_id AS id, t.name, t.slug, tt.taxonomy, tt.description, tt.parent AS parent_id, tt.count
             FROM {terms} t
@@ -4296,7 +4296,7 @@ impl Repo for SqliteRepo {
             "#,
             terms = self.terms,
             term_taxonomy = self.term_taxonomy,
-        ))
+        )))
         .bind(taxonomy)
         .bind(taxonomy)
         .fetch_all(&self.pool)
@@ -4305,7 +4305,7 @@ impl Repo for SqliteRepo {
     }
 
     async fn get_term_by_id(&self, term_id: i64) -> RepoResult<Option<TermSummary>> {
-        let term = sqlx::query_as::<_, TermSummary>(&format!(
+        let term = sqlx::query_as::<_, TermSummary>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT t.term_id AS id, t.name, t.slug, tt.taxonomy, tt.description, tt.parent AS parent_id, tt.count
             FROM {terms} t
@@ -4315,7 +4315,7 @@ impl Repo for SqliteRepo {
             "#,
             terms = self.terms,
             term_taxonomy = self.term_taxonomy,
-        ))
+        )))
         .bind(term_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -4332,7 +4332,7 @@ impl Repo for SqliteRepo {
         let parent = request.parent_id.max(0);
 
         // 对齐 WP：同 taxonomy 下 slug 或 name 已存在时复用已有术语，不重复建。
-        if let Some(row) = sqlx::query(&format!(
+        if let Some(row) = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT t.term_id AS id FROM {terms} t
             JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
@@ -4341,7 +4341,7 @@ impl Repo for SqliteRepo {
             "#,
             terms = self.terms,
             term_taxonomy = self.term_taxonomy,
-        ))
+        )))
         .bind(&taxonomy)
         .bind(&slug)
         .bind(&request.name)
@@ -4353,10 +4353,10 @@ impl Repo for SqliteRepo {
         }
 
         let mut tx = self.pool.begin().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {terms} (term_id, name, slug, term_group) VALUES (NULL, ?, ?, 0)",
             terms = self.terms,
-        ))
+        )))
         .bind(&request.name)
         .bind(&slug)
         .execute(&mut *tx)
@@ -4367,10 +4367,10 @@ impl Repo for SqliteRepo {
             .await?;
         let term_id: i64 = id_row.try_get("id")?;
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {term_taxonomy} (term_taxonomy_id, term_id, taxonomy, description, parent, count) VALUES (?, ?, ?, ?, ?, 0)",
             term_taxonomy = self.term_taxonomy,
-        ))
+        )))
         .bind(term_id)
         .bind(term_id)
         .bind(&taxonomy)
@@ -4397,20 +4397,20 @@ impl Repo for SqliteRepo {
         let parent = request.parent_id.max(0);
         let mut tx = self.pool.begin().await?;
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {terms} SET name = ?, slug = ? WHERE term_id = ?",
             terms = self.terms,
-        ))
+        )))
         .bind(&request.name)
         .bind(&slug)
         .bind(term_id)
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {term_taxonomy} SET taxonomy = ?, description = ?, parent = ? WHERE term_id = ?",
             term_taxonomy = self.term_taxonomy,
-        ))
+        )))
         .bind(&taxonomy)
         .bind(&request.description)
         .bind(parent)
@@ -4438,28 +4438,28 @@ impl Repo for SqliteRepo {
         }
         let mut tx = self.pool.begin().await?;
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {term_relationships} WHERE term_taxonomy_id IN (SELECT term_taxonomy_id FROM {term_taxonomy} WHERE term_id = ?)",
             term_relationships = self.term_relationships,
             term_taxonomy = self.term_taxonomy,
-        ))
+        )))
         .bind(term_id)
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {term_taxonomy} WHERE term_id = ?",
             term_taxonomy = self.term_taxonomy,
-        ))
+        )))
         .bind(term_id)
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {terms} WHERE term_id = ? AND NOT EXISTS (SELECT 1 FROM {term_taxonomy} tt WHERE tt.term_id = ?)",
             terms = self.terms,
             term_taxonomy = self.term_taxonomy,
-        ))
+        )))
         .bind(term_id)
         .bind(term_id)
         .execute(&mut *tx)
@@ -4471,7 +4471,7 @@ impl Repo for SqliteRepo {
     }
 
     async fn terms_for_post(&self, post_id: i64) -> RepoResult<Vec<TermSummary>> {
-        let terms = sqlx::query_as::<_, TermSummary>(&format!(
+        let terms = sqlx::query_as::<_, TermSummary>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy, tt.description, CAST(tt.parent AS SIGNED) AS parent_id, tt.count
             FROM {terms} t
@@ -4483,7 +4483,7 @@ impl Repo for SqliteRepo {
             terms = self.terms,
             term_taxonomy = self.term_taxonomy,
             term_relationships = self.term_relationships,
-        ))
+        )))
         .bind(post_id)
         .fetch_all(&self.pool)
         .await?;
@@ -4512,7 +4512,7 @@ impl Repo for SqliteRepo {
             term_taxonomy = self.term_taxonomy,
             term_relationships = self.term_relationships,
         );
-        let mut query = sqlx::query_as::<_, TermForPostRow>(&sql);
+        let mut query = sqlx::query_as::<_, TermForPostRow>(sqlx::AssertSqlSafe(sql));
         for id in post_ids {
             query = query.bind(*id);
         }
@@ -4533,7 +4533,7 @@ impl Repo for SqliteRepo {
 
     async fn term_by_slug(&self, taxonomy: &str, slug: &str) -> RepoResult<Option<TermSummary>> {
         let slug = crate::util::normalize_path_slug(slug);
-        let term = sqlx::query_as::<_, TermSummary>(&format!(
+        let term = sqlx::query_as::<_, TermSummary>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy, tt.description, CAST(tt.parent AS SIGNED) AS parent_id, tt.count
             FROM {terms} t
@@ -4543,7 +4543,7 @@ impl Repo for SqliteRepo {
             "#,
             terms = self.terms,
             term_taxonomy = self.term_taxonomy,
-        ))
+        )))
         .bind(taxonomy)
         .bind(slug)
         .fetch_optional(&self.pool)
@@ -4557,7 +4557,7 @@ impl Repo for SqliteRepo {
         limit: i64,
         offset: i64,
     ) -> RepoResult<Vec<PostRow>> {
-        let posts = sqlx::query_as::<_, PostRow>(&format!(
+        let posts = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT p.ID AS id, p.post_author AS author_id, p.post_date AS date, p.post_title AS title,
                    p.post_excerpt AS excerpt, p.post_name AS slug, p.post_status AS status, p.post_type,
@@ -4572,7 +4572,7 @@ impl Repo for SqliteRepo {
             "#,
             posts = self.posts,
             term_relationships = self.term_relationships,
-        ))
+        )))
         .bind(term_id)
         .bind(limit)
         .bind(offset)
@@ -4582,7 +4582,7 @@ impl Repo for SqliteRepo {
     }
 
     async fn count_posts_by_term(&self, term_id: i64) -> RepoResult<i64> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT COUNT(*) AS total
             FROM {posts} p
@@ -4592,7 +4592,7 @@ impl Repo for SqliteRepo {
             "#,
             posts = self.posts,
             term_relationships = self.term_relationships,
-        ))
+        )))
         .bind(term_id)
         .fetch_one(&self.pool)
         .await?;
@@ -4601,7 +4601,7 @@ impl Repo for SqliteRepo {
     }
 
     async fn attachment_by_id(&self, attachment_id: i64) -> RepoResult<Option<AttachmentSummary>> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT CAST(p.ID AS SIGNED) AS id, p.post_title AS title, p.post_name AS slug,
                    p.post_mime_type AS mime_type, CAST(p.post_parent AS SIGNED) AS parent_id,
@@ -4615,7 +4615,7 @@ impl Repo for SqliteRepo {
             "#,
             posts = self.posts,
             postmeta = self.postmeta,
-        ))
+        )))
         .bind(attachment_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -4656,7 +4656,7 @@ impl Repo for SqliteRepo {
             posts = self.posts,
             postmeta = self.postmeta,
         );
-        let row = sqlx::query_as::<_, AttachmentRecord>(&sql)
+        let row = sqlx::query_as::<_, AttachmentRecord>(sqlx::AssertSqlSafe(sql))
             .bind(attachment_id)
             .fetch_optional(&self.pool)
             .await?;
@@ -4664,14 +4664,14 @@ impl Repo for SqliteRepo {
     }
 
     async fn thumbnail_for_post(&self, post_id: i64) -> RepoResult<Option<AttachmentSummary>> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT meta_value FROM {postmeta}
             WHERE post_id = ? AND meta_key = '_thumbnail_id'
             LIMIT 1
             "#,
             postmeta = self.postmeta,
-        ))
+        )))
         .bind(post_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -4700,7 +4700,7 @@ impl Repo for SqliteRepo {
             "#,
             postmeta = self.postmeta,
         );
-        let mut meta_query = sqlx::query(&meta_sql);
+        let mut meta_query = sqlx::query(sqlx::AssertSqlSafe(meta_sql));
         for id in post_ids {
             meta_query = meta_query.bind(*id);
         }
@@ -4739,7 +4739,7 @@ impl Repo for SqliteRepo {
                 posts = self.posts,
                 postmeta = self.postmeta,
             );
-            let mut attach_query = sqlx::query(&a_sql);
+            let mut attach_query = sqlx::query(sqlx::AssertSqlSafe(a_sql));
             for id in &attach_ids {
                 attach_query = attach_query.bind(*id);
             }
@@ -4780,7 +4780,7 @@ impl Repo for SqliteRepo {
         } else {
             "ORDER BY comment_date ASC, comment_ID ASC"
         };
-        let comments = sqlx::query_as::<_, CommentRow>(&format!(
+        let comments = sqlx::query_as::<_, CommentRow>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT CAST(comment_ID AS SIGNED) AS id, CAST(comment_post_ID AS SIGNED) AS post_id, comment_author AS author,
                    CAST(comment_date AS CHAR) AS date, comment_content AS content, comment_approved AS approved,
@@ -4792,7 +4792,7 @@ impl Repo for SqliteRepo {
             "#,
             comments = self.comments,
             order_by = order_by,
-        ))
+        )))
         .bind(post_id)
         .bind(limit)
         .bind(offset)
@@ -4802,13 +4802,13 @@ impl Repo for SqliteRepo {
     }
 
     async fn count_public_comments(&self, post_id: i64) -> RepoResult<i64> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT COUNT(*) AS total FROM {comments}
             WHERE comment_post_ID = ? AND comment_approved = '1' AND comment_type = 'comment'
             "#,
             comments = self.comments,
-        ))
+        )))
         .bind(post_id)
         .fetch_one(&self.pool)
         .await?;
@@ -4824,7 +4824,7 @@ impl Repo for SqliteRepo {
         let now = chrono_now_string();
         let approved_flag = if approved { "1" } else { "0" };
         let mut tx = self.pool.begin().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             INSERT INTO {comments} (
                 comment_post_ID, comment_author, comment_author_email, comment_author_url,
@@ -4833,7 +4833,7 @@ impl Repo for SqliteRepo {
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'comment', 0, ?)
             "#,
             comments = self.comments,
-        ))
+        )))
         .bind(request.post_id)
         .bind(request.author.trim())
         .bind(request.email.as_deref().unwrap_or_default())
@@ -4854,10 +4854,10 @@ impl Repo for SqliteRepo {
         let comment_id: i64 = id.try_get("id")?;
 
         if approved {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE {posts} SET comment_count = comment_count + 1 WHERE ID = ?",
                 posts = self.posts,
-            ))
+            )))
             .bind(request.post_id)
             .execute(&mut *tx)
             .await?;
@@ -4868,10 +4868,10 @@ impl Repo for SqliteRepo {
     }
 
     async fn user_id_by_email(&self, email: &str) -> RepoResult<Option<i64>> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT CAST(ID AS SIGNED) AS id FROM {users} WHERE user_email = ? LIMIT 1",
             users = self.users,
-        ))
+        )))
         .bind(email.trim())
         .fetch_optional(&self.pool)
         .await?;
@@ -4883,29 +4883,29 @@ impl Repo for SqliteRepo {
         let email = email.trim();
         if !email.is_empty() {
             if let Some(uid) = self.user_id_by_email(email).await? {
-                let row = sqlx::query(&format!(
+                let row = sqlx::query(sqlx::AssertSqlSafe(format!(
                     r#"SELECT 1 FROM {comments} WHERE user_id = ? AND comment_approved = '1' AND comment_type = 'comment' LIMIT 1"#,
                     comments = self.comments,
-                ))
+                )))
                 .bind(uid)
                 .fetch_optional(&self.pool)
                 .await?;
                 return Ok(row.is_some());
             }
-            let row = sqlx::query(&format!(
+            let row = sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"SELECT 1 FROM {comments} WHERE comment_author = ? AND comment_author_email = ? AND comment_approved = '1' AND comment_type = 'comment' LIMIT 1"#,
                 comments = self.comments,
-            ))
+            )))
             .bind(author)
             .bind(email)
             .fetch_optional(&self.pool)
             .await?;
             return Ok(row.is_some());
         }
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"SELECT 1 FROM {comments} WHERE comment_author = ? AND comment_approved = '1' AND comment_type = 'comment' LIMIT 1"#,
             comments = self.comments,
-        ))
+        )))
         .bind(author)
         .fetch_optional(&self.pool)
         .await?;
@@ -4919,7 +4919,7 @@ impl Repo for SqliteRepo {
         offset: i64,
     ) -> RepoResult<Vec<CommentSummary>> {
         let approved_clause = comment_approved_clause(approved);
-        let rows = sqlx::query_as::<_, CommentSummary>(&format!(
+        let rows = sqlx::query_as::<_, CommentSummary>(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT CAST(c.comment_ID AS SIGNED) AS id, CAST(c.comment_post_ID AS SIGNED) AS post_id,
                    COALESCE(p.post_title, '') AS post_title, c.comment_author AS author,
@@ -4935,7 +4935,7 @@ impl Repo for SqliteRepo {
             comments = self.comments,
             posts = self.posts,
             approved = approved_clause,
-        ))
+        )))
         .bind(limit)
         .bind(offset)
         .fetch_all(&self.pool)
@@ -4945,7 +4945,7 @@ impl Repo for SqliteRepo {
 
     async fn count_admin_comments(&self, approved: Option<&str>) -> RepoResult<i64> {
         let approved_clause = comment_approved_clause(approved);
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT COUNT(*) AS total
             FROM {comments} c
@@ -4954,7 +4954,7 @@ impl Repo for SqliteRepo {
             "#,
             comments = self.comments,
             approved = approved_clause,
-        ))
+        )))
         .fetch_one(&self.pool)
         .await?;
         let total: i64 = row.try_get("total")?;
@@ -4963,7 +4963,7 @@ impl Repo for SqliteRepo {
 
     async fn set_comment_approved(&self, comment_id: i64, approved: bool) -> RepoResult<()> {
         let target = if approved { "1" } else { "0" };
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT CAST(c.comment_post_ID AS SIGNED) AS post_id, c.comment_approved AS approved,
                    c.comment_type AS comment_type
@@ -4971,7 +4971,7 @@ impl Repo for SqliteRepo {
             WHERE c.comment_ID = ?
             "#,
             comments = self.comments,
-        ))
+        )))
         .bind(comment_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -4990,10 +4990,10 @@ impl Repo for SqliteRepo {
         }
 
         let mut tx = self.pool.begin().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {comments} SET comment_approved = ? WHERE comment_ID = ?",
             comments = self.comments,
-        ))
+        )))
         .bind(target)
         .bind(comment_id)
         .execute(&mut *tx)
@@ -5010,7 +5010,7 @@ impl Repo for SqliteRepo {
                 posts = self.posts
             )
         };
-        sqlx::query(&count_sql)
+        sqlx::query(sqlx::AssertSqlSafe(count_sql))
             .bind(post_id)
             .execute(&mut *tx)
             .await?;
@@ -5020,10 +5020,10 @@ impl Repo for SqliteRepo {
     }
 
     async fn update_comment(&self, comment_id: i64, author: &str, content: &str) -> RepoResult<()> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT comment_type AS comment_type FROM {comments} WHERE comment_ID = ?",
             comments = self.comments,
-        ))
+        )))
         .bind(comment_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -5035,10 +5035,10 @@ impl Repo for SqliteRepo {
         if comment_type != "comment" {
             return Err(RepoError::InvalidInput("仅支持普通评论编辑".to_string()));
         }
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {comments} SET comment_author = ?, comment_content = ? WHERE comment_ID = ?",
             comments = self.comments,
-        ))
+        )))
         .bind(author.trim())
         .bind(content)
         .bind(comment_id)
@@ -5048,12 +5048,12 @@ impl Repo for SqliteRepo {
     }
 
     async fn delete_comment(&self, comment_id: i64) -> RepoResult<()> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"SELECT CAST(c.comment_post_ID AS SIGNED) AS post_id, c.comment_approved AS approved,
                       c.comment_type AS comment_type
                FROM {comments} c WHERE c.comment_ID = ?"#,
             comments = self.comments,
-        ))
+        )))
         .bind(comment_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -5069,19 +5069,19 @@ impl Repo for SqliteRepo {
         }
 
         let mut tx = self.pool.begin().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {comments} WHERE comment_ID = ?",
             comments = self.comments,
-        ))
+        )))
         .bind(comment_id)
         .execute(&mut *tx)
         .await?;
 
         if approved == "1" {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE {posts} SET comment_count = comment_count - 1 WHERE ID = ?",
                 posts = self.posts,
-            ))
+            )))
             .bind(post_id)
             .execute(&mut *tx)
             .await?;
@@ -5091,7 +5091,7 @@ impl Repo for SqliteRepo {
     }
 
     async fn comment_admin_by_id(&self, comment_id: i64) -> RepoResult<Option<CommentSummary>> {
-        let row = sqlx::query_as::<_, CommentSummary>(&format!(
+        let row = sqlx::query_as::<_, CommentSummary>(sqlx::AssertSqlSafe(format!(
             r#"SELECT CAST(c.comment_ID AS SIGNED) AS id, CAST(c.comment_post_ID AS SIGNED) AS post_id,
                       COALESCE(p.post_title, '') AS post_title, c.comment_author AS author,
                       CAST(c.comment_date AS CHAR) AS date, c.comment_content AS content,
@@ -5101,7 +5101,7 @@ impl Repo for SqliteRepo {
                WHERE c.comment_ID = ? AND c.comment_type = 'comment'"#,
             comments = self.comments,
             posts = self.posts,
-        ))
+        )))
         .bind(comment_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -5143,7 +5143,7 @@ impl Repo for SqliteRepo {
             postmeta = self.postmeta,
             where_clause = where_clause,
         );
-        let mut sql_query = sqlx::query_as::<_, AttachmentRecord>(&sql);
+        let mut sql_query = sqlx::query_as::<_, AttachmentRecord>(sqlx::AssertSqlSafe(sql));
         if let Some(like) = &like {
             sql_query = sql_query.bind(like).bind(like).bind(like);
         }
@@ -5173,7 +5173,7 @@ impl Repo for SqliteRepo {
             postmeta = self.postmeta,
             where_clause = where_clause,
         );
-        let mut sql_query = sqlx::query(&sql);
+        let mut sql_query = sqlx::query(sqlx::AssertSqlSafe(sql));
         if let Some(like) = &like {
             sql_query = sql_query.bind(like).bind(like).bind(like);
         }
@@ -5187,31 +5187,31 @@ impl Repo for SqliteRepo {
             return Err(RepoError::NotFound("未找到附件".to_string()));
         }
         let mut tx = self.pool.begin().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {term_relationships} WHERE object_id = ?",
             term_relationships = self.term_relationships,
-        ))
+        )))
         .bind(attachment_id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {comments} WHERE comment_post_ID = ?",
             comments = self.comments,
-        ))
+        )))
         .bind(attachment_id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {postmeta} WHERE post_id = ?",
             postmeta = self.postmeta,
-        ))
+        )))
         .bind(attachment_id)
         .execute(&mut *tx)
         .await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {posts} WHERE ID = ? AND post_type = 'attachment'",
             posts = self.posts,
-        ))
+        )))
         .bind(attachment_id)
         .execute(&mut *tx)
         .await?;
@@ -5227,7 +5227,7 @@ impl Repo for SqliteRepo {
         let now = chrono_now_string();
         let guid = format!("/wp-content/uploads/{}", request.file_path);
         let mut tx = self.pool.begin().await?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             INSERT INTO {posts} (
                 post_author, post_date, post_date_gmt, post_content, post_title, post_excerpt,
@@ -5237,7 +5237,7 @@ impl Repo for SqliteRepo {
             ) VALUES (?, ?, ?, '', ?, '', 'inherit', 'closed', 'closed', '', ?, '', '', ?, ?, '', ?, ?, 0, 'attachment', ?, 0)
             "#,
             posts = self.posts,
-        ))
+        )))
         .bind(request.author_id)
         .bind(&now)
         .bind(&now)
@@ -5261,10 +5261,10 @@ impl Repo for SqliteRepo {
             ("_wp_attachment_metadata", request.metadata_json.as_str()),
         ];
         for (key, value) in metas {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO {postmeta} (post_id, meta_key, meta_value) VALUES (?, ?, ?)",
                 postmeta = self.postmeta,
-            ))
+            )))
             .bind(attachment_id)
             .bind(key)
             .bind(value)
@@ -5290,14 +5290,14 @@ impl Repo for SqliteRepo {
         let now = chrono_now_string();
         let mut tx = self.pool.begin().await?;
 
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             UPDATE {posts}
             SET post_title = ?, post_parent = ?, post_modified = ?, post_modified_gmt = ?
             WHERE ID = ? AND post_type = 'attachment'
             "#,
             posts = self.posts,
-        ))
+        )))
         .bind(&request.title)
         .bind(request.parent_id)
         .bind(&now)
@@ -5306,29 +5306,29 @@ impl Repo for SqliteRepo {
         .execute(&mut *tx)
         .await?;
 
-        let existing_alt = sqlx::query(&format!(
+        let existing_alt = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT meta_id FROM {postmeta} WHERE post_id = ? AND meta_key = '_wp_attachment_image_alt' LIMIT 1",
             postmeta = self.postmeta,
-        ))
+        )))
         .bind(attachment_id)
         .fetch_optional(&mut *tx)
         .await?;
         match existing_alt {
             Some(_) => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "UPDATE {postmeta} SET meta_value = ? WHERE post_id = ? AND meta_key = '_wp_attachment_image_alt'",
                     postmeta = self.postmeta,
-                ))
+                )))
                 .bind(&request.alt)
                 .bind(attachment_id)
                 .execute(&mut *tx)
                 .await?;
             }
             None => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "INSERT INTO {postmeta} (post_id, meta_key, meta_value) VALUES (?, '_wp_attachment_image_alt', ?)",
                     postmeta = self.postmeta,
-                ))
+                )))
                 .bind(attachment_id)
                 .bind(&request.alt)
                 .execute(&mut *tx)

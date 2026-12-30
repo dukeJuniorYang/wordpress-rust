@@ -724,12 +724,12 @@ async fn created_comment_persists_email_url_ip_agent_and_keeps_public_view_desen
         .expect("评论新建失败");
 
     // 直接读库核对采集字段已落库；前台 / API 摘要结构不暴露邮箱、IP、UA。
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"SELECT comment_author_email AS email, comment_author_url AS url,
                   comment_author_IP AS ip, comment_agent AS agent
            FROM {comments} WHERE comment_ID = ?"#,
         comments = repo.comments,
-    ))
+    )))
     .bind(comment_id)
     .fetch_one(&repo.pool)
     .await
