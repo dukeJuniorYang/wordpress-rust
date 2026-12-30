@@ -1118,6 +1118,7 @@ async fn comment_submit(
         url,
         comment_ip: Some(addr.ip().to_string()),
         agent,
+        user_id: 0,
     };
 
     let options = match state.repo.site_options().await {
@@ -1126,7 +1127,10 @@ async fn comment_submit(
     };
     let history = match state
         .repo
-        .has_approved_comment_by_author(&request.author)
+        .has_approved_comment_history(
+            &request.author,
+            request.email.as_deref().unwrap_or_default(),
+        )
         .await
     {
         Ok(history) => history,

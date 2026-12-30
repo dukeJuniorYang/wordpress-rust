@@ -435,8 +435,11 @@ pub trait Repo: Send + Sync {
         request: &CommentWriteRequest,
         approved: bool,
     ) -> RepoResult<i64>;
-    /// 判断指定作者此前是否存在已批准评论（曾批准作者豁免查询）。
-    async fn has_approved_comment_by_author(&self, author: &str) -> RepoResult<bool>;
+    /// 按邮箱查注册用户 ID（对齐 WP `get_user_by('email')`）；未命中返回 `Ok(None)`。
+    async fn user_id_by_email(&self, email: &str) -> RepoResult<Option<i64>>;
+    /// 曾批准作者豁免查询，对齐 WP `check_comment()` 口径：
+    /// 邮箱命中注册用户则按 `user_id` 查已批准评论；未命中按 `author + email` 组合；邮箱为空回退作者名单列。
+    async fn has_approved_comment_history(&self, author: &str, email: &str) -> RepoResult<bool>;
     /// 后台评论列表；`approved` 为 Some("1") 已审、Some("0") 待审，None 不过滤状态；`limit`/`offset` 分页。
     async fn list_admin_comments(
         &self,
@@ -2471,7 +2474,7 @@ impl Repo for MysqlRepo {
                 comment_post_ID, comment_author, comment_author_email, comment_author_url,
                 comment_author_IP, comment_agent, comment_date, comment_date_gmt,
                 comment_content, comment_approved, comment_type, comment_parent, user_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'comment', 0, 0)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'comment', 0, ?)
             "#,
             comments = self.comments,
         ))
@@ -2485,6 +2488,7 @@ impl Repo for MysqlRepo {
         .bind(&now)
         .bind(&request.content)
         .bind(approved_flag)
+        .bind(request.user_id)
         .execute(&mut *tx)
         .await?;
 
@@ -2507,12 +2511,46 @@ impl Repo for MysqlRepo {
         Ok(comment_id)
     }
 
-    async fn has_approved_comment_by_author(&self, author: &str) -> RepoResult<bool> {
+    async fn user_id_by_email(&self, email: &str) -> RepoResult<Option<i64>> {
+        let row = sqlx::query(&format!(
+            "SELECT CAST(ID AS SIGNED) AS id FROM {users} WHERE user_email = ? LIMIT 1",
+            users = self.users,
+        ))
+        .bind(email.trim())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.try_get::<i64, _>("id")).transpose()?)
+    }
+
+    async fn has_approved_comment_history(&self, author: &str, email: &str) -> RepoResult<bool> {
+        let author = author.trim();
+        let email = email.trim();
+        if !email.is_empty() {
+            if let Some(uid) = self.user_id_by_email(email).await? {
+                let row = sqlx::query(&format!(
+                    r#"SELECT 1 FROM {comments} WHERE user_id = ? AND comment_approved = '1' AND comment_type = 'comment' LIMIT 1"#,
+                    comments = self.comments,
+                ))
+                .bind(uid)
+                .fetch_optional(&self.pool)
+                .await?;
+                return Ok(row.is_some());
+            }
+            let row = sqlx::query(&format!(
+                r#"SELECT 1 FROM {comments} WHERE comment_author = ? AND comment_author_email = ? AND comment_approved = '1' AND comment_type = 'comment' LIMIT 1"#,
+                comments = self.comments,
+            ))
+            .bind(author)
+            .bind(email)
+            .fetch_optional(&self.pool)
+            .await?;
+            return Ok(row.is_some());
+        }
         let row = sqlx::query(&format!(
             r#"SELECT 1 FROM {comments} WHERE comment_author = ? AND comment_approved = '1' AND comment_type = 'comment' LIMIT 1"#,
             comments = self.comments,
         ))
-        .bind(author.trim())
+        .bind(author)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.is_some())
@@ -4792,7 +4830,7 @@ impl Repo for SqliteRepo {
                 comment_post_ID, comment_author, comment_author_email, comment_author_url,
                 comment_author_IP, comment_agent, comment_date, comment_date_gmt,
                 comment_content, comment_approved, comment_type, comment_parent, user_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'comment', 0, 0)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'comment', 0, ?)
             "#,
             comments = self.comments,
         ))
@@ -4806,6 +4844,7 @@ impl Repo for SqliteRepo {
         .bind(&now)
         .bind(&request.content)
         .bind(approved_flag)
+        .bind(request.user_id)
         .execute(&mut *tx)
         .await?;
 
@@ -4828,12 +4867,46 @@ impl Repo for SqliteRepo {
         Ok(comment_id)
     }
 
-    async fn has_approved_comment_by_author(&self, author: &str) -> RepoResult<bool> {
+    async fn user_id_by_email(&self, email: &str) -> RepoResult<Option<i64>> {
+        let row = sqlx::query(&format!(
+            "SELECT CAST(ID AS SIGNED) AS id FROM {users} WHERE user_email = ? LIMIT 1",
+            users = self.users,
+        ))
+        .bind(email.trim())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.try_get::<i64, _>("id")).transpose()?)
+    }
+
+    async fn has_approved_comment_history(&self, author: &str, email: &str) -> RepoResult<bool> {
+        let author = author.trim();
+        let email = email.trim();
+        if !email.is_empty() {
+            if let Some(uid) = self.user_id_by_email(email).await? {
+                let row = sqlx::query(&format!(
+                    r#"SELECT 1 FROM {comments} WHERE user_id = ? AND comment_approved = '1' AND comment_type = 'comment' LIMIT 1"#,
+                    comments = self.comments,
+                ))
+                .bind(uid)
+                .fetch_optional(&self.pool)
+                .await?;
+                return Ok(row.is_some());
+            }
+            let row = sqlx::query(&format!(
+                r#"SELECT 1 FROM {comments} WHERE comment_author = ? AND comment_author_email = ? AND comment_approved = '1' AND comment_type = 'comment' LIMIT 1"#,
+                comments = self.comments,
+            ))
+            .bind(author)
+            .bind(email)
+            .fetch_optional(&self.pool)
+            .await?;
+            return Ok(row.is_some());
+        }
         let row = sqlx::query(&format!(
             r#"SELECT 1 FROM {comments} WHERE comment_author = ? AND comment_approved = '1' AND comment_type = 'comment' LIMIT 1"#,
             comments = self.comments,
         ))
-        .bind(author.trim())
+        .bind(author)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.is_some())

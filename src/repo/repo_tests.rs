@@ -210,6 +210,7 @@ async fn created_comment_appears_in_approved_list_and_updates_count() {
                 url: None,
                 comment_ip: None,
                 agent: None,
+                user_id: 0,
             },
             true,
         )
@@ -288,6 +289,7 @@ async fn pending_comment_does_not_increment_count_and_history_reflects_approval(
                 url: None,
                 comment_ip: None,
                 agent: None,
+                user_id: 0,
             },
             false,
         )
@@ -314,7 +316,7 @@ async fn pending_comment_does_not_increment_count_and_history_reflects_approval(
     // 新作者在批准前没有已批准历史。
     assert!(
         !repo
-            .has_approved_comment_by_author("待审访客")
+            .has_approved_comment_history("待审访客", "")
             .await
             .expect("历史查询失败")
     );
@@ -324,10 +326,152 @@ async fn pending_comment_does_not_increment_count_and_history_reflects_approval(
         .await
         .expect("批准失败");
     assert!(
-        repo.has_approved_comment_by_author("待审访客")
+        repo.has_approved_comment_history("待审访客", "")
             .await
             .expect("历史查询失败")
     );
+}
+
+#[tokio::test]
+async fn comment_history_registered_user_matches_by_user_id() {
+    let repo = sqlite_repo().await;
+    let post = repo
+        .get_post_by_slug("hello-wordpress-rust")
+        .await
+        .expect("文章查询失败")
+        .expect("首篇文章应存在");
+
+    let uid = repo
+        .create_admin_user(&NewAdminUser {
+            user_login: "member_one".into(),
+            user_email: "member@example.test".into(),
+            display_name: "成员一号".into(),
+            password_hash: "$P$dummy".into(),
+            roles: vec!["subscriber".into()],
+        })
+        .await
+        .expect("注册用户创建失败");
+
+    repo.create_comment(
+        &CommentWriteRequest {
+            post_id: post.id,
+            author: "成员A".into(),
+            content: "成员留言".into(),
+            email: Some("member@example.test".into()),
+            url: None,
+            comment_ip: None,
+            agent: None,
+            user_id: uid,
+        },
+        true,
+    )
+    .await
+    .expect("成员评论落库失败");
+
+    // 邮箱命中注册用户：按 user_id 豁免，不要求 author 与历史一致。
+    let exempt = repo
+        .has_approved_comment_history("另一个显示名", "member@example.test")
+        .await
+        .expect("历史查询失败");
+    assert!(exempt, "注册用户按 user_id 已批准历史应豁免");
+
+    // 另一已注册但从未发过已批准评论的用户不应豁免。
+    repo.create_admin_user(&NewAdminUser {
+        user_login: "member_two".into(),
+        user_email: "other@example.test".into(),
+        display_name: "成员二号".into(),
+        password_hash: "$P$dummy".into(),
+        roles: vec!["subscriber".into()],
+    })
+    .await
+    .expect("第二个用户创建失败");
+    let other_exempt = repo
+        .has_approved_comment_history("另一个显示名", "other@example.test")
+        .await
+        .expect("历史查询失败");
+    assert!(!other_exempt, "未发过已批准评论的注册用户不应豁免");
+}
+
+#[tokio::test]
+async fn comment_history_guest_matches_author_and_email_pair() {
+    let repo = sqlite_repo().await;
+    let post = repo
+        .get_post_by_slug("hello-wordpress-rust")
+        .await
+        .expect("文章查询失败")
+        .expect("首篇文章应存在");
+
+    repo.create_comment(
+        &CommentWriteRequest {
+            post_id: post.id,
+            author: "访客甲".into(),
+            content: "组合留言".into(),
+            email: Some("guest@example.test".into()),
+            url: None,
+            comment_ip: None,
+            agent: None,
+            user_id: 0,
+        },
+        true,
+    )
+    .await
+    .expect("访客评论落库失败");
+
+    let pair = repo
+        .has_approved_comment_history("访客甲", "guest@example.test")
+        .await
+        .expect("历史查询失败");
+    assert!(pair, "author+email 组合一致应豁免");
+
+    let email_diff = repo
+        .has_approved_comment_history("访客甲", "guest-other@example.test")
+        .await
+        .expect("历史查询失败");
+    assert!(!email_diff, "author 同 email 不同不应豁免");
+
+    let author_diff = repo
+        .has_approved_comment_history("访客乙", "guest@example.test")
+        .await
+        .expect("历史查询失败");
+    assert!(!author_diff, "email 同 author 不同不应豁免");
+}
+
+#[tokio::test]
+async fn comment_history_empty_email_falls_back_to_author() {
+    let repo = sqlite_repo().await;
+    let post = repo
+        .get_post_by_slug("hello-wordpress-rust")
+        .await
+        .expect("文章查询失败")
+        .expect("首篇文章应存在");
+
+    repo.create_comment(
+        &CommentWriteRequest {
+            post_id: post.id,
+            author: "空邮箱访客".into(),
+            content: "无邮箱留言".into(),
+            email: None,
+            url: None,
+            comment_ip: None,
+            agent: None,
+            user_id: 0,
+        },
+        true,
+    )
+    .await
+    .expect("评论落库失败");
+
+    let by_author = repo
+        .has_approved_comment_history("空邮箱访客", "")
+        .await
+        .expect("历史查询失败");
+    assert!(by_author, "email 空时按作者名单列豁免");
+
+    let missing = repo
+        .has_approved_comment_history("别的作者", "")
+        .await
+        .expect("历史查询失败");
+    assert!(!missing, "作者名单列不匹配不应豁免");
 }
 
 #[tokio::test]
@@ -531,6 +675,7 @@ async fn update_comment_writes_back_author_and_content() {
                 url: None,
                 comment_ip: None,
                 agent: None,
+                user_id: 0,
             },
             true,
         )
@@ -571,6 +716,7 @@ async fn created_comment_persists_email_url_ip_agent_and_keeps_public_view_desen
                 url: Some("https://example.test/~visitor".to_string()),
                 comment_ip: Some("203.0.113.9".to_string()),
                 agent: Some("rust-test-agent/1.0".to_string()),
+                user_id: 0,
             },
             true,
         )
@@ -901,6 +1047,7 @@ async fn attachment_delete_removes_record_and_meta_and_404s_missing() {
             url: None,
             comment_ip: None,
             agent: None,
+            user_id: 0,
         },
         true,
     )
