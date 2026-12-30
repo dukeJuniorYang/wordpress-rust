@@ -397,6 +397,84 @@ pub fn excerpt_text(excerpt: &str, content: &str, max_chars: usize) -> String {
     out
 }
 
+/// 单行差异标记：对齐 LCS 后的行归属。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffTag {
+    /// 两版共有行。
+    Same,
+    /// 仅旧版存在（当前版本相对被删除）。
+    Removed,
+    /// 仅新版存在（被修订快照新增 / 改动后落入新版）。
+    Added,
+}
+
+/// 单行差异结果。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffLine {
+    pub tag: DiffTag,
+    pub text: String,
+}
+
+/// 行级 LCS 文本对比：返回对齐后的行序列；`Same` 为共有行，`Removed` 仅旧版有，
+/// `Added` 仅新版有。按行拆分（去掉行尾 `\r`），不做词内高亮。
+pub fn diff_lines(old: &str, new: &str) -> Vec<DiffLine> {
+    let old: Vec<&str> = old.lines().map(|s| s.trim_end_matches('\r')).collect();
+    let new: Vec<&str> = new.lines().map(|s| s.trim_end_matches('\r')).collect();
+    let n = old.len();
+    let m = new.len();
+
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if old[i] == new[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+
+    let mut out: Vec<DiffLine> = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if old[i] == new[j] {
+            out.push(DiffLine {
+                tag: DiffTag::Same,
+                text: old[i].to_string(),
+            });
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            out.push(DiffLine {
+                tag: DiffTag::Removed,
+                text: old[i].to_string(),
+            });
+            i += 1;
+        } else {
+            out.push(DiffLine {
+                tag: DiffTag::Added,
+                text: new[j].to_string(),
+            });
+            j += 1;
+        }
+    }
+    while i < n {
+        out.push(DiffLine {
+            tag: DiffTag::Removed,
+            text: old[i].to_string(),
+        });
+        i += 1;
+    }
+    while j < m {
+        out.push(DiffLine {
+            tag: DiffTag::Added,
+            text: new[j].to_string(),
+        });
+        j += 1;
+    }
+    out
+}
+
 use std::net::IpAddr;
 
 /// 从可信代理链中解析真实客户端 IP。
@@ -430,7 +508,9 @@ pub fn resolve_client_ip(remote: &str, xff: Option<&str>, trusted: &[String]) ->
 
 #[cfg(test)]
 mod slug_tests {
-    use super::{SLUG_MAX_LEN, build_post_permalink, normalize_path_slug, sanitize_slug};
+    use super::{
+        DiffTag, SLUG_MAX_LEN, build_post_permalink, diff_lines, normalize_path_slug, sanitize_slug,
+    };
 
     #[test]
     fn ascii_alphanumerics_lowercase_and_punctuation_becomes_dash() {
@@ -591,6 +671,49 @@ mod slug_tests {
             "2026-12-20 09:30:00",
         );
         assert_eq!(url, "http://localhost/2026/foo-bar");
+    }
+
+    #[test]
+    fn diff_lines_marks_removed_added_and_same() {
+        let old = "第一行\n第二行旧\n第三行";
+        let new = "第一行\n第二行新\n第四行";
+        let diff = diff_lines(old, new);
+        assert_eq!(diff[0].tag, DiffTag::Same);
+        assert_eq!(diff[0].text, "第一行");
+        let removed: Vec<&str> = diff
+            .iter()
+            .filter(|d| d.tag == DiffTag::Removed)
+            .map(|d| d.text.as_str())
+            .collect();
+        let added: Vec<&str> = diff
+            .iter()
+            .filter(|d| d.tag == DiffTag::Added)
+            .map(|d| d.text.as_str())
+            .collect();
+        assert_eq!(removed, vec!["第二行旧", "第三行"]);
+        assert_eq!(added, vec!["第二行新", "第四行"]);
+    }
+
+    #[test]
+    fn diff_lines_identical_text_is_all_same() {
+        let diff = diff_lines("a\nb", "a\nb");
+        assert!(diff.iter().all(|d| d.tag == DiffTag::Same));
+        assert_eq!(diff.len(), 2);
+    }
+
+    #[test]
+    fn diff_lines_handles_empty_inputs() {
+        assert!(
+            diff_lines("", "新内容")
+                .iter()
+                .all(|d| d.tag == DiffTag::Added)
+        );
+        assert!(
+            diff_lines("旧内容", "")
+                .iter()
+                .all(|d| d.tag == DiffTag::Removed)
+        );
+        assert!(diff_lines("", "").is_empty());
     }
 }
 

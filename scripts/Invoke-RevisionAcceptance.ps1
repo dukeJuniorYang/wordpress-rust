@@ -90,6 +90,9 @@ $baselinePosts = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}posts WHERE post
 $baselineRevisions = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}posts WHERE post_type='revision';"
 Write-Host "基线：文章 $baselinePosts，修订 $baselineRevisions"
 
+# 2.1 采集作者显示名（修订快照复制 post_author，两侧作者一致）
+$adminName = (Invoke-MysqlSql "SELECT display_name FROM ${TablePrefix}users WHERE ID=1;" | Select-Object -Last 1).Trim()
+
 # 3. 预置可登录哈希并记录原值
 $originalHash = (Invoke-MysqlSql "SELECT user_pass FROM ${TablePrefix}users WHERE ID=1;" | Select-Object -Last 1).Trim()
 $escapedHash = $TestBcryptHash.Replace("'", "''")
@@ -157,6 +160,7 @@ try {
     $editPage = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/posts/$createdPostId/edit" -Headers @{ Cookie = $sessionCookie }
     Assert-True ($editPage.StatusCode -eq 200) "GET 编辑页返回 200"
     Assert-True ($editPage.Content -match "修订历史（2）") "编辑页展示修订历史（2）"
+    Assert-True ($editPage.Content -match [regex]::Escape($adminName)) "修订条目展示保存者显示名（$adminName）"
 
     # 9. 提取修订对比链接并打开对比页
     $linkMatch = [regex]::Match($editPage.Content, "/admin/posts/$createdPostId/revisions/(\d+)")
@@ -167,6 +171,9 @@ try {
     Assert-True ($compare.Content -match "当前版本") "对比页含当前版本列"
     Assert-True ($compare.Content -match "修订快照") "对比页含修订快照列"
     Assert-True ($compare.Content -match "修订第三版标题") "对比页当前版本命中第三版标题"
+    Assert-True ($compare.Content -match [regex]::Escape($adminName)) "对比页两侧展示保存者显示名（$adminName）"
+    Assert-True ($compare.Content -match "diff-removed") "对比页含删除行高亮标记"
+    Assert-True ($compare.Content -match "diff-added") "对比页含新增行高亮标记"
 
     # 10. 修订不进后台文章列表
     $adminPosts = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts" -Headers @{ Cookie = $sessionCookie }

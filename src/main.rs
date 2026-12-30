@@ -638,7 +638,7 @@ async fn admin_post_new_page(
     Query(query): Query<CoverQuery>,
 ) -> Response {
     let cover = list_cover_candidates(&state, &query).await;
-    Html(render_admin_post_form(None, None, None, &cover, &[])).into_response()
+    Html(render_admin_post_form(None, None, None, &cover, &[], &[])).into_response()
 }
 
 async fn admin_post_edit_page(
@@ -655,6 +655,21 @@ async fn admin_post_edit_page(
                 .await
                 .unwrap_or_default();
             let revisions = state.repo.list_revisions(post.id).await.unwrap_or_default();
+            let author_ids: Vec<i64> = revisions.iter().map(|r| r.author_id).collect();
+            let authors = state
+                .repo
+                .authors_by_ids(&author_ids)
+                .await
+                .unwrap_or_default();
+            let revision_authors: Vec<String> = revisions
+                .iter()
+                .map(|r| {
+                    authors
+                        .get(&r.author_id)
+                        .map(|a| a.display_name.clone())
+                        .unwrap_or_else(|| "未命名作者".to_string())
+                })
+                .collect();
             let cover = list_cover_candidates(&state, &query).await;
             Html(render_admin_post_form(
                 Some(&post),
@@ -662,6 +677,7 @@ async fn admin_post_edit_page(
                 thumbnail.as_ref(),
                 &cover,
                 &revisions,
+                &revision_authors,
             ))
             .into_response()
         }
@@ -686,7 +702,25 @@ async fn admin_post_revision_page(
     let Some(revision) = revisions.into_iter().find(|r| r.id == rev_id) else {
         return not_found_html("未找到修订记录");
     };
-    Html(render_admin_revision_compare(&main, &revision)).into_response()
+    let main_author = state
+        .repo
+        .author(main.author_id)
+        .await
+        .map(|a| a.display_name)
+        .unwrap_or_else(|_| "未命名作者".to_string());
+    let rev_author = state
+        .repo
+        .author(revision.author_id)
+        .await
+        .map(|a| a.display_name)
+        .unwrap_or_else(|_| "未命名作者".to_string());
+    Html(render_admin_revision_compare(
+        &main,
+        &revision,
+        &main_author,
+        &rev_author,
+    ))
+    .into_response()
 }
 
 async fn api_admin_post_create(
@@ -2742,41 +2776,86 @@ fn render_admin_post_quick_edit_form(
     )
 }
 
-fn render_admin_revision_compare(main: &PostRow, revision: &PostRow) -> String {
+/// 渲染一侧的差异行块：当前版本侧（left）保留共有行与删除行，修订快照侧（right）保留共有行与新增行。
+fn render_diff_block(diff: &[util::DiffLine], side: &str) -> String {
+    let mut rows = Vec::new();
+    for line in diff {
+        let keep = match line.tag {
+            util::DiffTag::Same => true,
+            util::DiffTag::Removed => side == "left",
+            util::DiffTag::Added => side == "right",
+        };
+        if !keep {
+            continue;
+        }
+        let class = match line.tag {
+            util::DiffTag::Same => "diff-same",
+            util::DiffTag::Removed => "diff-removed",
+            util::DiffTag::Added => "diff-added",
+        };
+        rows.push(format!(
+            r#"<div class="diff-line {class}">{text}</div>"#,
+            class = class,
+            text = html_escape(&line.text),
+        ));
+    }
+    rows.join("\n")
+}
+
+fn render_admin_revision_compare(
+    main: &PostRow,
+    revision: &PostRow,
+    main_author: &str,
+    rev_author: &str,
+) -> String {
+    let title_diff = util::diff_lines(&main.title, &revision.title);
+    let excerpt_diff = util::diff_lines(&main.excerpt, &revision.excerpt);
+    let content_diff = util::diff_lines(&main.content, &revision.content);
+
+    let main_title_diff = render_diff_block(&title_diff, "left");
+    let rev_title_diff = render_diff_block(&title_diff, "right");
+    let main_excerpt_diff = render_diff_block(&excerpt_diff, "left");
+    let rev_excerpt_diff = render_diff_block(&excerpt_diff, "right");
+    let main_content_diff = render_diff_block(&content_diff, "left");
+    let rev_content_diff = render_diff_block(&content_diff, "right");
+
     format!(
         r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>修订对比</title>
-<style>body{{max-width:900px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}.cols{{display:flex;gap:16px}}.col{{flex:1;border:1px solid #eee;border-radius:8px;padding:16px}}h2{{font-size:15px}}.meta{{color:#666;font-size:13px}}pre{{white-space:pre-wrap;font-family:inherit}}</style>
+<style>body{{max-width:900px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}.cols{{display:flex;gap:16px}}.col{{flex:1;border:1px solid #eee;border-radius:8px;padding:16px}}h2{{font-size:15px}}.meta{{color:#666;font-size:13px}}.diff-line{{white-space:pre-wrap;font-family:inherit;padding:1px 4px;border-radius:3px}}.diff-removed{{background:#fdecea;color:#a61b1b;text-decoration:line-through}}.diff-added{{background:#eaf6ec;color:#1e6b2e}}.diff-same{{color:#333}}</style>
 <body>
 <h1>修订对比：{main_title}</h1>
 <p><a href="/admin/posts/{main_id}/edit">返回编辑</a> · <a href="/admin/posts">文章列表</a></p>
 <div class="cols">
   <div class="col">
     <h2>当前版本</h2>
-    <div class="meta">状态：{main_status} · 修改于 {main_date}</div>
-    <h3>{main_title}</h3>
-    <p><strong>摘要：</strong>{main_excerpt}</p>
-    <pre>{main_content}</pre>
+    <div class="meta">作者：{main_author} · 状态：{main_status} · 修改于 {main_date}</div>
+    <h3>{main_title_diff}</h3>
+    <p><strong>摘要：</strong>{main_excerpt_diff}</p>
+    <pre>{main_content_diff}</pre>
   </div>
   <div class="col">
     <h2>修订快照</h2>
-    <div class="meta">状态：{rev_status} · 保存于 {rev_date}</div>
-    <h3>{rev_title}</h3>
-    <p><strong>摘要：</strong>{rev_excerpt}</p>
-    <pre>{rev_content}</pre>
+    <div class="meta">作者：{rev_author} · 状态：{rev_status} · 保存于 {rev_date}</div>
+    <h3>{rev_title_diff}</h3>
+    <p><strong>摘要：</strong>{rev_excerpt_diff}</p>
+    <pre>{rev_content_diff}</pre>
   </div>
 </div>
 </body></html>"#,
         main_id = main.id,
         main_title = html_escape(&main.title),
+        main_author = html_escape(main_author),
         main_status = html_escape(&main.status),
         main_date = html_escape(&main.modified),
-        main_excerpt = html_escape(&main.excerpt),
-        main_content = html_escape(&main.content),
-        rev_title = html_escape(&revision.title),
+        main_title_diff = main_title_diff,
+        main_excerpt_diff = main_excerpt_diff,
+        main_content_diff = main_content_diff,
+        rev_author = html_escape(rev_author),
         rev_status = html_escape(&revision.status),
         rev_date = html_escape(&revision.modified),
-        rev_excerpt = html_escape(&revision.excerpt),
-        rev_content = html_escape(&revision.content),
+        rev_title_diff = rev_title_diff,
+        rev_excerpt_diff = rev_excerpt_diff,
+        rev_content_diff = rev_content_diff,
     )
 }
 
@@ -2786,6 +2865,7 @@ fn render_admin_post_form(
     thumbnail: Option<&AttachmentSummary>,
     cover: &CoverPickerState,
     revisions: &[PostRow],
+    revision_authors: &[String],
 ) -> String {
     let is_new = post.is_none();
     let id = post.map(|p| p.id).unwrap_or_default();
@@ -2873,12 +2953,14 @@ fn render_admin_post_form(
 
     let revision_items = revisions
         .iter()
-        .map(|revision| {
+        .zip(revision_authors.iter())
+        .map(|(revision, author)| {
             format!(
-                r#"<li><a href="/admin/posts/{id}/revisions/{rid}">{rtitle}</a> <span class="meta">({rdate})</span></li>"#,
+                r#"<li><a href="/admin/posts/{id}/revisions/{rid}">{rtitle}</a> <span class="meta">{author} · {rdate}</span></li>"#,
                 id = id,
                 rid = revision.id,
                 rtitle = html_escape(&revision.title),
+                author = html_escape(author),
                 rdate = html_escape(&revision.modified),
             )
         })
@@ -3236,7 +3318,7 @@ mod tests {
             page: 1,
             total_pages: 1,
         };
-        let html = render_admin_post_form(None, None, None, &cover, &[]);
+        let html = render_admin_post_form(None, None, None, &cover, &[], &[]);
         assert!(html.contains("name=\"q\""));
         assert!(html.contains("value=\"旅行\""));
         assert!(html.contains("清除筛选"));
