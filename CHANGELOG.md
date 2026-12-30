@@ -18,6 +18,11 @@
 - `Cargo.toml` 标记 `publish = false`（专有仓不发布到 crates.io），并补 `description`、`license`、`repository`、`authors` 元数据。
 - `.gitignore` 补全环境变量、密钥、崩溃转储、IDE 目录与系统垃圾排项。
 
+### 依赖升级
+
+- 兼容升级：`async-trait` 0.1.95、`bcrypt` 0.19.3、`base64` 0.23.1；CI 动作用 `actions/checkout` v7。密码哈希向量与登录会话回归通过。
+- 暂缓：`sqlx` 0.9（动态 SQL 需逐处 `AssertSqlSafe` 审计包装，单独切片）；`sha2` 0.11（需联动升级 `hmac` 0.13 / `digest` 0.11，不在本批范围）。
+
 ### 修复
 
 - 无。
