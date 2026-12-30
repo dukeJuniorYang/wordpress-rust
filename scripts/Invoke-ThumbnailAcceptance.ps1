@@ -175,6 +175,7 @@ try {
     if ($createdId -gt 0) {
         Invoke-MysqlSql "DELETE FROM ${TablePrefix}term_relationships WHERE object_id=$createdId;" | Out-Null
         Invoke-MysqlSql "DELETE FROM ${TablePrefix}postmeta WHERE post_id=$createdId;" | Out-Null
+        Invoke-MysqlSql "DELETE FROM ${TablePrefix}posts WHERE post_parent=$createdId AND post_type='revision';" | Out-Null
         Invoke-MysqlSql "DELETE FROM ${TablePrefix}posts WHERE ID=$createdId;" | Out-Null
     }
     if ($originalHash) {
