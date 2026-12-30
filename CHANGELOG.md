@@ -20,8 +20,8 @@
 
 ### 依赖升级
 
-- 兼容升级：`async-trait` 0.1.95、`bcrypt` 0.19.3、`base64` 0.23.1、`sqlx` 0.9.1；CI 动作用 `actions/checkout` v7。`sqlx` 0.9 收紧动态 SQL 审计，所有拼接表名/条件的 SQL 经 `sqlx::AssertSqlSafe(...)` 显式标注已审计，动态取值仍走 bind 参数；密码哈希向量、单测与真实库登录/上传/后台写回归通过。
-- 暂缓：`sha2` 0.11（需联动升级 `hmac` 0.13 / `digest` 0.11，不在本批范围）。
+- 兼容升级：`async-trait` 0.1.95、`bcrypt` 0.19.3、`base64` 0.23.1、`sqlx` 0.9.1、`hmac` 0.13 + `sha2` 0.11；CI 动作用 `actions/checkout` v7。`sqlx` 0.9 收紧动态 SQL 审计，所有拼接表名/条件的 SQL 经 `sqlx::AssertSqlSafe(...)` 显式标注已审计，动态取值仍走 bind 参数；密码哈希向量、单测与真实库登录/上传/后台写回归通过。
+- `hmac` 0.13 + `sha2` 0.11（联动 `digest` 0.11）：`new_from_slice` 改由 `KeyInit` trait 提供；HMAC-SHA384 预哈希输出与旧版字节一致。
 
 ### 修复
 

@@ -11,7 +11,7 @@
 //! 安全边界：phpass 迭代指数限制在 7..=18，避免异常哈希导致超长 CPU 消耗；口令超过 4096 字节直接判失败（与 WP 一致）。
 
 use base64::Engine;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha384;
 
 const PHPASS_ITOA64: &[u8; 64] =
