@@ -2,6 +2,10 @@
 name = "wordpress-rust"
 version = "0.1.0"
 edition = "2024"
+authors = ["dukeJuniorYang"]
+description = "Minimal WordPress 7.2 site replica built with Rust / Axum, supporting MySQL/MariaDB and SQLite"
+license = "LicenseRef-Proprietary"
+repository = "https://github.com/dukeJuniorYang/wordpress-rust"
 default-run = "wordpress-rust"
 
 [dependencies]

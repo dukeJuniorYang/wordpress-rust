@@ -1,0 +1,12 @@
+# 代码所有权。修改下列路径需所列 reviewer 审批；单一维护者阶段 owner 统一为仓库账号，多人协作时再按模块拆分 reviewer 组。
+
+# 顶层配置与文档默认归属
+* @dukeJuniorYang
+
+# 源码模块
+/src/ @dukeJuniorYang
+/tests/ @dukeJuniorYang
+/scripts/ @dukeJuniorYang
+/docs/ @dukeJuniorYang
+/.github/ @dukeJuniorYang
+/docker/ @dukeJuniorYang
