@@ -22,7 +22,8 @@
 ### 工程化
 
 - `.github/SECURITY.md` 安全上报策略与披露口径；README 补许可段与版权/商用授权说明。
-- 本地门禁入口 `scripts/Invoke-Gate.ps1` 串跑 fmt / clippy / test；`cargo deny check licenses bans sources` 作为许可证与来源校验基线。
+- 本地门禁入口 `scripts/Invoke-Gate.ps1` 串跑 fmt / deny / clippy / test；`cargo deny check licenses bans sources` 作为许可证与来源校验基线。
+- GitHub Actions S1 工作流把 deny 拆为独立门禁步骤，runner 预编译安装 cargo-deny 0.22.3（musl 静态二进制）；Gitee Go 成品草稿对等补 deny 安装与检查步骤。
 
 ### 破坏性变更
 

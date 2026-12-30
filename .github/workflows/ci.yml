@@ -5,9 +5,9 @@ on:
     branches: [master]
   pull_request:
 
-# S1 静态门禁：仅 fmt / clippy / 单元与集成测试，不接数据库、不起后台进程。
-# 门禁逻辑只维护在 scripts/Invoke-Gate.ps1，本工作流不复制 fmt/clippy/test 判断。
-# S2 真实库回归、S3 release 构建归档尚未接线（见 docs/16 §2）。
+# S1 静态门禁：fmt / deny / clippy / 单元与集成测试，不接数据库、不起后台进程。
+# 门禁判断只维护在 scripts/Invoke-Gate.ps1 与 deny.toml，本工作流不复制 fmt/clippy/test/deny 规则。
+# S2 真实库回归、S3 release 构建尚未接线（见 docs/16 §2）。
 
 jobs:
   static:
@@ -33,11 +33,23 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y powershell
 
+      - name: Install cargo-deny 0.22.3 (prebuilt musl)
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cargo/bin"
+          curl -fsSL "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz" -o /tmp/deny.tar.gz
+          tar -xzf /tmp/deny.tar.gz -C /tmp
+          install -m 755 "/tmp/cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+          cargo-deny --version
+
+      - name: License / bans / sources check (cargo deny)
+        run: pwsh -File scripts/Invoke-Gate.ps1 -SkipFmt -SkipClippy -SkipTest
+
       - name: Format check (cargo fmt --check)
-        run: pwsh -File scripts/Invoke-Gate.ps1 -SkipClippy -SkipTest
+        run: pwsh -File scripts/Invoke-Gate.ps1 -SkipDeny -SkipClippy -SkipTest
 
       - name: Clippy (cargo clippy --all-targets)
-        run: pwsh -File scripts/Invoke-Gate.ps1 -SkipFmt -SkipTest
+        run: pwsh -File scripts/Invoke-Gate.ps1 -SkipFmt -SkipDeny -SkipTest
 
       - name: Unit / integration tests (cargo test)
-        run: pwsh -File scripts/Invoke-Gate.ps1 -SkipFmt -SkipClippy
+        run: pwsh -File scripts/Invoke-Gate.ps1 -SkipFmt -SkipDeny -SkipClippy

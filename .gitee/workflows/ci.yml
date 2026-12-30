@@ -3,7 +3,7 @@
 # 说明：
 # - 本文件是版本受控的流水线定义，导入 Gitee Go 控制台后生效；Gitee Go 不读取
 #   GitHub Actions 格式，.github/workflows/ci.yml 仅供 GitHub 使用。
-# - 公共 runner 为 Linux；S1 只跑 fmt / clippy / 单元与集成测试，不接数据库、不起后台进程。
+# - 公共 runner 为 Linux；S1 只跑 fmt / deny / clippy / 单元与集成测试，不接数据库、不起后台进程。
 # - 结构口径：控制台校验器按 stages[0].steps 直接读取，阶段项用扁平结构，不要在阶段
 #   列表项外再包一层 stage: 键（旧示例 - stage: 包裹会被判 steps 缺失）。
 # - S2 真实库回归、S3 release 构建尚未接线（见 docs/16 §2、§3.2）。
@@ -80,6 +80,30 @@ stages:
           . "$HOME/.cargo/env"
           rustup component add rustfmt clippy
           rustc --version && cargo --version
+
+      - step: shell@agent
+        name: install-deny
+        displayName: 安装 cargo-deny 0.22.3（预编译 musl）
+        hostGroupID: gitee-go
+        script: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          mkdir -p "$HOME/.cargo/bin"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz" \
+            -o /tmp/deny.tar.gz
+          tar -xzf /tmp/deny.tar.gz -C /tmp
+          install -m 755 "/tmp/cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+          cargo-deny --version
+
+      - step: shell@agent
+        name: deny
+        displayName: cargo deny check licenses bans sources
+        hostGroupID: gitee-go
+        script: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cargo deny check licenses bans sources
 
       - step: shell@agent
         name: fmt
