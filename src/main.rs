@@ -2985,6 +2985,11 @@ fn repo_error_response(err: RepoError) -> Response {
     match err {
         RepoError::Internal(inner) => internal_error(inner),
         RepoError::NotFound(message) => not_found_json(&message),
+        RepoError::Conflict(message) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response(),
         RepoError::InvalidInput(message) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": message })),

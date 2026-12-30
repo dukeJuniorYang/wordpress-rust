@@ -2200,8 +2200,8 @@ async fn admin_user_list_create_update_round_trips() {
         })
         .await;
     assert!(
-        matches!(dup, Err(RepoError::InvalidInput(_))),
-        "重复登录名应返回 InvalidInput"
+        matches!(dup, Err(RepoError::Conflict(_))),
+        "重复登录名应返回 Conflict"
     );
 
     let after = repo.list_admin_users().await.expect("新建后列表读取失败");

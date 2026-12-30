@@ -69,6 +69,14 @@ impl UploadFailure {
         }
     }
 
+    fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "upload_conflict",
+            message: message.into(),
+        }
+    }
+
     /// 稳定机器可读错误标识，仅用于结构化日志与后续 API 扩展；不进入对外响应体。
     fn code(&self) -> &'static str {
         self.code
@@ -767,6 +775,7 @@ async fn process_upload(
             match err {
                 RepoError::InvalidInput(message) => Err(UploadFailure::bad_request(message)),
                 RepoError::NotFound(message) => Err(UploadFailure::bad_request(message)),
+                RepoError::Conflict(message) => Err(UploadFailure::conflict(message)),
                 RepoError::Internal(_) => Err(UploadFailure::internal("保存附件记录失败")),
             }
         }
@@ -935,6 +944,11 @@ pub async fn api_admin_media_delete(
             Json(serde_json::json!({ "error": message })),
         )
             .into_response(),
+        Err(RepoError::Conflict(message)) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response(),
         Err(RepoError::InvalidInput(message)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": message })),
@@ -972,6 +986,11 @@ pub async fn api_admin_media_update(
         Ok(()) => Json(serde_json::json!({ "id": id, "status": "updated" })).into_response(),
         Err(RepoError::NotFound(message)) => (
             StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response(),
+        Err(RepoError::Conflict(message)) => (
+            StatusCode::CONFLICT,
             Json(serde_json::json!({ "error": message })),
         )
             .into_response(),
@@ -1044,6 +1063,7 @@ pub async fn admin_media_edit_submit(
     match state.repo.update_attachment(id, &request).await {
         Ok(()) => Redirect::to("/admin/media").into_response(),
         Err(RepoError::NotFound(message)) => render_upload_error(StatusCode::NOT_FOUND, &message),
+        Err(RepoError::Conflict(message)) => render_upload_error(StatusCode::CONFLICT, &message),
         Err(RepoError::InvalidInput(message)) => {
             render_upload_error(StatusCode::BAD_REQUEST, &message)
         }

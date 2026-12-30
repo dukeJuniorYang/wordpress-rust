@@ -1457,7 +1457,7 @@ impl Repo for MysqlRepo {
 
     async fn create_admin_user(&self, input: &NewAdminUser) -> RepoResult<i64> {
         if self.admin_user_login_taken(&input.user_login).await? {
-            return Err(RepoError::InvalidInput("登录名已存在".to_string()));
+            return Err(RepoError::Conflict("登录名已存在".to_string()));
         }
         let now = chrono_now_string();
         let mut tx = self.pool.begin().await?;
@@ -3615,7 +3615,7 @@ impl Repo for SqliteRepo {
 
     async fn create_admin_user(&self, input: &NewAdminUser) -> RepoResult<i64> {
         if self.admin_user_login_taken(&input.user_login).await? {
-            return Err(RepoError::InvalidInput("登录名已存在".to_string()));
+            return Err(RepoError::Conflict("登录名已存在".to_string()));
         }
         let now = chrono_now_string();
         let mut tx = self.pool.begin().await?;
