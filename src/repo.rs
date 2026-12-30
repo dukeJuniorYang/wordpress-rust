@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use sqlx::Row;
-use sqlx::mysql::MySqlPool;
+use sqlx::mysql::{MySqlPool, MySqlPoolOptions};
 use sqlx::sqlite::SqlitePool;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -515,7 +515,16 @@ impl MysqlRepo {
                 "MySQL/MariaDB 分片配置不完整；需要 DB_HOST、DB_NAME、DB_USER、DB_PASSWORD 同时存在"
             )
         })?;
-        let pool = MySqlPool::connect(&url).await?;
+        // 池上限走 sqlx 默认（MySQL 最大 10 连接）；`DB_POOL_MAX_CONN` 仅作受控压测对照覆盖，
+        // 未设置或非法值时保持默认，不改既有连接口径。
+        let mut pool_options = MySqlPoolOptions::new();
+        if let Ok(max_conn) = std::env::var("DB_POOL_MAX_CONN")
+            && let Ok(max_conn) = max_conn.parse::<u32>()
+            && max_conn > 0
+        {
+            pool_options = pool_options.max_connections(max_conn);
+        }
+        let pool = pool_options.connect(&url).await?;
         let repo = Self {
             pool,
             options: config.table("options"),
