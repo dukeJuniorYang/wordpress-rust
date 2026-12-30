@@ -2817,10 +2817,11 @@ fn revision_sequence(desc_index: usize, total: usize) -> usize {
     total - desc_index
 }
 
-/// 渲染一侧的差异行块：当前版本侧（left）保留共有行与删除行，修订快照侧（right）保留共有行与新增行。
-fn render_diff_block(diff: &[util::DiffLine], side: &str) -> String {
+/// 渲染一侧的差异行块：当前版本侧（left）保留共有行与删除片段，修订快照侧（right）保留共有行与新增片段。
+/// 词内片段以 `<del>` / `<ins>` 标注；行级背景沿用 `diff-removed` / `diff-added`。
+fn render_diff_block(lines: &[util::RichLine], side: &str) -> String {
     let mut rows = Vec::new();
-    for line in diff {
+    for line in lines {
         let keep = match line.tag {
             util::DiffTag::Same => true,
             util::DiffTag::Removed => side == "left",
@@ -2834,10 +2835,32 @@ fn render_diff_block(diff: &[util::DiffLine], side: &str) -> String {
             util::DiffTag::Removed => "diff-removed",
             util::DiffTag::Added => "diff-added",
         };
+        let html: String = line
+            .segments
+            .iter()
+            .filter_map(|seg| {
+                let show = match seg.tag {
+                    util::InlineTag::Same => true,
+                    util::InlineTag::Removed => side == "left",
+                    util::InlineTag::Added => side == "right",
+                };
+                if !show {
+                    return None;
+                }
+                let text = html_escape(&seg.text);
+                Some(match seg.tag {
+                    util::InlineTag::Same => text,
+                    util::InlineTag::Removed => {
+                        format!(r#"<del class="diff-removed">{text}</del>"#)
+                    }
+                    util::InlineTag::Added => format!(r#"<ins class="diff-added">{text}</ins>"#),
+                })
+            })
+            .collect();
         rows.push(format!(
-            r#"<div class="diff-line {class}">{text}</div>"#,
+            r#"<div class="diff-line {class}">{html}</div>"#,
             class = class,
-            text = html_escape(&line.text),
+            html = html,
         ));
     }
     rows.join("\n")
@@ -2850,9 +2873,9 @@ fn render_admin_revision_compare(
     rev_author: &str,
     rev_seq: usize,
 ) -> String {
-    let title_diff = util::diff_lines(&main.title, &revision.title);
-    let excerpt_diff = util::diff_lines(&main.excerpt, &revision.excerpt);
-    let content_diff = util::diff_lines(&main.content, &revision.content);
+    let title_diff = util::diff_lines_inline(&main.title, &revision.title);
+    let excerpt_diff = util::diff_lines_inline(&main.excerpt, &revision.excerpt);
+    let content_diff = util::diff_lines_inline(&main.content, &revision.content);
 
     let main_title_diff = render_diff_block(&title_diff, "left");
     let rev_title_diff = render_diff_block(&title_diff, "right");
@@ -2863,7 +2886,7 @@ fn render_admin_revision_compare(
 
     format!(
         r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>修订对比</title>
-<style>body{{max-width:900px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}.cols{{display:flex;gap:16px}}.col{{flex:1;border:1px solid #eee;border-radius:8px;padding:16px}}h2{{font-size:15px}}.meta{{color:#666;font-size:13px}}.diff-line{{white-space:pre-wrap;font-family:inherit;padding:1px 4px;border-radius:3px}}.diff-removed{{background:#fdecea;color:#a61b1b;text-decoration:line-through}}.diff-added{{background:#eaf6ec;color:#1e6b2e}}.diff-same{{color:#333}}</style>
+<style>body{{max-width:900px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}.cols{{display:flex;gap:16px}}.col{{flex:1;border:1px solid #eee;border-radius:8px;padding:16px}}h2{{font-size:15px}}.meta{{color:#666;font-size:13px}}.diff-line{{white-space:pre-wrap;font-family:inherit;padding:1px 4px;border-radius:3px}}.diff-removed{{background:#fdecea;color:#a61b1b;text-decoration:line-through}}.diff-added{{background:#eaf6ec;color:#1e6b2e}}.diff-same{{color:#333}}del.diff-removed{{background:none;text-decoration:line-through;color:#a61b1b}}ins.diff-added{{background:none;color:#1e6b2e;text-decoration:none}}</style>
 <body>
 <h1>修订对比：{main_title}</h1>
 <p><a href="/admin/posts/{main_id}/edit">返回编辑</a> · <a href="/admin/posts">文章列表</a></p>

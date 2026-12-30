@@ -178,6 +178,8 @@ try {
     Assert-True ($compare.Content -match [regex]::Escape($adminName)) "对比页两侧展示保存者显示名（$adminName）"
     Assert-True ($compare.Content -match "diff-removed") "对比页含删除行高亮标记"
     Assert-True ($compare.Content -match "diff-added") "对比页含新增行高亮标记"
+    Assert-True ($compare.Content -match '<del class="diff-removed">') "对比页词内删除片段 del 标记"
+    Assert-True ($compare.Content -match '<ins class="diff-added">') "对比页词内新增片段 ins 标记"
 
     # 10. 修订不进后台文章列表
     $adminPosts = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts" -Headers @{ Cookie = $sessionCookie }

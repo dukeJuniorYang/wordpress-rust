@@ -415,6 +415,154 @@ pub struct DiffLine {
     pub text: String,
 }
 
+/// 内联片段标记：字符级 LCS 对齐后的片段归属。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineTag {
+    /// 两版共有字符。
+    Same,
+    /// 仅旧版存在（被删除）。
+    Removed,
+    /// 仅新版存在（新增）。
+    Added,
+}
+
+/// 内联对比片段。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineSegment {
+    pub tag: InlineTag,
+    pub text: String,
+}
+
+/// 单行内字符级 LCS 对比：返回对齐后的字符片段序列；相邻同标记片段已合并。
+/// 用于修订对比的词内 `<ins>/<del>` 高亮；按字符对齐，中文逐字、英文按字符。
+pub fn diff_inline(old: &str, new: &str) -> Vec<InlineSegment> {
+    let old: Vec<char> = old.chars().collect();
+    let new: Vec<char> = new.chars().collect();
+    let n = old.len();
+    let m = new.len();
+
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if old[i] == new[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+
+    let mut raw: Vec<InlineSegment> = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < n && j < m {
+        if old[i] == new[j] {
+            push_inline(&mut raw, InlineTag::Same, old[i]);
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            push_inline(&mut raw, InlineTag::Removed, old[i]);
+            i += 1;
+        } else {
+            push_inline(&mut raw, InlineTag::Added, new[j]);
+            j += 1;
+        }
+    }
+    while i < n {
+        push_inline(&mut raw, InlineTag::Removed, old[i]);
+        i += 1;
+    }
+    while j < m {
+        push_inline(&mut raw, InlineTag::Added, new[j]);
+        j += 1;
+    }
+    raw
+}
+
+/// 带内联片段的差异行：`segments` 为该行字符级 LCS 结果，供左右两栏按侧过滤。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RichLine {
+    pub tag: DiffTag,
+    pub segments: Vec<InlineSegment>,
+}
+
+/// 单行字符数超过该阈值时不做内联 LCS，回退整行高亮，避免长段落字符级 O(n·m) 卡顿。
+const INLINE_CHAR_LIMIT: usize = 200;
+
+fn same_segments(text: &str) -> Vec<InlineSegment> {
+    vec![InlineSegment {
+        tag: InlineTag::Same,
+        text: text.to_string(),
+    }]
+}
+
+/// 行级对比并对被替换的相邻行做字符级内联对齐。
+///
+/// 行级 LCS 产出的 Removed / Added 行按出现顺序逐对 zip 配对；配对成功的两行共享同一组
+/// 内联片段，未配对的行回退整行 Same 片段。超长行（超 `INLINE_CHAR_LIMIT`）不做内联。
+pub fn diff_lines_inline(old: &str, new: &str) -> Vec<RichLine> {
+    let lines = diff_lines(old, new);
+    let removed: Vec<&DiffLine> = lines.iter().filter(|l| l.tag == DiffTag::Removed).collect();
+    let added: Vec<&DiffLine> = lines.iter().filter(|l| l.tag == DiffTag::Added).collect();
+
+    let mut ri = 0usize;
+    let mut ai = 0usize;
+    let mut out: Vec<RichLine> = Vec::new();
+    for line in &lines {
+        match line.tag {
+            DiffTag::Same => out.push(RichLine {
+                tag: DiffTag::Same,
+                segments: same_segments(&line.text),
+            }),
+            DiffTag::Removed => {
+                let segments = match added.get(ri) {
+                    Some(add)
+                        if line.text.chars().count() <= INLINE_CHAR_LIMIT
+                            && add.text.chars().count() <= INLINE_CHAR_LIMIT =>
+                    {
+                        diff_inline(&line.text, &add.text)
+                    }
+                    _ => same_segments(&line.text),
+                };
+                out.push(RichLine {
+                    tag: DiffTag::Removed,
+                    segments,
+                });
+                ri += 1;
+            }
+            DiffTag::Added => {
+                let segments = match removed.get(ai) {
+                    Some(rem)
+                        if line.text.chars().count() <= INLINE_CHAR_LIMIT
+                            && rem.text.chars().count() <= INLINE_CHAR_LIMIT =>
+                    {
+                        diff_inline(&rem.text, &line.text)
+                    }
+                    _ => same_segments(&line.text),
+                };
+                out.push(RichLine {
+                    tag: DiffTag::Added,
+                    segments,
+                });
+                ai += 1;
+            }
+        }
+    }
+    out
+}
+
+fn push_inline(segments: &mut Vec<InlineSegment>, tag: InlineTag, ch: char) {
+    if let Some(last) = segments.last_mut()
+        && last.tag == tag
+    {
+        last.text.push(ch);
+    } else {
+        segments.push(InlineSegment {
+            tag,
+            text: ch.to_string(),
+        });
+    }
+}
+
 /// 行级 LCS 文本对比：返回对齐后的行序列；`Same` 为共有行，`Removed` 仅旧版有，
 /// `Added` 仅新版有。按行拆分（去掉行尾 `\r`），不做词内高亮。
 pub fn diff_lines(old: &str, new: &str) -> Vec<DiffLine> {
@@ -509,7 +657,8 @@ pub fn resolve_client_ip(remote: &str, xff: Option<&str>, trusted: &[String]) ->
 #[cfg(test)]
 mod slug_tests {
     use super::{
-        DiffTag, SLUG_MAX_LEN, build_post_permalink, diff_lines, normalize_path_slug, sanitize_slug,
+        DiffTag, InlineTag, SLUG_MAX_LEN, build_post_permalink, diff_inline, diff_lines,
+        diff_lines_inline, normalize_path_slug, sanitize_slug,
     };
 
     #[test]
@@ -699,6 +848,49 @@ mod slug_tests {
         let diff = diff_lines("a\nb", "a\nb");
         assert!(diff.iter().all(|d| d.tag == DiffTag::Same));
         assert_eq!(diff.len(), 2);
+    }
+
+    #[test]
+    fn diff_inline_marks_shared_and_changed_chars() {
+        let segs = diff_inline("第二行旧内容", "第二行新内容");
+        let joined: Vec<(&str, String)> = segs
+            .iter()
+            .map(|s| match s.tag {
+                InlineTag::Same => ("same", s.text.clone()),
+                InlineTag::Removed => ("del", s.text.clone()),
+                InlineTag::Added => ("ins", s.text.clone()),
+            })
+            .collect();
+        assert_eq!(
+            joined,
+            vec![
+                ("same", "第二行".to_string()),
+                ("del", "旧".to_string()),
+                ("ins", "新".to_string()),
+                ("same", "内容".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn diff_lines_inline_pairs_replaced_lines_with_segments() {
+        let rich = diff_lines_inline("标题甲\n旧正文", "标题甲\n新正文");
+        let removed = rich
+            .iter()
+            .find(|l| l.tag == DiffTag::Removed)
+            .expect("应有删除行");
+        let added = rich
+            .iter()
+            .find(|l| l.tag == DiffTag::Added)
+            .expect("应有新增行");
+        assert!(removed.segments.iter().any(|s| s.tag == InlineTag::Removed));
+        assert!(added.segments.iter().any(|s| s.tag == InlineTag::Added));
+        assert!(
+            removed
+                .segments
+                .iter()
+                .any(|s| s.tag == InlineTag::Same && s.text == "正文")
+        );
     }
 
     #[test]
