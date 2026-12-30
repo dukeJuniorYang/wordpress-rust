@@ -6,6 +6,7 @@ authors = ["dukeJuniorYang"]
 description = "Minimal WordPress 7.2 site replica built with Rust / Axum, supporting MySQL/MariaDB and SQLite"
 license = "LicenseRef-Proprietary"
 repository = "https://github.com/dukeJuniorYang/wordpress-rust"
+publish = false
 default-run = "wordpress-rust"
 
 [dependencies]

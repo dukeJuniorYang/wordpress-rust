@@ -1,9 +1,35 @@
 # 更新日志
 
-本项目变更记录。版本号遵循语义化版本（SemVer）；破坏性变更需在对应小节标注迁移说明。
+本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与[语义化版本](https://semver.org/lang/zh-CN/)。
 
 ## 未发布
 
+### 新增
+
+- 仓库元文件与治理基线：`LICENSE`（源码可见、保留所有权利的专有许可）、`CONTRIBUTING.md` 贡献指南（含贡献者授权条款）、`.github/CODEOWNERS` 代码所有权、`.github/dependabot.yml`（cargo 与 github-actions 每周依赖更新）。
+- `deny.toml` 许可证白名单与来源校验：仅放行 OSI/FSF 宽松许可，封禁 GPL/LGPL/AGPL/MPL 强 copyleft 与未知 git 源；`NOTICE.md` 第三方直接依赖署名与许可证归属清单。
+- `.gitattributes` 换行符与二进制口径（源码 LF、`*.ps1` CRLF、图像二进制标记）。
+
+### 变更
+
+- `Cargo.toml` 标记 `publish = false`（专有仓不发布到 crates.io），并补 `description`、`license`、`repository`、`authors` 元数据。
+- `.gitignore` 补全环境变量、密钥、崩溃转储、IDE 目录与系统垃圾排项。
+
+### 修复
+
+- 无。
+
 ### 工程化
 
-- 补齐仓库元文件：`LICENSE`（源码可见、保留所有权利的专有许可）、`CONTRIBUTING.md` 贡献指南（含贡献者授权条款）、`.github/CODEOWNERS` 代码所有权、`.github/dependabot.yml`（cargo 与 github-actions 每周依赖更新）。
+- `.github/SECURITY.md` 安全上报策略与披露口径；README 补许可段与版权/商用授权说明。
+- 本地门禁入口 `scripts/Invoke-Gate.ps1` 串跑 fmt / clippy / test；`cargo deny check licenses bans sources` 作为许可证与来源校验基线。
+
+### 破坏性变更
+
+- 无。
+
+## [0.1.0] - 2026-12-30
+
+### 新增
+
+- 首个可用版本；范围见 README 与 `docs/`。

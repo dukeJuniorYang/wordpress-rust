@@ -5,8 +5,9 @@
 .DESCRIPTION
   默认只跑不依赖真实库的本地门禁：
     1. cargo fmt --check
-    2. cargo clippy --all-targets
-    3. cargo test（单元测试 + tests/ 集成测试）
+    2. cargo deny check licenses bans sources（许可证白名单与来源校验）
+    3. cargo clippy --all-targets
+    4. cargo test（单元测试 + tests/ 集成测试）
   任一步失败即记录并在最后以非零退出码结束。
 
   加 `-Regression` 后，再顺序执行 `scripts/Invoke-*Acceptance.ps1` 真实库回归脚本；
@@ -15,6 +16,9 @@
 
 .PARAMETER SkipFmt
   跳过 cargo fmt --check。
+
+.PARAMETER SkipDeny
+  跳过 cargo deny check licenses bans sources。
 
 .PARAMETER SkipClippy
   跳过 cargo clippy --all-targets。
@@ -76,6 +80,7 @@
 [CmdletBinding()]
 param(
     [switch]$SkipFmt,
+    [switch]$SkipDeny,
     [switch]$SkipClippy,
     [switch]$SkipTest,
     [switch]$Regression,
@@ -119,6 +124,9 @@ function Invoke-Step([string]$Name, [scriptblock]$Action) {
 
 if (-not $SkipFmt) {
     Invoke-Step "cargo fmt --check" { cargo fmt --check }
+}
+if (-not $SkipDeny) {
+    Invoke-Step "cargo deny check licenses bans sources" { cargo deny check licenses bans sources }
 }
 if (-not $SkipClippy) {
     Invoke-Step "cargo clippy --all-targets" { cargo clippy --all-targets }
