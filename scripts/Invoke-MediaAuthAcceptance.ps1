@@ -23,13 +23,13 @@ param(
     [string]$BaseUrl = "http://127.0.0.1:8080",
     [string]$DbName = "wordpress_rust",
     [string]$DbUser = "wp_rust",
-    [string]$DbPassword = "wp_rust_local_pw_2026",
+    [string]$DbPassword = "",
     [string]$TablePrefix = "wp_",
     [string]$UploadDir = (Join-Path $PSScriptRoot "..\uploads"),
     # 测试向量口令与原生 bcrypt 哈希（来自 src/password_hash.rs 测试向量，仅本地验收用）
     [string]$TestLogin = "admin",
-    [string]$TestPassword = "WpTest!2026",
-    [string]$TestBcryptHash = '$2y$04$L5HAbgr8bHu0of2l9MYVvOH9zTUqBKxDwx/c79TfrZrjv4oK71B9q',
+    [string]$TestPassword = "",
+    [string]$TestBcryptHash = "",
     [string]$PlaceholderHash = "PLACEHOLDER_NOT_A_REAL_HASH"
 )
 

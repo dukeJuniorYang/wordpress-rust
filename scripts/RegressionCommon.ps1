@@ -56,6 +56,33 @@ function Resolve-RegressionConfig {
         }
     }
 
+    # 本地开发回退：env 与显式参数均为空时，从未入库的 docker/.env 读本地占位默认值。
+    # 公开仓脚本不再固化明文密码；本地跑回归由 docker/.env 补齐，CI 由 secrets 注入。
+    $localDevMap = [ordered]@{
+        DbName         = "DB_NAME"
+        DbUser         = "DB_USER"
+        DbPassword     = "DB_PASSWORD"
+        DbRootPassword = "DB_ROOT_PASSWORD"
+        TestPassword   = "WP_TEST_PASSWORD"
+        AdminPassword  = "WP_TEST_PASSWORD"
+        FixturePassword = "WP_TEST_PASSWORD"
+        TestBcryptHash = "WP_TEST_BCRYPT_HASH"
+    }
+    $localDev = Get-LocalDevEnv
+    foreach ($entry in $localDevMap.GetEnumerator()) {
+        $varName = $entry.Key
+        $envKey = $entry.Value
+        if (Test-Path "Variable:\$varName") {
+            $current = Get-Variable -Name $varName -ValueOnly
+            if ([string]::IsNullOrWhiteSpace($current) -and $localDev.Contains($envKey)) {
+                $localVal = $localDev[$envKey]
+                if (-not [string]::IsNullOrWhiteSpace($localVal)) {
+                    Set-Variable -Name $varName -Value $localVal -Scope 1
+                }
+            }
+        }
+    }
+
     # 把连接相关脚本变量同步回进程环境变量，供 db_query 二进制子进程继承（env 缺失时回填）。
     $envSync = [ordered]@{
         DbName         = "DB_NAME"
@@ -74,6 +101,28 @@ function Resolve-RegressionConfig {
             }
         }
     }
+}
+
+# 解析未入库的 docker/.env（KEY=VALUE，跳过注释与空行），作为本地开发占位默认值来源。
+$RegressionLocalDevEnv = $null
+function Get-LocalDevEnv {
+    if ($null -ne $RegressionLocalDevEnv) { return $RegressionLocalDevEnv }
+    $map = [ordered]@{}
+    $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
+    $envFile = Join-Path $repoRoot "docker/.env"
+    if (Test-Path $envFile) {
+        foreach ($line in [System.IO.File]::ReadAllLines($envFile)) {
+            $trimmed = $line.Trim()
+            if ($trimmed -eq "" -or $trimmed.StartsWith("#")) { continue }
+            $eq = $trimmed.IndexOf("=")
+            if ($eq -lt 1) { continue }
+            $key = $trimmed.Substring(0, $eq).Trim()
+            $val = $trimmed.Substring($eq + 1).Trim()
+            $map[$key] = $val
+        }
+    }
+    $RegressionLocalDevEnv = $map
+    return $map
 }
 
 # 回归编排专用 SQL 执行器（Rust 二进制，经 TCP 直连 MySQL/MariaDB，不再走 docker exec）。

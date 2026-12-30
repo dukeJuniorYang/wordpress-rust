@@ -20,7 +20,7 @@ param(
     [string]$BaseUrl = "http://127.0.0.1:8080",
     [string]$DbName = "wordpress_rust",
     [string]$DbUser = "wp_rust",
-    [string]$DbPassword = "wp_rust_local_pw_2026",
+    [string]$DbPassword = "",
     [string]$TablePrefix = "wp_",
     [string]$CategorySlug = "uncategorized",
     [string]$TagSlug = "rust",

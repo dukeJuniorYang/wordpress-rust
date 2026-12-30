@@ -10,7 +10,7 @@
   本脚本不重建数据库、不执行回归；真实库回归见 Invoke-Gate.ps1 -Regression。
 
 .PARAMETER DbPassword
-  数据库密码，默认本地基线 wp_rust_local_pw_2026。
+  数据库密码；留空时从环境变量或未入库的 docker/.env 读取，不固化明文。
 
 .EXAMPLE
   pwsh -File scripts/Start-DevServer.ps1
@@ -21,7 +21,7 @@ param(
     [string]$DbHost = "127.0.0.1",
     [string]$DbName = "wordpress_rust",
     [string]$DbUser = "wp_rust",
-    [string]$DbPassword = "wp_rust_local_pw_2026",
+    [string]$DbPassword = "",
     [string]$TablePrefix = "wp_",
     [string]$BindAddr = "127.0.0.1:8080",
     [string]$UploadDir = (Join-Path (Resolve-Path (Join-Path $PSScriptRoot "..")).Path "uploads")
@@ -30,6 +30,22 @@ param(
 $ErrorActionPreference = "Stop"
 $root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $root
+
+# 未入库 docker/.env 本地占位回退（脚本不固化明文密码）。
+$localEnv = @{}
+$envFile = Join-Path $root "docker/.env"
+if (Test-Path $envFile) {
+    foreach ($line in [System.IO.File]::ReadAllLines($envFile)) {
+        $trimmed = $line.Trim()
+        if ($trimmed -eq "" -or $trimmed.StartsWith("#")) { continue }
+        $eq = $trimmed.IndexOf("=")
+        if ($eq -lt 1) { continue }
+        $localEnv[$trimmed.Substring(0, $eq).Trim()] = $trimmed.Substring($eq + 1).Trim()
+    }
+}
+if ([string]::IsNullOrWhiteSpace($DbName) -and $localEnv.Contains("DB_NAME")) { $DbName = $localEnv["DB_NAME"] }
+if ([string]::IsNullOrWhiteSpace($DbUser) -and $localEnv.Contains("DB_USER")) { $DbUser = $localEnv["DB_USER"] }
+if ([string]::IsNullOrWhiteSpace($DbPassword) -and $localEnv.Contains("DB_PASSWORD")) { $DbPassword = $localEnv["DB_PASSWORD"] }
 
 $env:DB_HOST = $DbHost
 $env:DB_NAME = $DbName

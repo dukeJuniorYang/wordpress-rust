@@ -40,7 +40,7 @@ param(
     [int]$AttachmentCount = 100,
     [int]$TermCount = 20,
     [string]$DbName = "wordpress_rust",
-    [string]$DbRootPassword = "root_local_pw_2026",
+    [string]$DbRootPassword = "",
     [string]$TablePrefix = "wp_",
     [string]$Marker = "perf-seed"
 )

@@ -42,7 +42,7 @@ param(
     [int]$Concurrency = 4,
     [switch]$IncludeUpload,
     [string]$AdminLogin = "admin",
-    [string]$AdminPassword = "WpTest!2026"
+    [string]$AdminPassword = ""
 )
 
 $ErrorActionPreference = "Stop"
