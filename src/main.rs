@@ -15,7 +15,7 @@ use axum::{
 };
 use config::{AppConfig, DatabaseBackend};
 use models::{
-    AttachmentRecord, AttachmentSummary, Capability, CommentSummary, CommentWriteRequest,
+    AttachmentRecord, AttachmentSummary, Author, Capability, CommentSummary, CommentWriteRequest,
     PostDetail, PostListItem, PostRow, PostWriteRequest, SettingsWriteRequest, SiteOptions,
     TermSummary, TermWriteRequest, decide_comment_approved, moderation_key_hit,
 };
@@ -1219,9 +1219,13 @@ async fn build_author_list(
     let total_pages = (total + per_page - 1) / per_page.max(1);
     let mut items = Vec::with_capacity(posts.len());
 
+    let post_ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
+    let terms_map = state.repo.terms_for_posts(&post_ids).await?;
+    let thumbs = state.repo.thumbnails_for_posts(&post_ids).await?;
+
     for post in posts {
-        let terms = state.repo.terms_for_post(post.id).await?;
-        let thumbnail = state.repo.thumbnail_for_post(post.id).await?;
+        let terms = terms_map.get(&post.id).cloned().unwrap_or_default();
+        let thumbnail = thumbs.get(&post.id).cloned().unwrap_or(None);
         items.push(serde_json::to_value(to_list_item(
             &options,
             &post,
@@ -1266,10 +1270,19 @@ async fn build_term_list(
     let total_pages = (total + per_page - 1) / per_page.max(1);
     let mut items = Vec::with_capacity(posts.len());
 
+    let post_ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
+    let author_ids: Vec<i64> = posts.iter().map(|p| p.author_id).collect();
+    let authors = state.repo.authors_by_ids(&author_ids).await?;
+    let terms_map = state.repo.terms_for_posts(&post_ids).await?;
+    let thumbs = state.repo.thumbnails_for_posts(&post_ids).await?;
+
     for post in posts {
-        let author = state.repo.author(post.author_id).await?;
-        let terms = state.repo.terms_for_post(post.id).await?;
-        let thumbnail = state.repo.thumbnail_for_post(post.id).await?;
+        let author = authors.get(&post.author_id).cloned().unwrap_or(Author {
+            id: post.author_id,
+            display_name: "未命名作者".to_string(),
+        });
+        let terms = terms_map.get(&post.id).cloned().unwrap_or_default();
+        let thumbnail = thumbs.get(&post.id).cloned().unwrap_or(None);
         items.push(serde_json::to_value(to_list_item(
             &options,
             &post,
@@ -1316,10 +1329,19 @@ async fn build_list(state: &AppState, query: ListQuery) -> RepoResult<serde_json
     let total_pages = (total + per_page - 1) / per_page.max(1);
     let mut items = Vec::with_capacity(posts.len());
 
+    let post_ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
+    let author_ids: Vec<i64> = posts.iter().map(|p| p.author_id).collect();
+    let authors = state.repo.authors_by_ids(&author_ids).await?;
+    let terms_map = state.repo.terms_for_posts(&post_ids).await?;
+    let thumbs = state.repo.thumbnails_for_posts(&post_ids).await?;
+
     for post in posts {
-        let author = state.repo.author(post.author_id).await?;
-        let terms = state.repo.terms_for_post(post.id).await?;
-        let thumbnail = state.repo.thumbnail_for_post(post.id).await?;
+        let author = authors.get(&post.author_id).cloned().unwrap_or(Author {
+            id: post.author_id,
+            display_name: "未命名作者".to_string(),
+        });
+        let terms = terms_map.get(&post.id).cloned().unwrap_or_default();
+        let thumbnail = thumbs.get(&post.id).cloned().unwrap_or(None);
         let item = to_list_item(&options, &post, author.display_name, terms, thumbnail);
         items.push(serde_json::to_value(item)?);
     }

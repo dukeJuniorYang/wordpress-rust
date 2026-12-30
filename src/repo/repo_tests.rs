@@ -2251,3 +2251,83 @@ async fn admin_user_list_create_update_round_trips() {
         .expect("未知用户更新不应报错");
     assert!(!missing, "未知用户应返回 Ok(false)");
 }
+
+#[tokio::test]
+async fn batch_author_terms_thumbnail_match_single_row_methods() {
+    let repo = sqlite_repo().await;
+    let posts = repo.list_posts(10, 0).await.expect("文章列表读取失败");
+    assert!(!posts.is_empty(), "样例库应有已发布文章");
+
+    let post_ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
+    let author_ids: Vec<i64> = posts.iter().map(|p| p.author_id).collect();
+
+    let authors = repo
+        .authors_by_ids(&author_ids)
+        .await
+        .expect("批量作者读取失败");
+    let terms_map = repo
+        .terms_for_posts(&post_ids)
+        .await
+        .expect("批量术语读取失败");
+    let thumbs = repo
+        .thumbnails_for_posts(&post_ids)
+        .await
+        .expect("批量封面读取失败");
+
+    for post in &posts {
+        let single_author = repo.author(post.author_id).await.expect("单行作者读取失败");
+        let batch_author = authors.get(&post.author_id).expect("批量作者应覆盖该作者");
+        assert_eq!(batch_author.id, single_author.id);
+        assert_eq!(batch_author.display_name, single_author.display_name);
+
+        let single_terms = repo
+            .terms_for_post(post.id)
+            .await
+            .expect("单行术语读取失败");
+        let batch_terms = terms_map.get(&post.id).cloned().unwrap_or_default();
+        assert_eq!(batch_terms.len(), single_terms.len());
+        for (batch_term, single_term) in batch_terms.iter().zip(single_terms.iter()) {
+            assert_eq!(batch_term.id, single_term.id);
+            assert_eq!(batch_term.name, single_term.name);
+            assert_eq!(batch_term.taxonomy, single_term.taxonomy);
+        }
+
+        let single_thumb = repo
+            .thumbnail_for_post(post.id)
+            .await
+            .expect("单行封面读取失败");
+        let batch_thumb = thumbs.get(&post.id).cloned().unwrap_or(None);
+        assert_eq!(
+            batch_thumb.as_ref().map(|t| t.id),
+            single_thumb.as_ref().map(|t| t.id)
+        );
+    }
+
+    // 空集合应返回空映射，不生成 `IN ()` 非法 SQL。
+    assert!(
+        repo.authors_by_ids(&[])
+            .await
+            .expect("空作者集合")
+            .is_empty()
+    );
+    assert!(
+        repo.terms_for_posts(&[])
+            .await
+            .expect("空术语集合")
+            .is_empty()
+    );
+    assert!(
+        repo.thumbnails_for_posts(&[])
+            .await
+            .expect("空封面集合")
+            .is_empty()
+    );
+
+    // 缺失作者按「未命名作者」回退，口径同单行 author。
+    let fallback = repo
+        .authors_by_ids(&[999_999])
+        .await
+        .expect("缺失作者批量读取失败");
+    let missing = fallback.get(&999_999).expect("应包含缺失作者回退");
+    assert_eq!(missing.display_name, "未命名作者");
+}

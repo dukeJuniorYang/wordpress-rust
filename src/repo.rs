@@ -78,6 +78,19 @@ struct UserNameRow {
     user_login: String,
 }
 
+/// 文章-术语关联原始行：批量取术语时带出 `post_id` 用于分组。
+#[derive(sqlx::FromRow)]
+struct TermForPostRow {
+    post_id: i64,
+    id: i64,
+    name: String,
+    slug: String,
+    taxonomy: String,
+    description: String,
+    parent_id: i64,
+    count: i64,
+}
+
 fn normalize_post_type(post_type: &str) -> String {
     match post_type {
         "post" | "page" => post_type.to_string(),
@@ -299,6 +312,8 @@ pub trait Repo: Send + Sync {
     /// 父级缺失按顶层处理（`post_parent=0`），循环引用一期不检测。
     async fn list_pages(&self) -> RepoResult<Vec<PostRow>>;
     async fn author(&self, author_id: i64) -> RepoResult<Author>;
+    /// 批量取作者：按用户 ID 集合返回 `id -> Author`；缺失作者按「未命名作者」回退，口径同 [`Self::author`]。
+    async fn authors_by_ids(&self, author_ids: &[i64]) -> RepoResult<HashMap<i64, Author>>;
     async fn author_by_nicename(&self, nicename: &str) -> RepoResult<Option<Author>>;
     async fn admin_credentials_by_login(&self, login: &str) -> RepoResult<Option<AdminCredential>>;
     /// 读取用户 `wp_capabilities` 元键值（PHP 序列化数组）；缺表/缺键返回 `Ok(None)`。
@@ -393,6 +408,9 @@ pub trait Repo: Send + Sync {
     async fn update_term(&self, term_id: i64, request: &TermWriteRequest) -> RepoResult<()>;
     async fn delete_term(&self, term_id: i64) -> RepoResult<()>;
     async fn terms_for_post(&self, post_id: i64) -> RepoResult<Vec<TermSummary>>;
+    /// 批量取文章术语：按文章 ID 集合返回 `post_id -> 术语列表`，排序口径同 [`Self::terms_for_post`]。
+    async fn terms_for_posts(&self, post_ids: &[i64])
+    -> RepoResult<HashMap<i64, Vec<TermSummary>>>;
     async fn term_by_slug(&self, taxonomy: &str, slug: &str) -> RepoResult<Option<TermSummary>>;
     async fn list_posts_by_term(
         &self,
@@ -444,6 +462,11 @@ pub trait Repo: Send + Sync {
         attachment_id: i64,
     ) -> RepoResult<Option<AttachmentRecord>>;
     async fn thumbnail_for_post(&self, post_id: i64) -> RepoResult<Option<AttachmentSummary>>;
+    /// 批量取文章封面：按文章 ID 集合返回 `post_id -> 封面摘要`；无封面的文章不在映射中。
+    async fn thumbnails_for_posts(
+        &self,
+        post_ids: &[i64],
+    ) -> RepoResult<HashMap<i64, Option<AttachmentSummary>>>;
     /// 媒体列表；`query` 为 Some 时按标题、slug、文件名做模糊匹配，`limit`/`offset` 分页。
     async fn list_attachments(
         &self,
@@ -1240,6 +1263,79 @@ impl Repo for MysqlRepo {
             id: row.id,
             display_name: display,
         })
+    }
+
+    async fn authors_by_ids(&self, author_ids: &[i64]) -> RepoResult<HashMap<i64, Author>> {
+        let mut map = HashMap::new();
+        if author_ids.is_empty() {
+            return Ok(map);
+        }
+        let placeholders = author_ids
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(", ");
+        let users_sql = format!(
+            "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login FROM {users} WHERE ID IN ({placeholders})",
+            users = self.users,
+        );
+        let mut user_query = sqlx::query_as::<_, UserNameRow>(&users_sql);
+        for id in author_ids {
+            user_query = user_query.bind(*id);
+        }
+        let users = user_query.fetch_all(&self.pool).await?;
+
+        let meta_sql = format!(
+            "SELECT CAST(user_id AS SIGNED) AS user_id, meta_key, meta_value FROM {usermeta} WHERE user_id IN ({placeholders})",
+            usermeta = self.usermeta,
+        );
+        let mut meta_query = sqlx::query(&meta_sql);
+        for id in author_ids {
+            meta_query = meta_query.bind(*id);
+        }
+        let meta_rows = match meta_query.fetch_all(&self.pool).await {
+            Ok(rows) => rows,
+            Err(err) if is_unknown_table_error(&err) => Vec::new(),
+            Err(err) => return Err(RepoError::from(err)),
+        };
+        let mut meta_by_user: HashMap<i64, HashMap<String, String>> = HashMap::new();
+        for row in meta_rows {
+            let uid: i64 = row.try_get("user_id")?;
+            let key: String = row.try_get("meta_key")?;
+            let value: String = row.try_get("meta_value")?;
+            meta_by_user.entry(uid).or_default().insert(key, value);
+        }
+
+        for row in users {
+            let meta = meta_by_user.get(&row.id);
+            let display = resolve_author_display(
+                &row.display_name,
+                meta.and_then(|m| m.get("nickname"))
+                    .map(String::as_str)
+                    .unwrap_or_default(),
+                meta.and_then(|m| m.get("first_name"))
+                    .map(String::as_str)
+                    .unwrap_or_default(),
+                meta.and_then(|m| m.get("last_name"))
+                    .map(String::as_str)
+                    .unwrap_or_default(),
+                &row.user_login,
+            );
+            map.insert(
+                row.id,
+                Author {
+                    id: row.id,
+                    display_name: display,
+                },
+            );
+        }
+        for id in author_ids {
+            map.entry(*id).or_insert_with(|| Author {
+                id: *id,
+                display_name: "未命名作者".to_string(),
+            });
+        }
+        Ok(map)
     }
 
     async fn author_by_nicename(&self, nicename: &str) -> RepoResult<Option<Author>> {
@@ -2200,6 +2296,47 @@ impl Repo for MysqlRepo {
         Ok(terms)
     }
 
+    async fn terms_for_posts(
+        &self,
+        post_ids: &[i64],
+    ) -> RepoResult<HashMap<i64, Vec<TermSummary>>> {
+        let mut map: HashMap<i64, Vec<TermSummary>> = HashMap::new();
+        if post_ids.is_empty() {
+            return Ok(map);
+        }
+        let placeholders = post_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let sql = format!(
+            r#"
+            SELECT CAST(tr.object_id AS SIGNED) AS post_id, CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy, tt.description, CAST(tt.parent AS SIGNED) AS parent_id, tt.count
+            FROM {terms} t
+            JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
+            JOIN {term_relationships} tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+            WHERE tr.object_id IN ({placeholders})
+            ORDER BY tr.object_id, tt.taxonomy, t.name
+            "#,
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+            term_relationships = self.term_relationships,
+        );
+        let mut query = sqlx::query_as::<_, TermForPostRow>(&sql);
+        for id in post_ids {
+            query = query.bind(*id);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        for row in rows {
+            map.entry(row.post_id).or_default().push(TermSummary {
+                id: row.id,
+                name: row.name,
+                slug: row.slug,
+                taxonomy: row.taxonomy,
+                description: row.description,
+                parent_id: row.parent_id,
+                count: row.count,
+            });
+        }
+        Ok(map)
+    }
+
     async fn term_by_slug(&self, taxonomy: &str, slug: &str) -> RepoResult<Option<TermSummary>> {
         let slug = crate::util::normalize_path_slug(slug);
         let term = sqlx::query_as::<_, TermSummary>(&format!(
@@ -2654,6 +2791,90 @@ impl Repo for MysqlRepo {
             return Ok(None);
         }
         self.attachment_by_id(thumbnail_id).await
+    }
+
+    async fn thumbnails_for_posts(
+        &self,
+        post_ids: &[i64],
+    ) -> RepoResult<HashMap<i64, Option<AttachmentSummary>>> {
+        let mut map: HashMap<i64, Option<AttachmentSummary>> = HashMap::new();
+        if post_ids.is_empty() {
+            return Ok(map);
+        }
+        let placeholders = post_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let meta_sql = format!(
+            r#"
+            SELECT CAST(post_id AS SIGNED) AS post_id, meta_value FROM {postmeta}
+            WHERE post_id IN ({placeholders}) AND meta_key = '_thumbnail_id'
+            "#,
+            postmeta = self.postmeta,
+        );
+        let mut meta_query = sqlx::query(&meta_sql);
+        for id in post_ids {
+            meta_query = meta_query.bind(*id);
+        }
+        let meta_rows = meta_query.fetch_all(&self.pool).await?;
+
+        let mut thumb_by_post: HashMap<i64, i64> = HashMap::new();
+        let mut attach_ids: Vec<i64> = Vec::new();
+        for row in meta_rows {
+            let post_id: i64 = row.try_get("post_id")?;
+            let thumb: i64 = row.try_get::<String, _>("meta_value")?.parse().unwrap_or(0);
+            if thumb > 0 {
+                thumb_by_post.insert(post_id, thumb);
+                if !attach_ids.contains(&thumb) {
+                    attach_ids.push(thumb);
+                }
+            }
+        }
+
+        let mut attach_map: HashMap<i64, AttachmentSummary> = HashMap::new();
+        if !attach_ids.is_empty() {
+            let aplaceholders = attach_ids
+                .iter()
+                .map(|_| "?")
+                .collect::<Vec<_>>()
+                .join(", ");
+            let a_sql = format!(
+                r#"
+                SELECT CAST(p.ID AS SIGNED) AS id, p.post_title AS title, p.post_name AS slug,
+                       p.post_mime_type AS mime_type, CAST(p.post_parent AS SIGNED) AS parent_id,
+                       COALESCE(att.meta_value, '') AS file_path, COALESCE(alt.meta_value, '') AS alt
+                FROM {posts} p
+                LEFT JOIN {postmeta} att ON att.post_id = p.ID AND att.meta_key = '_wp_attached_file'
+                LEFT JOIN {postmeta} alt ON alt.post_id = p.ID AND alt.meta_key = '_wp_attachment_image_alt'
+                WHERE p.ID IN ({aplaceholders}) AND p.post_type = 'attachment'
+                "#,
+                posts = self.posts,
+                postmeta = self.postmeta,
+            );
+            let mut attach_query = sqlx::query(&a_sql);
+            for id in &attach_ids {
+                attach_query = attach_query.bind(*id);
+            }
+            let rows = attach_query.fetch_all(&self.pool).await?;
+            for row in rows {
+                let summary = AttachmentSummary {
+                    id: row.try_get("id")?,
+                    title: row.try_get("title")?,
+                    slug: row.try_get("slug")?,
+                    mime_type: row.try_get("mime_type")?,
+                    parent_id: row.try_get("parent_id")?,
+                    file_path: row.try_get("file_path")?,
+                    alt: row.try_get("alt")?,
+                };
+                attach_map.insert(summary.id, summary);
+            }
+        }
+
+        for post_id in post_ids {
+            let thumb = thumb_by_post
+                .get(post_id)
+                .and_then(|tid| attach_map.get(tid))
+                .cloned();
+            map.insert(*post_id, thumb);
+        }
+        Ok(map)
     }
 
     async fn list_attachments(
@@ -3200,6 +3421,79 @@ impl Repo for SqliteRepo {
             id: row.id,
             display_name: display,
         })
+    }
+
+    async fn authors_by_ids(&self, author_ids: &[i64]) -> RepoResult<HashMap<i64, Author>> {
+        let mut map = HashMap::new();
+        if author_ids.is_empty() {
+            return Ok(map);
+        }
+        let placeholders = author_ids
+            .iter()
+            .map(|_| "?")
+            .collect::<Vec<_>>()
+            .join(", ");
+        let users_sql = format!(
+            "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login FROM {users} WHERE ID IN ({placeholders})",
+            users = self.users,
+        );
+        let mut user_query = sqlx::query_as::<_, UserNameRow>(&users_sql);
+        for id in author_ids {
+            user_query = user_query.bind(*id);
+        }
+        let users = user_query.fetch_all(&self.pool).await?;
+
+        let meta_sql = format!(
+            "SELECT CAST(user_id AS SIGNED) AS user_id, meta_key, meta_value FROM {usermeta} WHERE user_id IN ({placeholders})",
+            usermeta = self.usermeta,
+        );
+        let mut meta_query = sqlx::query(&meta_sql);
+        for id in author_ids {
+            meta_query = meta_query.bind(*id);
+        }
+        let meta_rows = match meta_query.fetch_all(&self.pool).await {
+            Ok(rows) => rows,
+            Err(err) if is_unknown_table_error(&err) => Vec::new(),
+            Err(err) => return Err(RepoError::from(err)),
+        };
+        let mut meta_by_user: HashMap<i64, HashMap<String, String>> = HashMap::new();
+        for row in meta_rows {
+            let uid: i64 = row.try_get("user_id")?;
+            let key: String = row.try_get("meta_key")?;
+            let value: String = row.try_get("meta_value")?;
+            meta_by_user.entry(uid).or_default().insert(key, value);
+        }
+
+        for row in users {
+            let meta = meta_by_user.get(&row.id);
+            let display = resolve_author_display(
+                &row.display_name,
+                meta.and_then(|m| m.get("nickname"))
+                    .map(String::as_str)
+                    .unwrap_or_default(),
+                meta.and_then(|m| m.get("first_name"))
+                    .map(String::as_str)
+                    .unwrap_or_default(),
+                meta.and_then(|m| m.get("last_name"))
+                    .map(String::as_str)
+                    .unwrap_or_default(),
+                &row.user_login,
+            );
+            map.insert(
+                row.id,
+                Author {
+                    id: row.id,
+                    display_name: display,
+                },
+            );
+        }
+        for id in author_ids {
+            map.entry(*id).or_insert_with(|| Author {
+                id: *id,
+                display_name: "未命名作者".to_string(),
+            });
+        }
+        Ok(map)
     }
 
     async fn author_by_nicename(&self, nicename: &str) -> RepoResult<Option<Author>> {
@@ -4153,6 +4447,47 @@ impl Repo for SqliteRepo {
         Ok(terms)
     }
 
+    async fn terms_for_posts(
+        &self,
+        post_ids: &[i64],
+    ) -> RepoResult<HashMap<i64, Vec<TermSummary>>> {
+        let mut map: HashMap<i64, Vec<TermSummary>> = HashMap::new();
+        if post_ids.is_empty() {
+            return Ok(map);
+        }
+        let placeholders = post_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let sql = format!(
+            r#"
+            SELECT CAST(tr.object_id AS SIGNED) AS post_id, CAST(t.term_id AS SIGNED) AS id, t.name, t.slug, tt.taxonomy, tt.description, CAST(tt.parent AS SIGNED) AS parent_id, tt.count
+            FROM {terms} t
+            JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
+            JOIN {term_relationships} tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+            WHERE tr.object_id IN ({placeholders})
+            ORDER BY tr.object_id, tt.taxonomy, t.name
+            "#,
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+            term_relationships = self.term_relationships,
+        );
+        let mut query = sqlx::query_as::<_, TermForPostRow>(&sql);
+        for id in post_ids {
+            query = query.bind(*id);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        for row in rows {
+            map.entry(row.post_id).or_default().push(TermSummary {
+                id: row.id,
+                name: row.name,
+                slug: row.slug,
+                taxonomy: row.taxonomy,
+                description: row.description,
+                parent_id: row.parent_id,
+                count: row.count,
+            });
+        }
+        Ok(map)
+    }
+
     async fn term_by_slug(&self, taxonomy: &str, slug: &str) -> RepoResult<Option<TermSummary>> {
         let slug = crate::util::normalize_path_slug(slug);
         let term = sqlx::query_as::<_, TermSummary>(&format!(
@@ -4304,6 +4639,90 @@ impl Repo for SqliteRepo {
             return Ok(None);
         }
         self.attachment_by_id(thumbnail_id).await
+    }
+
+    async fn thumbnails_for_posts(
+        &self,
+        post_ids: &[i64],
+    ) -> RepoResult<HashMap<i64, Option<AttachmentSummary>>> {
+        let mut map: HashMap<i64, Option<AttachmentSummary>> = HashMap::new();
+        if post_ids.is_empty() {
+            return Ok(map);
+        }
+        let placeholders = post_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let meta_sql = format!(
+            r#"
+            SELECT CAST(post_id AS SIGNED) AS post_id, meta_value FROM {postmeta}
+            WHERE post_id IN ({placeholders}) AND meta_key = '_thumbnail_id'
+            "#,
+            postmeta = self.postmeta,
+        );
+        let mut meta_query = sqlx::query(&meta_sql);
+        for id in post_ids {
+            meta_query = meta_query.bind(*id);
+        }
+        let meta_rows = meta_query.fetch_all(&self.pool).await?;
+
+        let mut thumb_by_post: HashMap<i64, i64> = HashMap::new();
+        let mut attach_ids: Vec<i64> = Vec::new();
+        for row in meta_rows {
+            let post_id: i64 = row.try_get("post_id")?;
+            let thumb: i64 = row.try_get::<String, _>("meta_value")?.parse().unwrap_or(0);
+            if thumb > 0 {
+                thumb_by_post.insert(post_id, thumb);
+                if !attach_ids.contains(&thumb) {
+                    attach_ids.push(thumb);
+                }
+            }
+        }
+
+        let mut attach_map: HashMap<i64, AttachmentSummary> = HashMap::new();
+        if !attach_ids.is_empty() {
+            let aplaceholders = attach_ids
+                .iter()
+                .map(|_| "?")
+                .collect::<Vec<_>>()
+                .join(", ");
+            let a_sql = format!(
+                r#"
+                SELECT CAST(p.ID AS SIGNED) AS id, p.post_title AS title, p.post_name AS slug,
+                       p.post_mime_type AS mime_type, CAST(p.post_parent AS SIGNED) AS parent_id,
+                       COALESCE(att.meta_value, '') AS file_path, COALESCE(alt.meta_value, '') AS alt
+                FROM {posts} p
+                LEFT JOIN {postmeta} att ON att.post_id = p.ID AND att.meta_key = '_wp_attached_file'
+                LEFT JOIN {postmeta} alt ON alt.post_id = p.ID AND alt.meta_key = '_wp_attachment_image_alt'
+                WHERE p.ID IN ({aplaceholders}) AND p.post_type = 'attachment'
+                "#,
+                posts = self.posts,
+                postmeta = self.postmeta,
+            );
+            let mut attach_query = sqlx::query(&a_sql);
+            for id in &attach_ids {
+                attach_query = attach_query.bind(*id);
+            }
+            let rows = attach_query.fetch_all(&self.pool).await?;
+            for row in rows {
+                let summary = AttachmentSummary {
+                    id: row.try_get("id")?,
+                    title: row.try_get("title")?,
+                    slug: row.try_get("slug")?,
+                    mime_type: row.try_get("mime_type")?,
+                    parent_id: row.try_get("parent_id")?,
+                    file_path: row.try_get("file_path")?,
+                    alt: row.try_get("alt")?,
+                };
+                attach_map.insert(summary.id, summary);
+            }
+        }
+
+        for post_id in post_ids {
+            let thumb = thumb_by_post
+                .get(post_id)
+                .and_then(|tid| attach_map.get(tid))
+                .cloned();
+            map.insert(*post_id, thumb);
+        }
+        Ok(map)
     }
 
     async fn comments_for_post(
