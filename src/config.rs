@@ -49,6 +49,8 @@ pub struct AppConfig {
     pub db_pool_max_connections: u32,
     /// 从连接池获取连接的超时（秒），缺省 [`DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS`]；`DB_POOL_ACQUIRE_TIMEOUT` 可覆盖。
     pub db_pool_acquire_timeout_secs: u64,
+    /// 可信反向代理 IP 清单（逗号分隔，精确匹配）；为空表示不信任任何代理，IP 恒取直连地址。
+    pub trusted_proxies: Vec<String>,
 }
 
 impl AppConfig {
@@ -100,6 +102,17 @@ impl AppConfig {
             .filter(|value| *value > 0)
             .unwrap_or(DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS);
 
+        let trusted_proxies = env::var("TRUSTED_PROXIES")
+            .ok()
+            .map(|value| {
+                value
+                    .split(',')
+                    .map(|item| item.trim().to_string())
+                    .filter(|item| !item.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let backend = resolve_backend(
             database_url.as_deref(),
             db_host.as_deref(),
@@ -121,6 +134,7 @@ impl AppConfig {
             log_dir,
             db_pool_max_connections,
             db_pool_acquire_timeout_secs,
+            trusted_proxies,
         })
     }
 
@@ -212,6 +226,7 @@ mod tests {
             log_dir: PathBuf::from("logs"),
             db_pool_max_connections: DEFAULT_POOL_MAX_CONNECTIONS,
             db_pool_acquire_timeout_secs: DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS,
+            trusted_proxies: Vec::new(),
         };
 
         assert_eq!(config.table("posts"), "wp_posts");
@@ -250,6 +265,7 @@ mod tests {
             log_dir: PathBuf::from("logs"),
             db_pool_max_connections: DEFAULT_POOL_MAX_CONNECTIONS,
             db_pool_acquire_timeout_secs: DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS,
+            trusted_proxies: Vec::new(),
         };
         assert_eq!(
             config.mysql_url(),
@@ -269,6 +285,7 @@ mod tests {
             log_dir: PathBuf::from("logs"),
             db_pool_max_connections: DEFAULT_POOL_MAX_CONNECTIONS,
             db_pool_acquire_timeout_secs: DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS,
+            trusted_proxies: Vec::new(),
         };
         assert_eq!(
             sharded.mysql_url(),

@@ -32,6 +32,9 @@ param(
     [string]$MarkerAuthor = "reg-author-info",
     [string]$MarkerEmail = "reg-author@example.test",
     [string]$MarkerUrl = "https://example.test/~reg",
+    [string]$MarkerAuthorXff = "reg-author-xff",
+    [string]$MarkerEmailXff = "reg-author-xff@example.test",
+    [string]$ForgedXff = "203.0.113.99",
     [string]$MarkerAgent = "wp-rust-regression/1.0"
 )
 
@@ -66,14 +69,16 @@ function Get-TextScalar([string]$sql) {
     return $line.Trim()
 }
 
-function Post-CommentForm([string]$slug, [string]$author, [string]$email, [string]$url) {
+function Post-CommentForm([string]$slug, [string]$author, [string]$email, [string]$url, [string]$xff = "") {
     $body = "author=" + [uri]::EscapeDataString($author) +
         "&email=" + [uri]::EscapeDataString($email) +
         "&url=" + [uri]::EscapeDataString($url) +
         "&content=" + [uri]::EscapeDataString("author-info regression note")
+    $headers = @{ "User-Agent" = $MarkerAgent }
+    if (-not [string]::IsNullOrEmpty($xff)) { $headers["X-Forwarded-For"] = $xff }
     Invoke-WebRequest -UseBasicParsing -Method Post "$BaseUrl/posts/$slug/comments" `
         -ContentType "application/x-www-form-urlencoded" -Body $body `
-        -Headers @{ "User-Agent" = $MarkerAgent } -MaximumRedirection 0
+        -Headers $headers -MaximumRedirection 0
 }
 
 # 1. 健康检查
@@ -128,6 +133,20 @@ if ($createdCommentId -gt 0) {
     Assert-True (-not [string]::IsNullOrWhiteSpace($dbIp)) "评论直连 IP 已采集（$dbIp）"
 }
 
+# 5.6 默认不信任代理：伪造 XFF 头不参与 IP 采集，落库仍为直连地址
+try {
+    [void](Post-CommentForm $OpenSlug $MarkerAuthorXff $MarkerEmailXff "" $ForgedXff)
+} catch {
+    $code = $_.Exception.Response.StatusCode.value__
+    Assert-True ($code -eq 303) "XFF 评论提交 303 跳转（实际 $code）"
+}
+$xffCommentId = Get-Scalar "SELECT comment_ID FROM ${TablePrefix}comments WHERE comment_post_ID=$openPostId AND comment_author='$MarkerAuthorXff' ORDER BY comment_ID DESC LIMIT 1;"
+if ($xffCommentId -gt 0) {
+    $xffDbIp = Get-TextScalar "SELECT comment_author_IP FROM ${TablePrefix}comments WHERE comment_ID=$xffCommentId;"
+    Assert-True (-not [string]::IsNullOrWhiteSpace($xffDbIp)) "XFF 评论直连 IP 已采集（$xffDbIp）"
+    Assert-True ($xffDbIp -ne $ForgedXff) "默认不信任代理，伪造 XFF 未落库（落库 $xffDbIp）"
+}
+
 # 6. 公开响应去敏：API 详情与前台页面不回显邮箱 / IP / UA
 try {
     $detail = Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 "$BaseUrl/api/posts/$OpenSlug"
@@ -155,6 +174,7 @@ try {
         Invoke-MysqlSql "DELETE FROM ${TablePrefix}comments WHERE comment_ID=$createdCommentId;" | Out-Null
     }
     Invoke-MysqlSql "DELETE FROM ${TablePrefix}comments WHERE comment_author='$MarkerAuthor';" | Out-Null
+    Invoke-MysqlSql "DELETE FROM ${TablePrefix}comments WHERE comment_author='$MarkerAuthorXff';" | Out-Null
     Invoke-MysqlSql "UPDATE ${TablePrefix}posts SET comment_count=$baselineCount WHERE ID=$openPostId;" | Out-Null
 } finally {
     Invoke-MysqlSql "UPDATE ${TablePrefix}posts SET comment_count=$baselineCount WHERE ID=$openPostId;" | Out-Null

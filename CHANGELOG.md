@@ -13,6 +13,7 @@
 ### 变更
 
 - 评论豁免历史查询对齐 WP `check_comment()`（#7）：邮箱命中注册用户后按 `user_id` 查已批准评论，未命中按 `author+email` 组合，邮箱为空回退作者名单列；双侧 repo 补 `user_id_by_email` / `has_approved_comment_history`，`CommentWriteRequest` 预留 `user_id` 落库字段（登录态落库随 F8）；新增 `Invoke-CommentExemptionAcceptance.ps1` 真实库回归与三分支 sqlite 单测。
+- 评论 IP 采集支持可信代理 XFF 解析（#8）：`util::resolve_client_ip` 按 `TRUSTED_PROXIES` 清单从代理链右向左提取首个非可信地址；清单为空或直连不可信时忽略 XFF 防伪造；补 6 项纯函数单测与作者信息回归的伪造 XFF 忽略断言。
 - `Cargo.toml` 标记 `publish = false`（专有仓不发布到 crates.io），并补 `description`、`license`、`repository`、`authors` 元数据。
 - `.gitignore` 补全环境变量、密钥、崩溃转储、IDE 目录与系统垃圾排项。
 

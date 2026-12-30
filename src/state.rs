@@ -12,4 +12,6 @@ pub struct AppState {
     pub repo: Arc<dyn Repo>,
     pub auth: Arc<AdminAuth>,
     pub upload_dir: PathBuf,
+    /// 可信反向代理 IP 清单（空 = 不信任代理，IP 恒取直连地址）。
+    pub trusted_proxies: Vec<String>,
 }

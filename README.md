@@ -111,6 +111,8 @@ $env:WP_TABLE_PREFIX = "wp_"
 $env:BIND_ADDR = "127.0.0.1:8080"
 # 可选：上传目录，默认相对工作目录的 uploads/
 $env:WP_UPLOAD_DIR = "<项目根>/uploads"
+# 可选：可信反向代理 IP（逗号分隔），默认空=不信任代理、IP 恒取直连地址
+$env:TRUSTED_PROXIES = "10.0.0.1,10.0.0.2"
 ```
 
 也可用完整连接串 `DATABASE_URL` / `MYSQL_URL`（形如 `mysql://<用户>:<密码>@<主机>:3306/<库名>`）。

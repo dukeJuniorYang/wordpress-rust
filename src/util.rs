@@ -265,6 +265,37 @@ pub fn excerpt_text(excerpt: &str, content: &str, max_chars: usize) -> String {
     out
 }
 
+use std::net::IpAddr;
+
+/// 从可信代理链中解析真实客户端 IP。
+///
+/// 口径：直连地址不在可信清单时，`X-Forwarded-For` 头不可信，直接返回直连地址（防伪造）；
+/// 直连地址属于可信代理时，从 XFF 链最右向左跳过可信代理，取第一个不在可信清单的地址；
+/// 链为空 / 全为可信代理 / 含非法地址时回退直连地址。可信清单为空则恒为直连地址。
+pub fn resolve_client_ip(remote: &str, xff: Option<&str>, trusted: &[String]) -> String {
+    let remote = remote.trim().to_string();
+    let remote_trusted = trusted.iter().any(|item| item == &remote);
+    if !remote_trusted {
+        return remote;
+    }
+    let Some(header) = xff.filter(|value| !value.is_empty()) else {
+        return remote;
+    };
+    for token in header.rsplit(',') {
+        let token = token.trim().to_string();
+        if token.is_empty() {
+            continue;
+        }
+        if trusted.iter().any(|item| item == &token) {
+            continue;
+        }
+        if token.parse::<IpAddr>().is_ok() {
+            return token;
+        }
+    }
+    remote
+}
+
 #[cfg(test)]
 mod slug_tests {
     use super::{SLUG_MAX_LEN, build_post_permalink, normalize_path_slug, sanitize_slug};
@@ -411,5 +442,62 @@ mod slug_tests {
             "2026-12-20 09:30:00",
         );
         assert_eq!(url, "http://localhost/2026/foo-bar");
+    }
+}
+
+#[cfg(test)]
+mod client_ip_tests {
+    use super::resolve_client_ip;
+
+    #[test]
+    fn empty_trusted_list_always_uses_remote() {
+        let trusted: Vec<String> = Vec::new();
+        assert_eq!(
+            resolve_client_ip("203.0.113.9", Some("198.51.100.1"), &trusted),
+            "203.0.113.9"
+        );
+    }
+
+    #[test]
+    fn untrusted_remote_ignores_forged_xff() {
+        let trusted = vec!["10.0.0.1".to_string()];
+        assert_eq!(
+            resolve_client_ip("203.0.113.9", Some("198.51.100.1"), &trusted),
+            "203.0.113.9"
+        );
+    }
+
+    #[test]
+    fn trusted_remote_picks_leftmost_non_proxy_address() {
+        let trusted = vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()];
+        // 链最右是可信代理，向左找第一个非可信地址。
+        assert_eq!(
+            resolve_client_ip("10.0.0.1", Some("203.0.113.5, 10.0.0.2"), &trusted),
+            "203.0.113.5"
+        );
+    }
+
+    #[test]
+    fn fully_proxied_chain_falls_back_to_remote() {
+        let trusted = vec!["10.0.0.1".to_string(), "10.0.0.2".to_string()];
+        assert_eq!(
+            resolve_client_ip("10.0.0.1", Some("10.0.0.2, 10.0.0.1"), &trusted),
+            "10.0.0.1"
+        );
+    }
+
+    #[test]
+    fn missing_xff_falls_back_to_remote() {
+        let trusted = vec!["10.0.0.1".to_string()];
+        assert_eq!(resolve_client_ip("10.0.0.1", None, &trusted), "10.0.0.1");
+    }
+
+    #[test]
+    fn invalid_tokens_are_skipped_in_chain() {
+        let trusted = vec!["10.0.0.1".to_string()];
+        assert_eq!(
+            resolve_client_ip("10.0.0.1", Some("203.0.113.8, not-an-ip"), &trusted),
+            "203.0.113.8"
+        );
     }
 }

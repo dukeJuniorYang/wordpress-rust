@@ -43,6 +43,7 @@ async fn main() -> anyhow::Result<()> {
         repo,
         auth: auth.clone(),
         upload_dir: config.upload_dir.clone(),
+        trusted_proxies: config.trusted_proxies.clone(),
     };
 
     // 前台与登录/退出无需鉴权；后台按路由组能力分组放行（见 T-08-3 / Q8）。
@@ -1110,13 +1111,15 @@ async fn comment_submit(
         .and_then(|v| v.to_str().ok())
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
+    let xff = headers.get("X-Forwarded-For").and_then(|v| v.to_str().ok());
+    let client_ip = util::resolve_client_ip(&addr.ip().to_string(), xff, &state.trusted_proxies);
     let request = CommentWriteRequest {
         post_id: post.id,
         author,
         content,
         email,
         url,
-        comment_ip: Some(addr.ip().to_string()),
+        comment_ip: Some(client_ip),
         agent,
         user_id: 0,
     };
