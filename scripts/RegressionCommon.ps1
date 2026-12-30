@@ -15,7 +15,6 @@
 
   环境变量与脚本变量映射：
     WP_BASE_URL          -> BaseUrl
-    WP_CONTAINER         -> Container
     DB_NAME              -> DbName
     DB_USER              -> DbUser
     DB_PASSWORD          -> DbPassword
@@ -30,7 +29,6 @@
 
 $RegressionEnvMap = [ordered]@{
     BaseUrl         = "WP_BASE_URL"
-    Container       = "WP_CONTAINER"
     DbName          = "DB_NAME"
     DbUser          = "DB_USER"
     DbPassword      = "DB_PASSWORD"

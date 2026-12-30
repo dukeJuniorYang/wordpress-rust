@@ -39,7 +39,6 @@ param(
     [int]$CommentCount = 2000,
     [int]$AttachmentCount = 100,
     [int]$TermCount = 20,
-    [string]$Container = "wordpress-rust-db",
     [string]$DbName = "wordpress_rust",
     [string]$DbRootPassword = "root_local_pw_2026",
     [string]$TablePrefix = "wp_",

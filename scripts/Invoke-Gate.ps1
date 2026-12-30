@@ -28,9 +28,6 @@
 .PARAMETER BaseUrl
   回归脚本目标站点地址（透传给子脚本环境变量 WP_BASE_URL）；留空沿用各脚本默认值。
 
-.PARAMETER Container
-  数据库容器名（WP_CONTAINER）；留空沿用默认。
-
 .PARAMETER DbName
   数据库名（DB_NAME）；留空沿用默认。
 
@@ -62,7 +59,6 @@ param(
     [switch]$SkipTest,
     [switch]$Regression,
     [string]$BaseUrl = "",
-    [string]$Container = "",
     [string]$DbName = "",
     [string]$DbUser = "",
     [string]$DbPassword = "",
@@ -108,7 +104,6 @@ if ($Regression) {
     # 后按 env 覆盖脚本默认值（env 优先级：命令行显式参数 > env > 脚本默认值）。
     $envOverrides = [ordered]@{
         WP_BASE_URL        = $BaseUrl
-        WP_CONTAINER       = $Container
         DB_NAME            = $DbName
         DB_USER            = $DbUser
         DB_PASSWORD        = $DbPassword

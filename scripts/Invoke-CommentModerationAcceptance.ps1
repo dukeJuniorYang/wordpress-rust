@@ -19,7 +19,6 @@
 [CmdletBinding()]
 param(
     [string]$BaseUrl = "http://127.0.0.1:8080",
-    [string]$Container = "wordpress-rust-db",
     [string]$DbName = "wordpress_rust",
     [string]$DbRootPassword = "root_local_pw_2026",
     [string]$TablePrefix = "wp_",
