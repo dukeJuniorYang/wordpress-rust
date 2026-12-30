@@ -161,6 +161,9 @@ try {
     Assert-True ($editPage.StatusCode -eq 200) "GET 编辑页返回 200"
     Assert-True ($editPage.Content -match "修订历史（2）") "编辑页展示修订历史（2）"
     Assert-True ($editPage.Content -match [regex]::Escape($adminName)) "修订条目展示保存者显示名（$adminName）"
+    Assert-True ($editPage.Content -match "修订 2") "最新修订条目派生为第 2 版"
+    Assert-True ($editPage.Content -match "修订 1") "最早修订条目派生为第 1 版"
+    Assert-True ($editPage.Content -match "最新</span>") "最新修订条目带最新徽标"
 
     # 9. 提取修订对比链接并打开对比页
     $linkMatch = [regex]::Match($editPage.Content, "/admin/posts/$createdPostId/revisions/(\d+)")
@@ -170,6 +173,7 @@ try {
     Assert-True ($compare.StatusCode -eq 200) "GET 修订对比页返回 200"
     Assert-True ($compare.Content -match "当前版本") "对比页含当前版本列"
     Assert-True ($compare.Content -match "修订快照") "对比页含修订快照列"
+    Assert-True ($compare.Content -match "修订快照（第 2 版）") "对比页标注当前修订为第 2 版"
     Assert-True ($compare.Content -match "修订第三版标题") "对比页当前版本命中第三版标题"
     Assert-True ($compare.Content -match [regex]::Escape($adminName)) "对比页两侧展示保存者显示名（$adminName）"
     Assert-True ($compare.Content -match "diff-removed") "对比页含删除行高亮标记"

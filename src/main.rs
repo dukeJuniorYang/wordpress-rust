@@ -699,9 +699,13 @@ async fn admin_post_revision_page(
         Ok(rows) => rows,
         Err(err) => return repo_error_response(err),
     };
-    let Some(revision) = revisions.into_iter().find(|r| r.id == rev_id) else {
+    let Some(rev_index) = revisions.iter().position(|r| r.id == rev_id) else {
         return not_found_html("未找到修订记录");
     };
+    let Some(revision) = revisions.iter().find(|r| r.id == rev_id) else {
+        return not_found_html("未找到修订记录");
+    };
+    let rev_seq = revision_sequence(rev_index, revisions.len());
     let main_author = state
         .repo
         .author(main.author_id)
@@ -716,9 +720,10 @@ async fn admin_post_revision_page(
         .unwrap_or_else(|_| "未命名作者".to_string());
     Html(render_admin_revision_compare(
         &main,
-        &revision,
+        revision,
         &main_author,
         &rev_author,
+        rev_seq,
     ))
     .into_response()
 }
@@ -2806,6 +2811,12 @@ fn render_admin_post_quick_edit_form(
     )
 }
 
+/// 派生修订版本序号：修订列表按修改时间倒序（最新在前），`desc_index` 为倒序位置，
+/// 返回从旧到新递增的序号（最早修订为 1，最新修订为 `total`）。一期不落库，纯展示派生。
+fn revision_sequence(desc_index: usize, total: usize) -> usize {
+    total - desc_index
+}
+
 /// 渲染一侧的差异行块：当前版本侧（left）保留共有行与删除行，修订快照侧（right）保留共有行与新增行。
 fn render_diff_block(diff: &[util::DiffLine], side: &str) -> String {
     let mut rows = Vec::new();
@@ -2837,6 +2848,7 @@ fn render_admin_revision_compare(
     revision: &PostRow,
     main_author: &str,
     rev_author: &str,
+    rev_seq: usize,
 ) -> String {
     let title_diff = util::diff_lines(&main.title, &revision.title);
     let excerpt_diff = util::diff_lines(&main.excerpt, &revision.excerpt);
@@ -2864,7 +2876,7 @@ fn render_admin_revision_compare(
     <pre>{main_content_diff}</pre>
   </div>
   <div class="col">
-    <h2>修订快照</h2>
+    <h2>修订快照（第 {rev_seq} 版）</h2>
     <div class="meta">作者：{rev_author} · 状态：{rev_status} · 保存于 {rev_date}</div>
     <h3>{rev_title_diff}</h3>
     <p><strong>摘要：</strong>{rev_excerpt_diff}</p>
@@ -2883,6 +2895,7 @@ fn render_admin_revision_compare(
         rev_author = html_escape(rev_author),
         rev_status = html_escape(&revision.status),
         rev_date = html_escape(&revision.modified),
+        rev_seq = rev_seq,
         rev_title_diff = rev_title_diff,
         rev_excerpt_diff = rev_excerpt_diff,
         rev_content_diff = rev_content_diff,
@@ -2981,17 +2994,23 @@ fn render_admin_post_form(
         "/admin/api/posts/1/edit"
     };
 
+    let revision_total = revisions.len();
     let revision_items = revisions
         .iter()
         .zip(revision_authors.iter())
-        .map(|(revision, author)| {
+        .enumerate()
+        .map(|(index, (revision, author))| {
+            let seq = revision_sequence(index, revision_total);
+            let latest_badge = if index == 0 { " <span class=\"meta\">最新</span>" } else { "" };
             format!(
-                r#"<li><a href="/admin/posts/{id}/revisions/{rid}">{rtitle}</a> <span class="meta">{author} · {rdate}</span></li>"#,
+                r#"<li><a href="/admin/posts/{id}/revisions/{rid}">修订 {seq} · {rtitle}</a> <span class="meta">{author} · {rdate}</span>{badge}</li>"#,
                 id = id,
                 rid = revision.id,
+                seq = seq,
                 rtitle = html_escape(&revision.title),
                 author = html_escape(author),
                 rdate = html_escape(&revision.modified),
+                badge = latest_badge,
             )
         })
         .collect::<Vec<_>>()
@@ -3180,6 +3199,15 @@ mod tests {
         let records = vec![record(1, "image/png", "", "无文件附件")];
         let candidates = build_cover_candidates(&records);
         assert_eq!(candidates[0].url, "");
+    }
+
+    #[test]
+    fn revision_sequence_counts_oldest_to_newest_descending() {
+        // 列表按修改时间倒序（索引 0 最新）；序号从旧到新递增，最早为 1、最新为 total。
+        assert_eq!(revision_sequence(0, 3), 3);
+        assert_eq!(revision_sequence(1, 3), 2);
+        assert_eq!(revision_sequence(2, 3), 1);
+        assert_eq!(revision_sequence(0, 1), 1);
     }
 
     fn term_row(id: i64, name: &str, taxonomy: &str, parent_id: i64) -> TermSummary {
