@@ -1,7 +1,7 @@
 use wordpress_rust::{
     auth, config, date_fmt,
     error::{RepoError, RepoResult},
-    media, models, repo, request_trace, state, util,
+    logging, media, models, repo, request_trace, state, util,
 };
 
 use auth::AdminAuth;
@@ -29,16 +29,9 @@ use util::html_escape;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("RUST_LOG")
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_target(false)
-        .with_writer(std::io::stderr)
-        .init();
-
     let config = AppConfig::load()?;
+    logging::init(&config);
+
     let repo: Arc<dyn Repo> = match config.backend {
         DatabaseBackend::Sqlite => Arc::new(SqliteRepo::new(&config).await?),
         DatabaseBackend::MySql | DatabaseBackend::MariaDb => {

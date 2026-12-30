@@ -38,6 +38,8 @@ pub struct AppConfig {
     pub bind_addr: String,
     /// 上传文件根目录，默认相对当前工作目录的 `uploads/`，对应 URL `/wp-content/uploads/`。
     pub upload_dir: PathBuf,
+    /// 日志 / 崩溃记录落盘目录，默认相对当前工作目录的 `logs/`。
+    pub log_dir: PathBuf,
 }
 
 impl AppConfig {
@@ -72,6 +74,11 @@ impl AppConfig {
             .filter(|value| !value.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("uploads"));
+        let log_dir = env::var("WP_LOG_DIR")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("logs"));
 
         let backend = resolve_backend(
             database_url.as_deref(),
@@ -91,6 +98,7 @@ impl AppConfig {
             table_prefix: normalize_prefix(&prefix),
             bind_addr,
             upload_dir,
+            log_dir,
         })
     }
 
@@ -179,6 +187,7 @@ mod tests {
             table_prefix: "wp_".to_string(),
             bind_addr: "127.0.0.1:8080".to_string(),
             upload_dir: PathBuf::from("uploads"),
+            log_dir: PathBuf::from("logs"),
         };
 
         assert_eq!(config.table("posts"), "wp_posts");
@@ -214,6 +223,7 @@ mod tests {
             table_prefix: "wp_".to_string(),
             bind_addr: "127.0.0.1:8080".to_string(),
             upload_dir: PathBuf::from("uploads"),
+            log_dir: PathBuf::from("logs"),
         };
         assert_eq!(
             config.mysql_url(),
@@ -230,6 +240,7 @@ mod tests {
             table_prefix: "wp_".to_string(),
             bind_addr: "127.0.0.1:8080".to_string(),
             upload_dir: PathBuf::from("uploads"),
+            log_dir: PathBuf::from("logs"),
         };
         assert_eq!(
             sharded.mysql_url(),
