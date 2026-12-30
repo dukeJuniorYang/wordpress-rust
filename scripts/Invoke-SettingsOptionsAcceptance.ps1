@@ -92,6 +92,8 @@ function New-Patch($baseline, [hashtable]$overrides) {
         comment_moderation          = $baseline.comment_moderation
         comment_previously_approved = $baseline.comment_previously_approved
         moderation_keys             = $baseline.moderation_keys
+        comment_max_links            = $baseline.comment_max_links
+        disallowed_keys             = $baseline.disallowed_keys
         admin_email                 = $baseline.admin_email
         default_category            = $baseline.default_category
         page_for_privacy_policy     = $baseline.page_for_privacy_policy
@@ -151,6 +153,8 @@ try {
         medium_size_h           = 200
         large_size_w            = 900
         large_size_h            = 700
+        comment_max_links       = 2
+        disallowed_keys         = "casino"
     }
     $save = Post-Json "/admin/api/settings" $patch
     Assert-True ($save.status -eq "saved") "保存新选项返回 saved（实际 $($save.status)）"
@@ -167,6 +171,8 @@ try {
     Assert-True ($updated.medium_size_h -eq 200) "中等尺寸高回读一致（实际 $($updated.medium_size_h)）"
     Assert-True ($updated.large_size_w -eq 900) "大尺寸宽回读一致（实际 $($updated.large_size_w)）"
     Assert-True ($updated.large_size_h -eq 700) "大尺寸高回读一致（实际 $($updated.large_size_h)）"
+    Assert-True ($updated.comment_max_links -eq 2) "外链阈值回读一致（实际 $($updated.comment_max_links)）"
+    Assert-True ($updated.disallowed_keys -eq "casino") "不允许关键词回读一致（实际 $($updated.disallowed_keys)）"
 
     # 4. 非法枚举与负值归一化。
     $badPatch = New-Patch $updated @{
@@ -179,6 +185,7 @@ try {
         medium_size_h          = -4
         large_size_w           = -5
         large_size_h           = -6
+        comment_max_links      = -7
     }
     Post-Json "/admin/api/settings" $badPatch | Out-Null
     $normalized = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers @{ Cookie = $sessionCookie }
@@ -191,6 +198,7 @@ try {
     Assert-True ($normalized.medium_size_h -eq 0) "负中等尺寸高归 0（实际 $($normalized.medium_size_h)）"
     Assert-True ($normalized.large_size_w -eq 0) "负大尺寸宽归 0（实际 $($normalized.large_size_w)）"
     Assert-True ($normalized.large_size_h -eq 0) "负大尺寸高归 0（实际 $($normalized.large_size_h)）"
+    Assert-True ($normalized.comment_max_links -eq 0) "负外链阈值归 0（实际 $($normalized.comment_max_links)）"
 } finally {
     # 5. 回退基线设置与管理员口令哈希。
     if ($sessionCookie) {
@@ -216,6 +224,8 @@ Assert-True ($restored.medium_size_w -eq $baseline.medium_size_w) "结束后中�
 Assert-True ($restored.medium_size_h -eq $baseline.medium_size_h) "结束后中等尺寸高回退基线"
 Assert-True ($restored.large_size_w -eq $baseline.large_size_w) "结束后大尺寸宽回退基线"
 Assert-True ($restored.large_size_h -eq $baseline.large_size_h) "结束后大尺寸高回退基线"
+Assert-True ($restored.comment_max_links -eq $baseline.comment_max_links) "结束后外链阈值回退基线"
+Assert-True ($restored.disallowed_keys -eq $baseline.disallowed_keys) "结束后不允许关键词回退基线"
 
 Write-Host ""
 if ($failures.Count -eq 0) {

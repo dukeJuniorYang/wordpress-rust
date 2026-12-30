@@ -11,9 +11,9 @@ use crate::migrations::{self, CURRENT_SCHEMA_VERSION};
 use crate::models::{
     AdminCredential, AdminUserUpdate, AdminUserView, AttachmentRecord, AttachmentSummary,
     AttachmentUpdateRequest, AttachmentWriteRequest, Author, CommentRow, CommentSummary,
-    CommentWriteRequest, NewAdminUser, PostRow, PostWriteRequest, SettingsWriteRequest,
-    SiteOptions, TermSummary, TermWriteRequest, resolve_author_display, serialize_capabilities,
-    wp_capability_roles,
+    CommentVerdict, CommentWriteRequest, NewAdminUser, PostRow, PostWriteRequest,
+    SettingsWriteRequest, SiteOptions, TermSummary, TermWriteRequest, resolve_author_display,
+    serialize_capabilities, wp_capability_roles,
 };
 use crate::seed::load_seed;
 
@@ -180,6 +180,8 @@ fn options_from_map(map: &HashMap<String, String>) -> SiteOptions {
     // WP `comment_previously_approved` 缺省开启；仅显式 "0" 视为关闭。
     let comment_previously_approved = get("comment_previously_approved") != "0";
     let moderation_keys = get("moderation_keys");
+    let comment_max_links = get("comment_max_links").parse::<i64>().unwrap_or(0).max(0);
+    let disallowed_keys = get("disallowed_keys");
     let admin_email = get("admin_email");
     let default_category = get("default_category").parse::<i64>().unwrap_or(1).max(0);
     let page_for_privacy_policy = get("wp_page_for_privacy_policy")
@@ -235,6 +237,8 @@ fn options_from_map(map: &HashMap<String, String>) -> SiteOptions {
         comment_moderation,
         comment_previously_approved,
         moderation_keys,
+        comment_max_links,
+        disallowed_keys,
         admin_email,
         default_category,
         page_for_privacy_policy,
@@ -437,11 +441,11 @@ pub trait Repo: Send + Sync {
     ) -> RepoResult<Vec<CommentRow>>;
     /// 前台该文章已批准普通评论总数（不计入待审/spam/trash），用于评论分页。
     async fn count_public_comments(&self, post_id: i64) -> RepoResult<i64>;
-    /// 新建评论；`approved` 为审核判定结果，仅已批准评论计入文章 `comment_count`。
+    /// 新建评论；`verdict` 为审核判定结果，仅已批准评论计入文章 `comment_count`。
     async fn create_comment(
         &self,
         request: &CommentWriteRequest,
-        approved: bool,
+        verdict: CommentVerdict,
     ) -> RepoResult<i64>;
     /// 按邮箱查注册用户 ID（对齐 WP `get_user_by('email')`）；未命中返回 `Ok(None)`。
     async fn user_id_by_email(&self, email: &str) -> RepoResult<Option<i64>>;
@@ -1082,6 +1086,14 @@ impl Repo for MysqlRepo {
             (
                 "moderation_keys",
                 request.moderation_keys.trim().to_string(),
+            ),
+            (
+                "comment_max_links",
+                request.comment_max_links.max(0).to_string(),
+            ),
+            (
+                "disallowed_keys",
+                request.disallowed_keys.trim().to_string(),
             ),
             ("admin_email", request.admin_email.trim().to_string()),
             (
@@ -2475,10 +2487,10 @@ impl Repo for MysqlRepo {
     async fn create_comment(
         &self,
         request: &CommentWriteRequest,
-        approved: bool,
+        verdict: CommentVerdict,
     ) -> RepoResult<i64> {
         let now = chrono_now_string();
-        let approved_flag = if approved { "1" } else { "0" };
+        let approved_flag = verdict.as_db_str();
         let mut tx = self.pool.begin().await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
@@ -2509,7 +2521,7 @@ impl Repo for MysqlRepo {
             .await?;
         let comment_id: i64 = id_row.try_get("id")?;
 
-        if approved {
+        if verdict.counts_as_approved() {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE {posts} SET comment_count = comment_count + 1 WHERE ID = ?",
                 posts = self.posts,
@@ -3279,6 +3291,14 @@ impl Repo for SqliteRepo {
             (
                 "moderation_keys",
                 request.moderation_keys.trim().to_string(),
+            ),
+            (
+                "comment_max_links",
+                request.comment_max_links.max(0).to_string(),
+            ),
+            (
+                "disallowed_keys",
+                request.disallowed_keys.trim().to_string(),
             ),
             ("admin_email", request.admin_email.trim().to_string()),
             (
@@ -4835,10 +4855,10 @@ impl Repo for SqliteRepo {
     async fn create_comment(
         &self,
         request: &CommentWriteRequest,
-        approved: bool,
+        verdict: CommentVerdict,
     ) -> RepoResult<i64> {
         let now = chrono_now_string();
-        let approved_flag = if approved { "1" } else { "0" };
+        let approved_flag = verdict.as_db_str();
         let mut tx = self.pool.begin().await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
@@ -4869,7 +4889,7 @@ impl Repo for SqliteRepo {
             .await?;
         let comment_id: i64 = id.try_get("id")?;
 
-        if approved {
+        if verdict.counts_as_approved() {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE {posts} SET comment_count = comment_count + 1 WHERE ID = ?",
                 posts = self.posts,

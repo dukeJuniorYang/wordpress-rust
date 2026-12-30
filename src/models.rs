@@ -35,6 +35,10 @@ pub struct SiteOptions {
     pub comment_previously_approved: bool,
     /// 审核黑名单关键词（换行 / 空白分隔）；命中任一即入待审（对齐 WP `moderation_keys`）。
     pub moderation_keys: String,
+    /// 单条评论允许的外链标签数上限（对齐 WP `comment_max_links`）；0 表示关闭阈值检查。
+    pub comment_max_links: i64,
+    /// 不允许评论关键词（换行 / 空白分隔）；命中任一即标记为垃圾（对齐 WP `disallowed_keys`）。
+    pub disallowed_keys: String,
     /// 站点管理员邮箱（对齐 WP `admin_email`）。
     pub admin_email: String,
     /// 新文章默认分类 ID（对齐 WP `default_category`；缺省 1，即未分类）。
@@ -569,6 +573,12 @@ pub struct SettingsWriteRequest {
     /// 审核黑名单关键词（`moderation_keys`）。
     #[serde(default)]
     pub moderation_keys: String,
+    /// 单条评论允许的外链标签数上限（`comment_max_links`）；0 表示关闭。
+    #[serde(default)]
+    pub comment_max_links: i64,
+    /// 不允许评论关键词（`disallowed_keys`）。
+    #[serde(default)]
+    pub disallowed_keys: String,
     /// 站点管理员邮箱（`admin_email`）。
     #[serde(default)]
     pub admin_email: String,
@@ -662,29 +672,72 @@ pub struct CommentEditRequest {
     pub content: String,
 }
 
+/// 评论审核落库状态，对齐 WP `comment_approved` 取值。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentVerdict {
+    /// 已批准（`comment_approved='1'`），计入文章评论计数。
+    Approved,
+    /// 待审（`comment_approved='0'`），不计入计数。
+    Pending,
+    /// 垃圾（`comment_approved='spam'`），不计入计数。
+    Spam,
+}
+
+impl CommentVerdict {
+    /// 落库字符串值。
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Approved => "1",
+            Self::Pending => "0",
+            Self::Spam => "spam",
+        }
+    }
+
+    /// 是否计入文章公开评论计数（仅已批准计数）。
+    pub fn counts_as_approved(self) -> bool {
+        matches!(self, Self::Approved)
+    }
+}
+
 /// 评论审核判定纯函数，对齐 WP `check_comment()` / `wp_check_comment_data()` 的最小口径：
 /// 1. 全局审核开启 → 待审；
-/// 2. 命中黑名单关键词 → 待审；
-/// 3. 豁免开启且作者有已批准历史 → 通过；
-/// 4. 其余 → 通过。
+/// 2. 外链标签数超 `comment_max_links` 阈值 → 待审；
+/// 3. 命中 `moderation_keys` 关键词 → 待审；
+/// 4. 豁免开启且作者有已批准历史 → 通过；其余通过；
+/// 5. 命中 `disallowed_keys` → 覆盖标记为垃圾（即使前序判定已通过）。
 ///
 /// 入参均已由调用方从站点选项与历史查询中取得，本函数不含 SQL / HTTP。
-pub fn decide_comment_approved(
+#[allow(clippy::too_many_arguments)]
+pub fn decide_comment_verdict(
     moderation: bool,
     previously_approved: bool,
     has_approved_history: bool,
     hits_moderation_key: bool,
-) -> bool {
-    if moderation {
-        return false;
+    max_links: i64,
+    link_count: usize,
+    hits_disallowed: bool,
+) -> CommentVerdict {
+    let approved = if moderation {
+        false
+    } else if max_links > 0 && (link_count as i64) >= max_links {
+        false
+    } else if hits_moderation_key {
+        false
+    } else if previously_approved && has_approved_history {
+        true
+    } else {
+        true
+    };
+    let verdict = if approved {
+        CommentVerdict::Approved
+    } else {
+        CommentVerdict::Pending
+    };
+    if hits_disallowed {
+        CommentVerdict::Spam
+    } else {
+        verdict
     }
-    if hits_moderation_key {
-        return false;
-    }
-    if previously_approved && has_approved_history {
-        return true;
-    }
-    true
 }
 
 /// 判断评论作者 / 内容 / 邮箱 / 网址是否命中任一审核黑名单关键词（子串、大小写不敏感）。
@@ -696,6 +749,49 @@ pub fn moderation_key_hit(keys: &str, author: &str, content: &str, email: &str, 
         .map(|k| k.trim())
         .filter(|k| !k.is_empty())
         .any(|k| haystack.contains(&k.to_ascii_lowercase()))
+}
+
+/// 判断评论各字段是否命中任一不允许关键词（对齐 WP `wp_check_comment_disallowed_list`，
+/// 子串、大小写不敏感；参与字段含作者 / 邮箱 / 网址 / 内容 / IP / UA）。
+pub fn disallowed_key_hit(
+    keys: &str,
+    author: &str,
+    email: &str,
+    url: &str,
+    content: &str,
+    ip: &str,
+    agent: &str,
+) -> bool {
+    let haystack = [author, email, url, content, ip, agent]
+        .join("\n")
+        .to_ascii_lowercase();
+    keys.split(|c: char| c == '\n' || c == ',' || c.is_whitespace())
+        .map(|k| k.trim())
+        .filter(|k| !k.is_empty())
+        .any(|k| haystack.contains(&k.to_ascii_lowercase()))
+}
+
+/// 统计评论内容中 `<a ...href` 外链标签数量（对齐 WP `comment_max_links` 的
+/// `/<a [^>]*href/i` 计数口径，大小写不敏感；仅统计标签内出现 `href` 的锚点）。
+pub fn count_comment_links(content: &str) -> usize {
+    let lower = content.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        if &bytes[i..i + 3] == b"<a " {
+            let tag_end = (i..bytes.len())
+                .find(|&j| bytes[j] == b'>')
+                .unwrap_or(bytes.len());
+            if lower[i..tag_end].contains("href") {
+                count += 1;
+            }
+            i = tag_end;
+        } else {
+            i += 1;
+        }
+    }
+    count
 }
 
 #[cfg(test)]
@@ -799,24 +895,100 @@ mod tests {
     }
 
     #[test]
-    fn comment_approval_moderation_holds_new_comment() {
-        assert!(!decide_comment_approved(true, true, true, false));
+    fn comment_verdict_moderation_holds_new_comment() {
+        assert_eq!(
+            decide_comment_verdict(true, true, true, false, 0, 0, false),
+            CommentVerdict::Pending
+        );
     }
 
     #[test]
-    fn comment_approval_moderation_key_hit_holds_comment() {
-        assert!(!decide_comment_approved(false, true, true, true));
+    fn comment_verdict_moderation_key_hit_holds_comment() {
+        assert_eq!(
+            decide_comment_verdict(false, true, true, true, 0, 0, false),
+            CommentVerdict::Pending
+        );
     }
 
     #[test]
-    fn comment_approval_returns_when_previously_approved() {
-        assert!(decide_comment_approved(false, true, true, false));
+    fn comment_verdict_returns_when_previously_approved() {
+        assert_eq!(
+            decide_comment_verdict(false, true, true, false, 0, 0, false),
+            CommentVerdict::Approved
+        );
     }
 
     #[test]
-    fn comment_approval_approves_fresh_visitor_without_history() {
-        assert!(decide_comment_approved(false, true, false, false));
-        assert!(decide_comment_approved(false, false, false, false));
+    fn comment_verdict_approves_fresh_visitor_without_history() {
+        assert_eq!(
+            decide_comment_verdict(false, true, false, false, 0, 0, false),
+            CommentVerdict::Approved
+        );
+        assert_eq!(
+            decide_comment_verdict(false, false, false, false, 0, 0, false),
+            CommentVerdict::Approved
+        );
+    }
+
+    #[test]
+    fn comment_verdict_over_link_limit_is_pending() {
+        // 阈值 1，内容含 2 个锚点链接 → 待审。
+        assert_eq!(
+            decide_comment_verdict(false, true, true, false, 1, 2, false),
+            CommentVerdict::Pending
+        );
+        // 阈值 0 关闭检查，2 个链接也通过。
+        assert_eq!(
+            decide_comment_verdict(false, true, true, false, 0, 2, false),
+            CommentVerdict::Approved
+        );
+    }
+
+    #[test]
+    fn comment_verdict_disallowed_hit_overrides_to_spam() {
+        // 前序判定已通过，disallowed 命中覆盖为垃圾。
+        assert_eq!(
+            decide_comment_verdict(false, true, true, false, 0, 0, true),
+            CommentVerdict::Spam
+        );
+    }
+
+    #[test]
+    fn count_comment_links_counts_anchor_href_tags() {
+        let html = r#"see <a href="https://a.test">a</a> and <a href="https://b.test">b</a> plus <a name="x">no href</a>"#;
+        assert_eq!(count_comment_links(html), 2);
+        assert_eq!(count_comment_links("plain text without anchors"), 0);
+    }
+
+    #[test]
+    fn disallowed_key_match_covers_all_fields_case_insensitive() {
+        assert!(disallowed_key_hit(
+            "Viagra",
+            "Bob",
+            "bob@example.test",
+            "",
+            "buy viagra now",
+            "",
+            ""
+        ));
+        assert!(disallowed_key_hit(
+            "casino",
+            "Bob",
+            "",
+            "",
+            "safe",
+            "203.0.113.7",
+            "casino-bot/1.0"
+        ));
+        assert!(!disallowed_key_hit(
+            "spam",
+            "Alice",
+            "a@example.test",
+            "",
+            "fine",
+            "",
+            ""
+        ));
     }
 
     #[test]

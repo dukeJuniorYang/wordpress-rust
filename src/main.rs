@@ -17,7 +17,8 @@ use config::{AppConfig, DatabaseBackend};
 use models::{
     AttachmentRecord, AttachmentSummary, Author, Capability, CommentSummary, CommentWriteRequest,
     PostDetail, PostListItem, PostRow, PostWriteRequest, SettingsWriteRequest, SiteOptions,
-    TermSummary, TermWriteRequest, decide_comment_approved, moderation_key_hit,
+    TermSummary, TermWriteRequest, count_comment_links, decide_comment_verdict, disallowed_key_hit,
+    moderation_key_hit,
 };
 use repo::{MysqlRepo, Repo, SqliteRepo};
 use std::collections::HashMap;
@@ -1146,16 +1147,29 @@ async fn comment_submit(
         request.email.as_deref().unwrap_or_default(),
         request.url.as_deref().unwrap_or_default(),
     );
-    let approved = decide_comment_approved(
+    let hits_disallowed = disallowed_key_hit(
+        &options.disallowed_keys,
+        &request.author,
+        request.email.as_deref().unwrap_or_default(),
+        request.url.as_deref().unwrap_or_default(),
+        &request.content,
+        request.comment_ip.as_deref().unwrap_or_default(),
+        request.agent.as_deref().unwrap_or_default(),
+    );
+    let link_count = count_comment_links(&request.content);
+    let verdict = decide_comment_verdict(
         options.comment_moderation,
         options.comment_previously_approved,
         history,
         hits_key,
+        options.comment_max_links,
+        link_count,
+        hits_disallowed,
     );
 
-    match state.repo.create_comment(&request, approved).await {
+    match state.repo.create_comment(&request, verdict).await {
         Ok(_) => {
-            let target = if approved {
+            let target = if verdict.counts_as_approved() {
                 format!("/posts/{}", slug)
             } else {
                 format!("/posts/{}?comment=awaiting", slug)
@@ -1856,6 +1870,8 @@ fn render_settings_page(options: &SiteOptions) -> String {
     <label>评论先入待审<input type="checkbox" name="comment_moderation" value="1" {moderation_checked}></label>
     <label>曾批准作者豁免<input type="checkbox" name="comment_previously_approved" value="1" {previously_checked}></label>
     <label>审核黑名单关键词（换行 / 空白分隔）<textarea name="moderation_keys" rows="3">{moderation_keys}</textarea></label>
+    <label>单条评论最多外链数（0 不限制）<input name="comment_max_links" type="number" min="0" value="{max_links}"></label>
+    <label>不允许评论关键词（换行 / 空白分隔，命中标记为垃圾）<textarea name="disallowed_keys" rows="3">{disallowed_keys}</textarea></label>
   </section>
   <section><h2>隐私</h2>
     <label>隐私政策页页面 ID<input name="page_for_privacy_policy" type="number" min="0" value="{privacy_page}"></label>
@@ -1914,6 +1930,8 @@ fn render_settings_page(options: &SiteOptions) -> String {
             ""
         },
         moderation_keys = html_escape(&options.moderation_keys),
+        max_links = options.comment_max_links,
+        disallowed_keys = html_escape(&options.disallowed_keys),
         privacy_page = options.page_for_privacy_policy,
         posts_per_page = options.posts_per_page,
         show_posts = selected(options.show_on_front == "posts"),

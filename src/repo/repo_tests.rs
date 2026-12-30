@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::AppConfig;
-use crate::models::{AdminUserUpdate, NewAdminUser};
+use crate::models::{AdminUserUpdate, CommentVerdict, NewAdminUser};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEST_DB_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -58,6 +58,8 @@ async fn site_options_returns_wp_defaults_when_missing_values() {
     assert!(!options.comment_moderation);
     assert!(options.comment_previously_approved);
     assert!(options.moderation_keys.is_empty());
+    assert_eq!(options.comment_max_links, 0);
+    assert!(options.disallowed_keys.is_empty());
 }
 
 #[tokio::test]
@@ -212,7 +214,7 @@ async fn created_comment_appears_in_approved_list_and_updates_count() {
                 agent: None,
                 user_id: 0,
             },
-            true,
+            CommentVerdict::Approved,
         )
         .await
         .expect("评论新建失败");
@@ -291,7 +293,7 @@ async fn pending_comment_does_not_increment_count_and_history_reflects_approval(
                 agent: None,
                 user_id: 0,
             },
-            false,
+            CommentVerdict::Pending,
         )
         .await
         .expect("待审评论新建失败");
@@ -333,6 +335,58 @@ async fn pending_comment_does_not_increment_count_and_history_reflects_approval(
 }
 
 #[tokio::test]
+async fn spam_comment_is_persisted_and_not_counted_as_public() {
+    let repo = sqlite_repo().await;
+    let post = repo
+        .get_post_by_slug("hello-wordpress-rust")
+        .await
+        .expect("文章详情查询失败")
+        .expect("首篇文章应存在");
+    let baseline_count = post.comment_count;
+
+    let spam_id = repo
+        .create_comment(
+            &CommentWriteRequest {
+                post_id: post.id,
+                author: "垃圾访客".into(),
+                content: "viagra casino 广告".into(),
+                email: None,
+                url: None,
+                comment_ip: None,
+                agent: None,
+                user_id: 0,
+            },
+            CommentVerdict::Spam,
+        )
+        .await
+        .expect("垃圾评论落库失败");
+
+    let after = repo
+        .get_post_by_id(post.id)
+        .await
+        .expect("文章回读失败")
+        .expect("文章应存在");
+    assert_eq!(
+        after.comment_count, baseline_count,
+        "垃圾评论不应增加 comment_count"
+    );
+
+    let spam = repo
+        .comment_admin_by_id(spam_id)
+        .await
+        .expect("评论回读失败")
+        .expect("垃圾评论应存在");
+    assert_eq!(spam.approved, "spam");
+
+    // 前台公开评论列表不包含垃圾评论。
+    let public = repo
+        .comments_for_post(post.id, "asc", 50, 0)
+        .await
+        .expect("公开评论读取失败");
+    assert!(public.iter().all(|c| c.id != spam_id));
+}
+
+#[tokio::test]
 async fn comment_history_registered_user_matches_by_user_id() {
     let repo = sqlite_repo().await;
     let post = repo
@@ -363,7 +417,7 @@ async fn comment_history_registered_user_matches_by_user_id() {
             agent: None,
             user_id: uid,
         },
-        true,
+        CommentVerdict::Approved,
     )
     .await
     .expect("成员评论落库失败");
@@ -412,7 +466,7 @@ async fn comment_history_guest_matches_author_and_email_pair() {
             agent: None,
             user_id: 0,
         },
-        true,
+        CommentVerdict::Approved,
     )
     .await
     .expect("访客评论落库失败");
@@ -456,7 +510,7 @@ async fn comment_history_empty_email_falls_back_to_author() {
             agent: None,
             user_id: 0,
         },
-        true,
+        CommentVerdict::Approved,
     )
     .await
     .expect("评论落库失败");
@@ -677,7 +731,7 @@ async fn update_comment_writes_back_author_and_content() {
                 agent: None,
                 user_id: 0,
             },
-            true,
+            CommentVerdict::Approved,
         )
         .await
         .expect("评论新建失败");
@@ -718,7 +772,7 @@ async fn created_comment_persists_email_url_ip_agent_and_keeps_public_view_desen
                 agent: Some("rust-test-agent/1.0".to_string()),
                 user_id: 0,
             },
-            true,
+            CommentVerdict::Approved,
         )
         .await
         .expect("评论新建失败");
@@ -1049,7 +1103,7 @@ async fn attachment_delete_removes_record_and_meta_and_404s_missing() {
             agent: None,
             user_id: 0,
         },
-        true,
+        CommentVerdict::Approved,
     )
     .await
     .expect("新建附件评论失败");
@@ -1784,6 +1838,8 @@ async fn settings_save_and_read_back_persists_minimal_config() {
         comment_moderation: true,
         comment_previously_approved: false,
         moderation_keys: "spam, casino".to_string(),
+        comment_max_links: 2,
+        disallowed_keys: "viagra, casino".to_string(),
         admin_email: "admin@example.test".to_string(),
         default_category: 2,
         page_for_privacy_policy: 3,
@@ -1813,6 +1869,8 @@ async fn settings_save_and_read_back_persists_minimal_config() {
     assert!(updated.comment_moderation);
     assert!(!updated.comment_previously_approved);
     assert_eq!(updated.moderation_keys, "spam, casino");
+    assert_eq!(updated.comment_max_links, 2);
+    assert_eq!(updated.disallowed_keys, "viagra, casino");
     assert_eq!(updated.admin_email, "admin@example.test");
     assert_eq!(updated.default_category, 2);
     assert_eq!(updated.page_for_privacy_policy, 3);
@@ -2230,6 +2288,8 @@ impl SettingsWriteTestExt for SiteOptions {
             comment_moderation: self.comment_moderation,
             comment_previously_approved: self.comment_previously_approved,
             moderation_keys: self.moderation_keys,
+            comment_max_links: self.comment_max_links,
+            disallowed_keys: self.disallowed_keys,
             admin_email: self.admin_email,
             default_category: self.default_category,
             page_for_privacy_policy: self.page_for_privacy_policy,
