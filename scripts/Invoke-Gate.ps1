@@ -28,6 +28,12 @@
 .PARAMETER BaseUrl
   回归脚本目标站点地址（透传给子脚本环境变量 WP_BASE_URL）；留空沿用各脚本默认值。
 
+.PARAMETER DbHost
+  数据库主机（DB_HOST）；留空沿用默认 127.0.0.1。
+
+.PARAMETER DbPort
+  数据库端口（DB_PORT）；留空沿用默认 3306。
+
 .PARAMETER DbName
   数据库名（DB_NAME）；留空沿用默认。
 
@@ -37,6 +43,9 @@
 .PARAMETER DbPassword
   业务数据库密码（DB_PASSWORD）；留空沿用默认。
 
+.PARAMETER DbRootUser
+  root 数据库账号（DB_ROOT_USER，业务账号缺失时回退）；留空沿用默认 root。
+
 .PARAMETER DbRootPassword
   root 数据库密码（DB_ROOT_PASSWORD，仅部分脚本使用）；留空沿用默认。
 
@@ -45,6 +54,18 @@
 
 .PARAMETER UploadDir
   回归上传目录（WP_UPLOAD_DIR，仅媒体脚本使用）；留空沿用默认。
+
+.PARAMETER TestLogin
+  回归临时写入的管理员登录名（WP_TEST_LOGIN）；留空沿用各脚本默认值。
+
+.PARAMETER TestPassword
+  回归临时写入的管理员口令（WP_TEST_PASSWORD）；留空沿用各脚本默认值。
+
+.PARAMETER TestBcryptHash
+  管理员口令对应的 WordPress bcrypt 哈希（WP_TEST_BCRYPT_HASH）；留空沿用默认值。
+
+.PARAMETER PlaceholderHash
+  基线占位哈希（WP_PLACEHOLDER_HASH），脚本结束回退；留空沿用默认值。
 
 .EXAMPLE
   pwsh -File scripts/Invoke-Gate.ps1
@@ -59,12 +80,19 @@ param(
     [switch]$SkipTest,
     [switch]$Regression,
     [string]$BaseUrl = "",
+    [string]$DbHost = "",
+    [string]$DbPort = "",
     [string]$DbName = "",
     [string]$DbUser = "",
     [string]$DbPassword = "",
+    [string]$DbRootUser = "",
     [string]$DbRootPassword = "",
     [string]$TablePrefix = "",
-    [string]$UploadDir = ""
+    [string]$UploadDir = "",
+    [string]$TestLogin = "",
+    [string]$TestPassword = "",
+    [string]$TestBcryptHash = "",
+    [string]$PlaceholderHash = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -103,13 +131,20 @@ if ($Regression) {
     # 把非空连接参数注入当前进程环境变量；子脚本 dot-source RegressionCommon.ps1
     # 后按 env 覆盖脚本默认值（env 优先级：命令行显式参数 > env > 脚本默认值）。
     $envOverrides = [ordered]@{
-        WP_BASE_URL        = $BaseUrl
-        DB_NAME            = $DbName
-        DB_USER            = $DbUser
-        DB_PASSWORD        = $DbPassword
-        DB_ROOT_PASSWORD   = $DbRootPassword
-        WP_TABLE_PREFIX    = $TablePrefix
-        WP_UPLOAD_DIR      = $UploadDir
+        WP_BASE_URL          = $BaseUrl
+        DB_HOST              = $DbHost
+        DB_PORT              = $DbPort
+        DB_NAME              = $DbName
+        DB_USER              = $DbUser
+        DB_PASSWORD          = $DbPassword
+        DB_ROOT_USER         = $DbRootUser
+        DB_ROOT_PASSWORD     = $DbRootPassword
+        WP_TABLE_PREFIX      = $TablePrefix
+        WP_UPLOAD_DIR        = $UploadDir
+        WP_TEST_LOGIN        = $TestLogin
+        WP_TEST_PASSWORD     = $TestPassword
+        WP_TEST_BCRYPT_HASH  = $TestBcryptHash
+        WP_PLACEHOLDER_HASH  = $PlaceholderHash
     }
     foreach ($entry in $envOverrides.GetEnumerator()) {
         if (-not [string]::IsNullOrWhiteSpace($entry.Value)) {

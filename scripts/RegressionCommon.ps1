@@ -25,6 +25,9 @@
     WP_TEST_PASSWORD     -> TestPassword
     WP_TEST_BCRYPT_HASH  -> TestBcryptHash
     WP_PLACEHOLDER_HASH  -> PlaceholderHash
+
+  另有 db_query 二进制直连连接键（不经脚本 param，由 env 直接继承给子进程）：
+    DB_HOST（默认 127.0.0.1）、DB_PORT（默认 3306）、DB_ROOT_USER（默认 root）。
 #>
 
 $RegressionEnvMap = [ordered]@{
