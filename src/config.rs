@@ -10,6 +10,11 @@ pub enum DatabaseBackend {
     MariaDb,
 }
 
+/// MySQL/MariaDB 连接池缺省上限：单实例、连接仅在短查询期间持有，缺省 10 留足 DB 连接余量。
+const DEFAULT_POOL_MAX_CONNECTIONS: u32 = 10;
+/// 从连接池获取连接的缺省超时（秒）：短于 sqlx 30s 默认，排队时快速失败而非挂起请求。
+const DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS: u64 = 5;
+
 impl DatabaseBackend {
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -40,6 +45,10 @@ pub struct AppConfig {
     pub upload_dir: PathBuf,
     /// 日志 / 崩溃记录落盘目录，默认相对当前工作目录的 `logs/`。
     pub log_dir: PathBuf,
+    /// MySQL/MariaDB 连接池最大连接数，缺省 [`DEFAULT_POOL_MAX_CONNECTIONS`]；`DB_POOL_MAX_CONN` 可覆盖。
+    pub db_pool_max_connections: u32,
+    /// 从连接池获取连接的超时（秒），缺省 [`DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS`]；`DB_POOL_ACQUIRE_TIMEOUT` 可覆盖。
+    pub db_pool_acquire_timeout_secs: u64,
 }
 
 impl AppConfig {
@@ -80,6 +89,17 @@ impl AppConfig {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("logs"));
 
+        let db_pool_max_connections = env::var("DB_POOL_MAX_CONN")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(DEFAULT_POOL_MAX_CONNECTIONS);
+        let db_pool_acquire_timeout_secs = env::var("DB_POOL_ACQUIRE_TIMEOUT")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS);
+
         let backend = resolve_backend(
             database_url.as_deref(),
             db_host.as_deref(),
@@ -99,6 +119,8 @@ impl AppConfig {
             bind_addr,
             upload_dir,
             log_dir,
+            db_pool_max_connections,
+            db_pool_acquire_timeout_secs,
         })
     }
 
@@ -188,6 +210,8 @@ mod tests {
             bind_addr: "127.0.0.1:8080".to_string(),
             upload_dir: PathBuf::from("uploads"),
             log_dir: PathBuf::from("logs"),
+            db_pool_max_connections: DEFAULT_POOL_MAX_CONNECTIONS,
+            db_pool_acquire_timeout_secs: DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS,
         };
 
         assert_eq!(config.table("posts"), "wp_posts");
@@ -224,6 +248,8 @@ mod tests {
             bind_addr: "127.0.0.1:8080".to_string(),
             upload_dir: PathBuf::from("uploads"),
             log_dir: PathBuf::from("logs"),
+            db_pool_max_connections: DEFAULT_POOL_MAX_CONNECTIONS,
+            db_pool_acquire_timeout_secs: DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS,
         };
         assert_eq!(
             config.mysql_url(),
@@ -241,6 +267,8 @@ mod tests {
             bind_addr: "127.0.0.1:8080".to_string(),
             upload_dir: PathBuf::from("uploads"),
             log_dir: PathBuf::from("logs"),
+            db_pool_max_connections: DEFAULT_POOL_MAX_CONNECTIONS,
+            db_pool_acquire_timeout_secs: DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS,
         };
         assert_eq!(
             sharded.mysql_url(),
