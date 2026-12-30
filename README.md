@@ -4,6 +4,13 @@
 
 > 本项目只复刻最小样本范围的信息结构与行为，不移植 WP 主题样式、不接入第三方插件。
 
+## 仓库镜像
+
+双端公开，代码与文档保持一致（以 GitHub 为准，Gitee 为镜像）：
+
+- GitHub：https://github.com/dukeJuniorYang/wordpress-rust
+- Gitee：https://gitee.com/futbyte/wordpress-rust
+
 ## 技术栈
 
 - 语言：Rust（edition 2024）
