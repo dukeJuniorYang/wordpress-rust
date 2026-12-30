@@ -31,6 +31,8 @@ param(
     [string]$PlaceholderHash = "PLACEHOLDER_NOT_A_REAL_HASH"
 )
 
+. (Join-Path $PSScriptRoot "RegressionCommon.ps1")
+Resolve-RegressionConfig
 $ErrorActionPreference = "Stop"
 $failures = New-Object System.Collections.Generic.List[string]
 $sessionCookie = $null

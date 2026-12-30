@@ -43,6 +43,8 @@ param(
     [string]$MarkerSlugB = "acceptance-sticky-post-b"
 )
 
+. (Join-Path $PSScriptRoot "RegressionCommon.ps1")
+Resolve-RegressionConfig
 $ErrorActionPreference = "Stop"
 $failures = New-Object System.Collections.Generic.List[string]
 $postIdA = 0

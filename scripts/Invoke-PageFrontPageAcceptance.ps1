@@ -29,6 +29,8 @@ param(
     [int64]$ExistingPageId = 5
 )
 
+. (Join-Path $PSScriptRoot "RegressionCommon.ps1")
+Resolve-RegressionConfig
 $ErrorActionPreference = "Stop"
 $failures = New-Object System.Collections.Generic.List[string]
 $tempPageId = 0

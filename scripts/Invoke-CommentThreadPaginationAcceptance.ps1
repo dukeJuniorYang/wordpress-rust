@@ -33,6 +33,8 @@ param(
     [string]$PostSlug = "hello-wordpress-rust"
 )
 
+. (Join-Path $PSScriptRoot "RegressionCommon.ps1")
+Resolve-RegressionConfig
 $ErrorActionPreference = "Stop"
 $failures = New-Object System.Collections.Generic.List[string]
 $sessionCookie = $null

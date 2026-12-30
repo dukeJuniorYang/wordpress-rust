@@ -25,9 +25,34 @@
 .PARAMETER Regression
   追加执行 scripts/ 下全部真实库回归脚本。
 
+.PARAMETER BaseUrl
+  回归脚本目标站点地址（透传给子脚本环境变量 WP_BASE_URL）；留空沿用各脚本默认值。
+
+.PARAMETER Container
+  数据库容器名（WP_CONTAINER）；留空沿用默认。
+
+.PARAMETER DbName
+  数据库名（DB_NAME）；留空沿用默认。
+
+.PARAMETER DbUser
+  业务数据库账号（DB_USER）；留空沿用默认。
+
+.PARAMETER DbPassword
+  业务数据库密码（DB_PASSWORD）；留空沿用默认。
+
+.PARAMETER DbRootPassword
+  root 数据库密码（DB_ROOT_PASSWORD，仅部分脚本使用）；留空沿用默认。
+
+.PARAMETER TablePrefix
+  表前缀（WP_TABLE_PREFIX）；留空沿用默认。
+
+.PARAMETER UploadDir
+  回归上传目录（WP_UPLOAD_DIR，仅媒体脚本使用）；留空沿用默认。
+
 .EXAMPLE
   pwsh -File scripts/Invoke-Gate.ps1
   pwsh -File scripts/Invoke-Gate.ps1 -Regression
+  pwsh -File scripts/Invoke-Gate.ps1 -Regression -DbName ci_wp -DbUser ci -DbPassword '***'
 #>
 
 [CmdletBinding()]
@@ -35,7 +60,15 @@ param(
     [switch]$SkipFmt,
     [switch]$SkipClippy,
     [switch]$SkipTest,
-    [switch]$Regression
+    [switch]$Regression,
+    [string]$BaseUrl = "",
+    [string]$Container = "",
+    [string]$DbName = "",
+    [string]$DbUser = "",
+    [string]$DbPassword = "",
+    [string]$DbRootPassword = "",
+    [string]$TablePrefix = "",
+    [string]$UploadDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -71,6 +104,24 @@ if (-not $SkipTest) {
 }
 
 if ($Regression) {
+    # 把非空连接参数注入当前进程环境变量；子脚本 dot-source RegressionCommon.ps1
+    # 后按 env 覆盖脚本默认值（env 优先级：命令行显式参数 > env > 脚本默认值）。
+    $envOverrides = [ordered]@{
+        WP_BASE_URL        = $BaseUrl
+        WP_CONTAINER       = $Container
+        DB_NAME            = $DbName
+        DB_USER            = $DbUser
+        DB_PASSWORD        = $DbPassword
+        DB_ROOT_PASSWORD   = $DbRootPassword
+        WP_TABLE_PREFIX    = $TablePrefix
+        WP_UPLOAD_DIR      = $UploadDir
+    }
+    foreach ($entry in $envOverrides.GetEnumerator()) {
+        if (-not [string]::IsNullOrWhiteSpace($entry.Value)) {
+            [Environment]::SetEnvironmentVariable($entry.Key, $entry.Value)
+        }
+    }
+
     $scripts = Get-ChildItem -Path $PSScriptRoot -Filter "Invoke-*Acceptance.ps1" | Sort-Object Name
     Write-Host "`n==> 真实库回归脚本 $($scripts.Count) 条" -ForegroundColor Cyan
     foreach ($script in $scripts) {

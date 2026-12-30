@@ -19,6 +19,8 @@ param(
     [string]$BaseUrl = "http://127.0.0.1:8080"
 )
 
+. (Join-Path $PSScriptRoot "RegressionCommon.ps1")
+Resolve-RegressionConfig
 $ErrorActionPreference = "Stop"
 $failures = New-Object System.Collections.Generic.List[string]
 

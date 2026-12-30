@@ -31,6 +31,8 @@ param(
     [string]$MarkerContent = "回归临时评论"
 )
 
+. (Join-Path $PSScriptRoot "RegressionCommon.ps1")
+Resolve-RegressionConfig
 $ErrorActionPreference = "Stop"
 $failures = New-Object System.Collections.Generic.List[string]
 $createdCommentId = 0

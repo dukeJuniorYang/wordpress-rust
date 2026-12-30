@@ -36,6 +36,8 @@ param(
     [string]$MarkerAgent = "wp-rust-regression/1.0"
 )
 
+. (Join-Path $PSScriptRoot "RegressionCommon.ps1")
+Resolve-RegressionConfig
 $ErrorActionPreference = "Stop"
 $failures = New-Object System.Collections.Generic.List[string]
 $createdCommentId = 0

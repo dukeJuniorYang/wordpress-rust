@@ -36,6 +36,8 @@ param(
     [string]$EditedSlug = "acceptance-quick-edit-edited"
 )
 
+. (Join-Path $PSScriptRoot "RegressionCommon.ps1")
+Resolve-RegressionConfig
 $ErrorActionPreference = "Stop"
 $failures = New-Object System.Collections.Generic.List[string]
 $createdPostId = 0
