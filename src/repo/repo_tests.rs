@@ -27,6 +27,21 @@ async fn sqlite_repo() -> SqliteRepo {
 }
 
 #[tokio::test]
+async fn schema_version_is_recorded_and_migrate_is_idempotent() {
+    let repo = sqlite_repo().await;
+
+    let version = repo.schema_version().await.expect("读取 schema 版本失败");
+    assert_eq!(version, crate::migrations::CURRENT_SCHEMA_VERSION);
+
+    let realigned = repo.migrate_schema().await.expect("再次对齐迁移失败");
+    assert_eq!(realigned, crate::migrations::CURRENT_SCHEMA_VERSION);
+    assert_eq!(
+        repo.schema_version().await.expect("迁移后读取版本失败"),
+        crate::migrations::CURRENT_SCHEMA_VERSION
+    );
+}
+
+#[tokio::test]
 async fn site_options_returns_wp_defaults_when_missing_values() {
     let repo = sqlite_repo().await;
     let options = repo.site_options().await.expect("站点选项读取失败");

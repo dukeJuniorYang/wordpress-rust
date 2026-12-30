@@ -79,6 +79,14 @@ impl LoginError {
             LoginError::Invalid => StatusCode::UNAUTHORIZED,
         }
     }
+
+    /// 稳定机器可读错误标识，仅用于结构化日志与后续 API 扩展；不进入对外响应体。
+    fn code(&self) -> &'static str {
+        match self {
+            LoginError::Locked => "login_locked",
+            LoginError::Invalid => "invalid_credential",
+        }
+    }
 }
 
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -318,7 +326,7 @@ pub async fn admin_login_submit(
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     if let Err(err) = state.auth.check_throttle() {
-        warn!(error = ?err, "admin login rejected: throttled");
+        warn!(code = err.code(), error = ?err, "admin login rejected: throttled");
         return (
             err.status_code(),
             Html(render_login_page(Some(err.message()))),
@@ -355,7 +363,10 @@ pub async fn admin_login_submit(
 
     let Some(mut credential) = credential.filter(|_| matched) else {
         state.auth.record_failure();
-        warn!("admin login rejected: invalid credential");
+        warn!(
+            code = LoginError::Invalid.code(),
+            "admin login rejected: invalid credential"
+        );
         return (
             LoginError::Invalid.status_code(),
             Html(render_login_page(Some(LoginError::Invalid.message()))),
@@ -516,5 +527,7 @@ mod tests {
         assert_eq!(LoginError::Locked.message(), "登录失败次数过多，请稍后再试");
         assert_eq!(LoginError::Invalid.status_code(), StatusCode::UNAUTHORIZED);
         assert_eq!(LoginError::Invalid.message(), "登录名或密码错误");
+        assert_eq!(LoginError::Locked.code(), "login_locked");
+        assert_eq!(LoginError::Invalid.code(), "invalid_credential");
     }
 }

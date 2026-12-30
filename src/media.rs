@@ -48,6 +48,7 @@ struct StoredMedia {
 
 struct UploadFailure {
     status: StatusCode,
+    code: &'static str,
     message: String,
 }
 
@@ -55,6 +56,7 @@ impl UploadFailure {
     fn bad_request(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
+            code: "upload_bad_request",
             message: message.into(),
         }
     }
@@ -62,8 +64,14 @@ impl UploadFailure {
     fn internal(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "upload_internal",
             message: message.into(),
         }
+    }
+
+    /// 稳定机器可读错误标识，仅用于结构化日志与后续 API 扩展；不进入对外响应体。
+    fn code(&self) -> &'static str {
+        self.code
     }
 }
 
@@ -1057,11 +1065,16 @@ pub async fn api_admin_media_upload(
             Json(serde_json::json!({ "id": id, "item": item })),
         )
             .into_response(),
-        Err(failure) => (
-            failure.status,
-            Json(serde_json::json!({ "error": failure.message })),
-        )
-            .into_response(),
+        Err(failure) => {
+            if failure.status == StatusCode::INTERNAL_SERVER_ERROR {
+                error!(code = failure.code(), "媒体记录保存失败");
+            }
+            (
+                failure.status,
+                Json(serde_json::json!({ "error": failure.message })),
+            )
+                .into_response()
+        }
     }
 }
 

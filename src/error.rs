@@ -6,7 +6,7 @@
 //! - 鉴权域 `LoginError`（`auth.rs`）：锁定 429、凭据无效 401，轻量枚举无嵌套根因。
 //! - 媒体域 `UploadFailure`（`media.rs`）：上传前置校验 400、内部保存失败 500，保留独立结构。
 //!
-//! 本期不暴露机器可读错误码字段；如需扩展，先在各域枚举内补状态族，再调整 handler 映射。
+//! 各域枚举附稳定 `code` 标识（仅日志/内部区分用）；对外响应体仍沿用既有通用文案，不暴露错误码字段。
 
 use axum::http::StatusCode;
 use thiserror::Error;
@@ -37,6 +37,17 @@ impl RepoError {
             RepoError::InvalidInput(_) => StatusCode::BAD_REQUEST,
             RepoError::NotFound(_) => StatusCode::NOT_FOUND,
             RepoError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    /// 稳定机器可读错误标识，仅用于结构化日志与后续 API 扩展；不进入对外响应体。
+    ///
+    /// 标识与状态族一一对应：`invalid_input` → 400，`not_found` → 404，`internal` → 500。
+    pub fn code(&self) -> &'static str {
+        match self {
+            RepoError::InvalidInput(_) => "invalid_input",
+            RepoError::NotFound(_) => "not_found",
+            RepoError::Internal(_) => "internal",
         }
     }
 }
@@ -76,6 +87,22 @@ mod tests {
         assert_eq!(invalid.status_code(), StatusCode::BAD_REQUEST);
         assert_eq!(not_found.status_code(), StatusCode::NOT_FOUND);
         assert_eq!(internal.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn code_matches_status_family() {
+        assert_eq!(
+            RepoError::InvalidInput("参数非法".to_string()).code(),
+            "invalid_input"
+        );
+        assert_eq!(
+            RepoError::NotFound("未找到记录".to_string()).code(),
+            "not_found"
+        );
+        assert_eq!(
+            RepoError::Internal(anyhow::anyhow!("boom")).code(),
+            "internal"
+        );
     }
 
     #[test]

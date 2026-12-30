@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use crate::config::AppConfig;
 use crate::error::{RepoError, RepoResult};
+use crate::migrations::{self, CURRENT_SCHEMA_VERSION};
 use crate::models::{
     AdminCredential, AdminUserUpdate, AdminUserView, AttachmentRecord, AttachmentSummary,
     AttachmentUpdateRequest, AttachmentWriteRequest, Author, CommentRow, CommentSummary,
@@ -450,6 +451,10 @@ pub trait Repo: Send + Sync {
     ) -> RepoResult<()>;
     /// 删除附件记录及其 postmeta；不存在返回 NotFound。不级联清理物理文件与文章封面引用。
     async fn delete_attachment(&self, attachment_id: i64) -> RepoResult<()>;
+    /// 当前库记录的 schema 版本；版本表不存在或无记录时返回 0。
+    async fn schema_version(&self) -> RepoResult<i64>;
+    /// 启动期对齐：确保版本表存在，按注册计划向前迁移并回写当前 schema 版本，返回对齐后的版本号。
+    async fn migrate_schema(&self) -> RepoResult<i64>;
 }
 
 #[allow(dead_code)]
@@ -464,6 +469,7 @@ pub struct MysqlRepo {
     comments: String,
     postmeta: String,
     usermeta: String,
+    schema_version: String,
 }
 
 #[allow(dead_code)]
@@ -475,7 +481,7 @@ impl MysqlRepo {
             )
         })?;
         let pool = MySqlPool::connect(&url).await?;
-        Ok(Self {
+        let repo = Self {
             pool,
             options: config.table("options"),
             users: config.table("users"),
@@ -486,7 +492,10 @@ impl MysqlRepo {
             comments: config.table("comments"),
             postmeta: config.table("postmeta"),
             usermeta: config.table("usermeta"),
-        })
+            schema_version: migrations::version_table(&config.table_prefix),
+        };
+        repo.migrate_schema().await?;
+        Ok(repo)
     }
 
     async fn recompute_term_counts(&self) -> anyhow::Result<()> {
@@ -520,6 +529,7 @@ pub struct SqliteRepo {
     comments: String,
     postmeta: String,
     usermeta: String,
+    schema_version: String,
 }
 
 impl SqliteRepo {
@@ -545,9 +555,11 @@ impl SqliteRepo {
             comments: config.table("comments"),
             postmeta: config.table("postmeta"),
             usermeta: config.table("usermeta"),
+            schema_version: migrations::version_table(&config.table_prefix),
         };
         repo.init_schema().await?;
         repo.seed_from_json().await?;
+        repo.migrate_schema().await?;
         Ok(repo)
     }
 
@@ -907,6 +919,38 @@ impl SqliteRepo {
 
 #[async_trait]
 impl Repo for MysqlRepo {
+    async fn schema_version(&self) -> RepoResult<i64> {
+        let row = sqlx::query(&format!(
+            "SELECT COALESCE(MAX(version), 0) AS version FROM {table}",
+            table = self.schema_version,
+        ))
+        .fetch_one(&self.pool)
+        .await?;
+        let version: i64 = row.try_get("version")?;
+        Ok(version)
+    }
+
+    async fn migrate_schema(&self) -> RepoResult<i64> {
+        sqlx::query(&migrations::mysql_create_version_table_sql(
+            &self.schema_version,
+        ))
+        .execute(&self.pool)
+        .await?;
+        let current = self.schema_version().await?;
+        // 前向迁移占位：当前注册计划为空；后续版本 DDL 按后端在此循环内追加。
+        for _ in migrations::pending_versions(current, CURRENT_SCHEMA_VERSION) {}
+        if current < CURRENT_SCHEMA_VERSION {
+            sqlx::query(&format!(
+                "INSERT INTO {table} (version) VALUES (?)",
+                table = self.schema_version,
+            ))
+            .bind(CURRENT_SCHEMA_VERSION)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(CURRENT_SCHEMA_VERSION)
+    }
+
     async fn site_options(&self) -> RepoResult<SiteOptions> {
         let rows = sqlx::query(&format!(
             "SELECT option_name, option_value FROM {options}",
@@ -2813,6 +2857,38 @@ impl Repo for MysqlRepo {
 
 #[async_trait]
 impl Repo for SqliteRepo {
+    async fn schema_version(&self) -> RepoResult<i64> {
+        let row = sqlx::query(&format!(
+            "SELECT COALESCE(MAX(version), 0) AS version FROM {table}",
+            table = self.schema_version,
+        ))
+        .fetch_one(&self.pool)
+        .await?;
+        let version: i64 = row.try_get("version")?;
+        Ok(version)
+    }
+
+    async fn migrate_schema(&self) -> RepoResult<i64> {
+        sqlx::query(&migrations::sqlite_create_version_table_sql(
+            &self.schema_version,
+        ))
+        .execute(&self.pool)
+        .await?;
+        let current = self.schema_version().await?;
+        // 前向迁移占位：当前注册计划为空；后续版本 DDL 按后端在此循环内追加。
+        for _ in migrations::pending_versions(current, CURRENT_SCHEMA_VERSION) {}
+        if current < CURRENT_SCHEMA_VERSION {
+            sqlx::query(&format!(
+                "INSERT INTO {table} (version) VALUES (?)",
+                table = self.schema_version,
+            ))
+            .bind(CURRENT_SCHEMA_VERSION)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(CURRENT_SCHEMA_VERSION)
+    }
+
     async fn site_options(&self) -> RepoResult<SiteOptions> {
         let rows = sqlx::query(&format!(
             "SELECT option_name, option_value FROM {options}",
