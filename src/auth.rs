@@ -239,12 +239,29 @@ pub async fn require_admin(State(state): State<AppState>, req: Request, next: Ne
     require_gated(State(state), Capability::AccessAdmin, req, next).await
 }
 
-/// 按细分能力放行的后台保护中间件：会话有效且持有指定能力才继续，否则沿用未登录口径。
+/// 按细分能力放行的后台保护中间件：会话有效且持有指定能力才继续。
 ///
-/// 由路由组闭包捕获 `required` 后调用；能力不足不细分 403，统一返回 401 JSON（API）
-/// 或跳转登录页（页面），口径见 Q8。
+/// 由路由组闭包捕获 `required` 后调用；未登录返回 401 JSON（API）或跳转登录页（页面），
+/// 已登录但能力不足返回 403 JSON（API）或 403 提示页（页面），口径见 Q8 / #9。
 pub async fn gate(state: AppState, required: Capability, req: Request, next: Next) -> Response {
     require_gated(State(state), required, req, next).await
+}
+
+/// 鉴权判定结果：放行 / 未登录 / 已登录但能力不足。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuardVerdict {
+    Allow,
+    Unauthenticated,
+    Forbidden,
+}
+
+/// 纯判定：按会话用户与所需能力分流，便于单测覆盖三分支。
+fn guard_verdict(user: Option<&AdminUser>, required: Capability) -> GuardVerdict {
+    match user {
+        None => GuardVerdict::Unauthenticated,
+        Some(user) if user.capabilities.has(required) => GuardVerdict::Allow,
+        Some(_) => GuardVerdict::Forbidden,
+    }
 }
 
 async fn require_gated(
@@ -254,20 +271,21 @@ async fn require_gated(
     next: Next,
 ) -> Response {
     let token = bearer_token(req.headers());
-    let Some(user) = token.as_deref().and_then(|token| state.auth.current(token)) else {
-        return unauthorized_response(&req);
-    };
+    let user = token.as_deref().and_then(|token| state.auth.current(token));
 
-    if !user.capabilities.has(required) {
-        return unauthorized_response(&req);
+    match guard_verdict(user.as_ref(), required) {
+        GuardVerdict::Allow => {
+            let mut req = req;
+            req.extensions_mut()
+                .insert(user.expect("放行分支必然存在会话用户"));
+            next.run(req).await
+        }
+        GuardVerdict::Unauthenticated => unauthorized_response(&req),
+        GuardVerdict::Forbidden => forbidden_response(&req),
     }
-
-    let mut req = req;
-    req.extensions_mut().insert(user);
-    next.run(req).await
 }
 
-/// 未登录 / 能力不足的统一响应口径：后台 API 返回 401 JSON，其余页面跳登录页。
+/// 未登录响应口径：后台 API 返回 401 JSON，其余页面跳登录页。
 fn unauthorized_response(req: &Request) -> Response {
     if req.uri().path().starts_with("/admin/api/") {
         return (
@@ -277,6 +295,30 @@ fn unauthorized_response(req: &Request) -> Response {
             .into_response();
     }
     Redirect::to("/admin/login").into_response()
+}
+
+/// 已登录但能力不足响应口径：后台 API 返回 403 JSON，其余页面返回 403 提示页（不跳登录）。
+fn forbidden_response(req: &Request) -> Response {
+    if req.uri().path().starts_with("/admin/api/") {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(json!({ "error": "无操作权限" })),
+        )
+            .into_response();
+    }
+    (StatusCode::FORBIDDEN, Html(render_forbidden_page())).into_response()
+}
+
+fn render_forbidden_page() -> &'static str {
+    r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>无权限</title>
+<style>body{max-width:360px;margin:64px auto;padding:0 16px;font-family:system-ui,sans-serif}.box{text-align:center}a{color:#06c}</style>
+<body>
+<div class="box">
+<h1>403 无权限</h1>
+<p>当前账号没有访问该后台页面的权限。</p>
+<p><a href="/admin/posts">返回后台首页</a> · <a href="/">返回前台</a></p>
+</div>
+</body></html>"#
 }
 
 pub fn admin_public_routes() -> Router<AppState> {
@@ -516,6 +558,29 @@ mod tests {
         let b = new_token();
         assert_ne!(a, b);
         assert_eq!(a.len(), 32);
+    }
+
+    #[test]
+    fn guard_verdict_splits_anonymous_forbidden_allow() {
+        let admin = user();
+        let guest = AdminUser {
+            id: 2,
+            user_login: "guest".to_string(),
+            display_name: "访客".to_string(),
+            capabilities: Capabilities::empty(),
+        };
+        assert_eq!(
+            guard_verdict(None, Capability::ManageSettings),
+            GuardVerdict::Unauthenticated
+        );
+        assert_eq!(
+            guard_verdict(Some(&admin), Capability::ManageSettings),
+            GuardVerdict::Allow
+        );
+        assert_eq!(
+            guard_verdict(Some(&guest), Capability::ManageSettings),
+            GuardVerdict::Forbidden
+        );
     }
 
     #[test]

@@ -3,8 +3,8 @@
   真实 MySQL 库上的角色能力分组放行回归脚本（可复跑、自清理）。
 
 .DESCRIPTION
-  覆盖 T-08-3 / Q8：后台路由按细分能力放行，越权沿用未登录口径（页面 303 跳登录，
-  API 401 JSON），不细分 403。
+  覆盖 T-08-3 / Q8：后台路由按细分能力放行；未登录 401 / 303 跳登录，已登录能力不足
+  返回 403（API JSON / 页面 403 提示页）。
     1. 预置 author 角色夹具用户（AccessAdmin + ManagePosts + ManageMedia），登录后：
        - 允许访问：后台首页、文章页/API、媒体页/API；
        - 拒绝访问：分类标签页/API、设置页/API、评论页/API；
@@ -83,7 +83,7 @@ function Invoke-Login([string]$login, [string]$password) {
     }
 }
 
-# 页面越权：303 跳登录页；API 越权：401。
+# 已登录能力不足：API 403 JSON，页面 403 提示页（不跳登录）。
 function Assert-Denied([string]$path, [string]$cookie) {
     try {
         Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl$path" -Headers @{ Cookie = $cookie } `
@@ -92,12 +92,9 @@ function Assert-Denied([string]$path, [string]$cookie) {
     } catch {
         $code = [int]$_.Exception.Response.StatusCode
         if ($path.StartsWith("/admin/api/")) {
-            Assert-True ($code -eq 401) "越权 API $path 返回 401（实际 $code）"
+            Assert-True ($code -eq 403) "越权 API $path 返回 403（实际 $code）"
         } else {
-            $location = Get-ResponseHeader $_.Exception.Response "Location"
-            Assert-True (
-                $code -eq 303 -and $location -eq "/admin/login"
-            ) "越权页面 $path 303 跳登录（实际 $code -> $location）"
+            Assert-True ($code -eq 403) "越权页面 $path 返回 403（实际 $code）"
         }
     }
 }
