@@ -7,7 +7,8 @@
     1. 登录拿会话 Cookie（预置可登录哈希，结束后回退占位符）；
     2. 新建发布态文章「中文标题回归」，空 slug 按标题生成，应得到百分号编码 slug；
     3. 新建发布态文章「Café Über」，重音字符应转写为 ASCII 等价 slug；
-    4. 经公开文章页 URL 访问两篇文章，均应 200 且正文包含标题；
+    4. 新建发布态文章「Привет Θύρα」，西里尔 / 希腊字符应转写为 ASCII 等价 slug；
+    5. 经公开文章页 URL 访问三篇文章，均应 200 且正文包含标题；
     5. 清理临时文章及其关系、元数据，user_pass 回退占位符，基线无残留。
 
   口径：ASCII 字母数字小写保留；分隔符/标点转连合并去首尾；重音转 ASCII；
@@ -148,10 +149,28 @@ $createdIds += [int64]$createdAccent.id
 $slugAccent = Get-SlugById ([int64]$createdAccent.id)
 Assert-True ($slugAccent -eq "cafe-uber") "重音标题转写为 ASCII slug（实际 $slugAccent）"
 
+# 6b. 西里尔 / 希腊标题：转写为 ASCII 等价 slug（Привет Θύρα → privet-thura）
+$payloadTranslit = @{
+    title         = "Привет Θύρα"
+    content       = "西里尔希腊正文回归"
+    excerpt       = ""
+    slug          = ""
+    status        = "publish"
+    post_type     = "post"
+    comment_status = "open"
+    terms         = @()
+}
+$createdTranslit = Post-Json "/admin/api/posts/new" $payloadTranslit
+Assert-True ($createdTranslit.id -gt 0) "新建西里尔/希腊文章返回 ID（id=$($createdTranslit.id)）"
+$createdIds += [int64]$createdTranslit.id
+$slugTranslit = Get-SlugById ([int64]$createdTranslit.id)
+Assert-True ($slugTranslit -eq "privet-thura") "西里尔/希腊标题转写为 ASCII slug（实际 $slugTranslit）"
+
 # 7. 公开文章页：编码 slug 与 ASCII slug 均可命中
 foreach ($entry in @(
     @{ slug = $slugCn; title = "中文标题回归"; label = "中文编码 slug" },
-    @{ slug = $slugAccent; title = "Café Über"; label = "重音 ASCII slug" }
+    @{ slug = $slugAccent; title = "Café Über"; label = "重音 ASCII slug" },
+    @{ slug = $slugTranslit; title = "Привет Θύρα"; label = "西里尔/希腊 ASCII slug" }
 )) {
     try {
         $page = Invoke-WebRequest -UseBasicParsing "$BaseUrl/posts/$($entry.slug)"
