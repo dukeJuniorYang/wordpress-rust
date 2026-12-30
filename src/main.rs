@@ -226,6 +226,7 @@ fn gated(routes: Router<AppState>, state: &AppState, required: Capability) -> Ro
 struct AdminPostQuery {
     post_type: Option<String>,
     status: Option<String>,
+    page: Option<i64>,
 }
 
 /// 封面候选网格的内嵌搜索与分页参数（复用媒体列表的关键词过滤与计数通路）。
@@ -256,6 +257,9 @@ struct CommentQuery {
 /// 后台评论列表每页条数。
 const COMMENT_PER_PAGE: i64 = 10;
 
+/// 后台文章列表每页条数。
+const POST_PER_PAGE: i64 = 10;
+
 /// 把前端状态参数归一为 repo 过滤口径：approved→已审、pending→待审、spam/trash→对应状态，其余→不过滤。
 fn comment_approved_filter(status: Option<&str>) -> Option<&str> {
     match status.map(str::trim) {
@@ -283,9 +287,28 @@ async fn api_admin_post_list(
 ) -> Response {
     let post_type = query.post_type.unwrap_or_else(|| "post".to_string());
     let status = query.status.as_deref();
-    match state.repo.list_admin_posts(&post_type, status).await {
+    let page = query.page.unwrap_or(1).max(1);
+    let offset = (page - 1) * POST_PER_PAGE;
+    let total = match state.repo.count_admin_posts(&post_type, status).await {
+        Ok(total) => total,
+        Err(err) => return repo_error_response(err),
+    };
+    match state
+        .repo
+        .list_admin_posts(&post_type, status, POST_PER_PAGE, offset)
+        .await
+    {
         Ok(posts) => {
-            Json(serde_json::json!({ "count": posts.len(), "posts": posts })).into_response()
+            let total_pages = (total + POST_PER_PAGE - 1) / POST_PER_PAGE.max(1);
+            Json(serde_json::json!({
+                "count": posts.len(),
+                "total": total,
+                "page": page,
+                "per_page": POST_PER_PAGE,
+                "total_pages": total_pages,
+                "posts": posts,
+            }))
+            .into_response()
         }
         Err(err) => repo_error_response(err),
     }
@@ -307,17 +330,20 @@ const DASHBOARD_RECENT_LIMIT: usize = 5;
 
 /// 由已取回的列表组装仪表盘聚合视图：计数取同源后台列表长度，最近动态按入参顺序截断。
 /// 纯函数，不含 SQL / HTTP，便于单测。
+#[allow(clippy::too_many_arguments)]
 fn build_dashboard_summary(
     posts: &[PostRow],
-    pages: &[PostRow],
+    _pages: &[PostRow],
     comments: &[CommentSummary],
     attachments: &[AttachmentRecord],
+    post_count: i64,
+    page_count: i64,
     comment_count: i64,
     attachment_count: i64,
 ) -> DashboardSummary {
     DashboardSummary {
-        post_count: posts.len() as i64,
-        page_count: pages.len() as i64,
+        post_count,
+        page_count,
         comment_count,
         attachment_count,
         recent_posts: posts.iter().take(DASHBOARD_RECENT_LIMIT).cloned().collect(),
@@ -335,12 +361,28 @@ fn build_dashboard_summary(
 }
 
 async fn admin_home(State(state): State<AppState>) -> Response {
-    let posts = match state.repo.list_admin_posts("post", None).await {
+    let posts = match state
+        .repo
+        .list_admin_posts("post", None, DASHBOARD_RECENT_LIMIT as i64, 0)
+        .await
+    {
         Ok(rows) => rows,
         Err(err) => return repo_error_response(err),
     };
-    let pages = match state.repo.list_admin_posts("page", None).await {
+    let pages = match state
+        .repo
+        .list_admin_posts("page", None, DASHBOARD_RECENT_LIMIT as i64, 0)
+        .await
+    {
         Ok(rows) => rows,
+        Err(err) => return repo_error_response(err),
+    };
+    let post_count = match state.repo.count_admin_posts("post", None).await {
+        Ok(total) => total,
+        Err(err) => return repo_error_response(err),
+    };
+    let page_count = match state.repo.count_admin_posts("page", None).await {
+        Ok(total) => total,
         Err(err) => return repo_error_response(err),
     };
     let comment_count = match state.repo.count_admin_comments(None).await {
@@ -372,6 +414,8 @@ async fn admin_home(State(state): State<AppState>) -> Response {
         &pages,
         &recent_comments,
         &recent_attachments,
+        post_count,
+        page_count,
         comment_count,
         attachment_count,
     );
@@ -387,22 +431,38 @@ async fn admin_post_list_page(
         .clone()
         .unwrap_or_else(|| "post".to_string());
     let status = query.status.clone();
+    let page = query.page.unwrap_or(1).max(1);
+    let offset = (page - 1) * POST_PER_PAGE;
     let sticky = match state.repo.sticky_post_ids().await {
         Ok(sticky) => sticky,
         Err(err) => return repo_error_response(err),
     };
-    match state
+    let total = match state
         .repo
-        .list_admin_posts(&post_type, status.as_deref())
+        .count_admin_posts(&post_type, status.as_deref())
         .await
     {
-        Ok(posts) => Html(render_admin_post_list(
-            &post_type,
-            status.as_deref(),
-            &posts,
-            &sticky,
-        ))
-        .into_response(),
+        Ok(total) => total,
+        Err(err) => return repo_error_response(err),
+    };
+    match state
+        .repo
+        .list_admin_posts(&post_type, status.as_deref(), POST_PER_PAGE, offset)
+        .await
+    {
+        Ok(posts) => {
+            let total_pages = (total + POST_PER_PAGE - 1) / POST_PER_PAGE.max(1);
+            Html(render_admin_post_list(
+                &post_type,
+                status.as_deref(),
+                &posts,
+                &sticky,
+                page,
+                total,
+                total_pages,
+            ))
+            .into_response()
+        }
         Err(err) => repo_error_response(err),
     }
 }
@@ -2068,6 +2128,9 @@ fn render_admin_post_list(
     status: Option<&str>,
     posts: &[PostRow],
     sticky: &[i64],
+    page: i64,
+    total: i64,
+    total_pages: i64,
 ) -> String {
     let status_label = status.unwrap_or("all");
     let mut rows = String::new();
@@ -2135,19 +2198,23 @@ fn render_admin_post_list(
     if rows.is_empty() {
         rows = "<tr><td colspan=\"5\">没有匹配记录。</td></tr>".to_string();
     }
+    let pagination = post_pagination_links("/admin/posts", page, total_pages, post_type, status);
 
     format!(
         r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>后台文章列表</title>
 <style>body{{max-width:900px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #eee;padding:10px;text-align:left}}.actions{{margin-bottom:16px}}</style>
 <body>
 <h1>后台文章列表</h1>
-<p class="actions"><a href="/admin/posts/new">新建文章</a> · 类型：{post_type} · 状态：{status_label}</p>
+<p class="actions"><a href="/admin/posts/new">新建文章</a> · 类型：{post_type} · 状态：{status_label} · 共 {total} 条</p>
 <table><thead><tr><th>标题</th><th>状态</th><th>类型</th><th>修改时间</th><th>操作</th></tr></thead><tbody>{rows}</tbody></table>
+{pagination}
 <p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/media">媒体</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
 </body></html>"#,
         post_type = html_escape(post_type),
         status_label = html_escape(status_label),
-        rows = rows
+        total = total,
+        rows = rows,
+        pagination = pagination,
     )
 }
 
@@ -2239,6 +2306,52 @@ fn comment_pagination_links(
             base = html_escape(base),
             next = page + 1,
             status = status_part
+        ));
+    }
+    if links.is_empty() {
+        String::new()
+    } else {
+        format!("<nav class=\"pagination\">{}</nav>", links.join(" "))
+    }
+}
+
+/// 后台文章列表分页导航；保留类型与状态筛选。
+fn post_pagination_links(
+    base: &str,
+    page: i64,
+    total_pages: i64,
+    post_type: &str,
+    status: Option<&str>,
+) -> String {
+    if total_pages <= 1 {
+        return String::new();
+    }
+    let type_part = if post_type == "post" {
+        String::new()
+    } else {
+        format!("&post_type={}", util::url_encode(post_type))
+    };
+    let status_part = match status.map(str::trim) {
+        Some(s) if !s.is_empty() => format!("&status={}", util::url_encode(s)),
+        _ => String::new(),
+    };
+    let mut links = Vec::new();
+    if page > 1 {
+        links.push(format!(
+            r#"<a href="{base}?page={prev}{type}{status}">上一页</a>"#,
+            base = html_escape(base),
+            prev = page - 1,
+            type = type_part,
+            status = status_part,
+        ));
+    }
+    if page < total_pages {
+        links.push(format!(
+            r#"<a href="{base}?page={next}{type}{status}">下一页</a>"#,
+            base = html_escape(base),
+            next = page + 1,
+            type = type_part,
+            status = status_part,
         ));
     }
     if links.is_empty() {
@@ -2953,7 +3066,7 @@ mod tests {
             .map(|i| record(i, "image/png", "", &format!("附件{i}")))
             .collect();
 
-        let summary = build_dashboard_summary(&posts, &pages, &comments, &attachments, 3, 4);
+        let summary = build_dashboard_summary(&posts, &pages, &comments, &attachments, 6, 2, 3, 4);
 
         assert_eq!(summary.post_count, 6);
         assert_eq!(summary.page_count, 2);
@@ -2970,7 +3083,7 @@ mod tests {
 
     #[test]
     fn dashboard_summary_empty_sources_yield_zero_counts() {
-        let summary = build_dashboard_summary(&[], &[], &[], &[], 0, 0);
+        let summary = build_dashboard_summary(&[], &[], &[], &[], 0, 0, 0, 0);
         assert_eq!(summary.post_count, 0);
         assert_eq!(summary.page_count, 0);
         assert!(summary.recent_posts.is_empty());

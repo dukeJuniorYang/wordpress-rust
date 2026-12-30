@@ -34,6 +34,14 @@ fn comment_approved_clause(approved: Option<&str>) -> &'static str {
     }
 }
 
+/// 后台文章状态筛选子句；`None` 表示不过滤，`Some(_)` 以参数绑定状态值。
+fn post_status_clause(status: Option<&str>) -> &'static str {
+    match status {
+        Some(_) => "AND post_status = ?",
+        None => "",
+    }
+}
+
 /// 转义 LIKE 模式中的转义符、`%`、`_`，配合 SQL `ESCAPE '!'` 使关键词按字面量匹配，
 /// 避免关键词里的通配符被解释为模式符号。转义符选用普通字符 `!`，规避 SQLite 对
 /// 反斜杠字面量长度的校验差异。
@@ -324,7 +332,11 @@ pub trait Repo: Send + Sync {
         &self,
         post_type: &str,
         status: Option<&str>,
+        limit: i64,
+        offset: i64,
     ) -> RepoResult<Vec<PostRow>>;
+    /// 后台文章列表总数；与 [`Self::list_admin_posts`] 同一类型 / 状态筛选口径。
+    async fn count_admin_posts(&self, post_type: &str, status: Option<&str>) -> RepoResult<i64>;
     async fn get_post_by_id(&self, post_id: i64) -> RepoResult<Option<PostRow>>;
     async fn upsert_post(&self, request: &PostWriteRequest) -> RepoResult<i64>;
     async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> RepoResult<()>;
@@ -1538,28 +1550,50 @@ impl Repo for MysqlRepo {
         &self,
         post_type: &str,
         status: Option<&str>,
+        limit: i64,
+        offset: i64,
     ) -> RepoResult<Vec<PostRow>> {
-        let posts = sqlx::query_as::<_, PostRow>(&format!(
+        let status_clause = post_status_clause(status);
+        let sql = format!(
             r#"
             SELECT {columns}
             FROM {posts}
             WHERE post_type = ?
+            {status}
             ORDER BY post_modified DESC, ID DESC
+            LIMIT ? OFFSET ?
             "#,
             columns = post_select_columns_mysql(),
             posts = self.posts,
-        ))
-        .bind(post_type)
-        .fetch_all(&self.pool)
-        .await?;
-        let filtered = match status {
-            Some(status) => posts
-                .into_iter()
-                .filter(|post| post.status == status)
-                .collect(),
-            None => posts,
-        };
-        Ok(filtered)
+            status = status_clause,
+        );
+        let mut query = sqlx::query_as::<_, PostRow>(&sql).bind(post_type);
+        if let Some(status) = status {
+            query = query.bind(status);
+        }
+        let posts = query.bind(limit).bind(offset).fetch_all(&self.pool).await?;
+        Ok(posts)
+    }
+
+    async fn count_admin_posts(&self, post_type: &str, status: Option<&str>) -> RepoResult<i64> {
+        let status_clause = post_status_clause(status);
+        let sql = format!(
+            r#"
+            SELECT COUNT(*) AS total
+            FROM {posts}
+            WHERE post_type = ?
+            {status}
+            "#,
+            posts = self.posts,
+            status = status_clause,
+        );
+        let mut query = sqlx::query(&sql).bind(post_type);
+        if let Some(status) = status {
+            query = query.bind(status);
+        }
+        let row = query.fetch_one(&self.pool).await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total)
     }
 
     async fn get_post_by_id(&self, post_id: i64) -> RepoResult<Option<PostRow>> {
@@ -3455,28 +3489,50 @@ impl Repo for SqliteRepo {
         &self,
         post_type: &str,
         status: Option<&str>,
+        limit: i64,
+        offset: i64,
     ) -> RepoResult<Vec<PostRow>> {
-        let posts = sqlx::query_as::<_, PostRow>(&format!(
+        let status_clause = post_status_clause(status);
+        let sql = format!(
             r#"
             SELECT {columns}
             FROM {posts}
             WHERE post_type = ?
+            {status}
             ORDER BY post_modified DESC, ID DESC
+            LIMIT ? OFFSET ?
             "#,
             columns = post_select_columns(),
             posts = self.posts,
-        ))
-        .bind(post_type)
-        .fetch_all(&self.pool)
-        .await?;
-        let filtered = match status {
-            Some(status) => posts
-                .into_iter()
-                .filter(|post| post.status == status)
-                .collect(),
-            None => posts,
-        };
-        Ok(filtered)
+            status = status_clause,
+        );
+        let mut query = sqlx::query_as::<_, PostRow>(&sql).bind(post_type);
+        if let Some(status) = status {
+            query = query.bind(status);
+        }
+        let posts = query.bind(limit).bind(offset).fetch_all(&self.pool).await?;
+        Ok(posts)
+    }
+
+    async fn count_admin_posts(&self, post_type: &str, status: Option<&str>) -> RepoResult<i64> {
+        let status_clause = post_status_clause(status);
+        let sql = format!(
+            r#"
+            SELECT COUNT(*) AS total
+            FROM {posts}
+            WHERE post_type = ?
+            {status}
+            "#,
+            posts = self.posts,
+            status = status_clause,
+        );
+        let mut query = sqlx::query(&sql).bind(post_type);
+        if let Some(status) = status {
+            query = query.bind(status);
+        }
+        let row = query.fetch_one(&self.pool).await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total)
     }
 
     async fn get_post_by_id(&self, post_id: i64) -> RepoResult<Option<PostRow>> {

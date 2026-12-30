@@ -1274,21 +1274,111 @@ async fn distribution_excludes_public_view_filter_and_groups_by_type_status() {
 async fn admin_post_filters_support_type_and_status() {
     let repo = sqlite_repo().await;
     let all_posts = repo
-        .list_admin_posts("post", None)
+        .list_admin_posts("post", None, 100, 0)
         .await
         .expect("后台文章列表读取失败");
     let drafts = repo
-        .list_admin_posts("post", Some("draft"))
+        .list_admin_posts("post", Some("draft"), 100, 0)
         .await
         .expect("草稿过滤读取失败");
     let pages = repo
-        .list_admin_posts("page", None)
+        .list_admin_posts("page", None, 100, 0)
         .await
         .expect("后台页面列表读取失败");
 
     assert_eq!(all_posts.len(), 4);
     assert_eq!(drafts.len(), 1);
     assert_eq!(pages.len(), 1);
+
+    let all_total = repo
+        .count_admin_posts("post", None)
+        .await
+        .expect("后台文章总数读取失败");
+    let draft_total = repo
+        .count_admin_posts("post", Some("draft"))
+        .await
+        .expect("草稿总数读取失败");
+    let page_total = repo
+        .count_admin_posts("page", None)
+        .await
+        .expect("后台页面总数读取失败");
+    assert_eq!(all_total, 4);
+    assert_eq!(draft_total, 1);
+    assert_eq!(page_total, 1);
+}
+
+#[tokio::test]
+async fn admin_post_list_limit_offset_and_count_pagination() {
+    let repo = sqlite_repo().await;
+    let baseline = repo
+        .count_admin_posts("post", None)
+        .await
+        .expect("基线总数读取失败");
+
+    let mut ids = Vec::new();
+    for i in 0..8 {
+        let req = PostWriteRequest {
+            title: format!("分页临时文章{i}"),
+            content: "临时正文".to_string(),
+            excerpt: String::new(),
+            slug: format!("reg-paging-{i}"),
+            status: "publish".to_string(),
+            post_type: "post".to_string(),
+            author_id: Some(1),
+            comment_status: "open".to_string(),
+            terms: vec![],
+            parent_id: None,
+            menu_order: None,
+            thumbnail_id: None,
+        };
+        ids.push(repo.upsert_post(&req).await.expect("临时文章新建失败"));
+    }
+
+    let total = repo
+        .count_admin_posts("post", None)
+        .await
+        .expect("总数读取失败");
+    assert_eq!(total, baseline + 8);
+
+    let page1 = repo
+        .list_admin_posts("post", None, 10, 0)
+        .await
+        .expect("第一页读取失败");
+    let page2 = repo
+        .list_admin_posts("post", None, 10, 10)
+        .await
+        .expect("第二页读取失败");
+    assert_eq!(page1.len(), 10);
+    assert_eq!(page2.len(), (baseline + 8 - 10) as usize);
+    let ids1: std::collections::HashSet<i64> = page1.iter().map(|p| p.id).collect();
+    assert!(
+        page2.iter().all(|p| !ids1.contains(&p.id)),
+        "两页条目不应重复"
+    );
+
+    // 状态过滤下的计数与列表条数一致。
+    let draft_total = repo
+        .count_admin_posts("post", Some("draft"))
+        .await
+        .expect("草稿总数读取失败");
+    let drafts = repo
+        .list_admin_posts("post", Some("draft"), 10, 0)
+        .await
+        .expect("草稿列表读取失败");
+    assert_eq!(drafts.len() as i64, draft_total);
+
+    // 清理：回收站后永久删除临时文章，计数回退基线。
+    for id in ids {
+        repo.trash_post(id).await.expect("移入回收站失败");
+        repo.delete_post_permanently(id)
+            .await
+            .expect("永久删除失败");
+    }
+    let after = repo
+        .count_admin_posts("post", None)
+        .await
+        .expect("清理后总数读取失败");
+    assert_eq!(after, baseline);
 }
 
 #[tokio::test]
@@ -1694,7 +1784,7 @@ async fn capabilities_meta_seeded_for_admin_and_missing_for_unknown_user() {
 async fn post_can_be_trashed_and_deleted_permanently() {
     let repo = sqlite_repo().await;
     let before = repo
-        .list_admin_posts("post", None)
+        .list_admin_posts("post", None, 100, 0)
         .await
         .expect("后台文章列表读取失败");
     let initial = before.len();
@@ -1724,7 +1814,7 @@ async fn post_can_be_trashed_and_deleted_permanently() {
     assert_eq!(trashed.status, "trash");
 
     let trash_list = repo
-        .list_admin_posts("post", Some("trash"))
+        .list_admin_posts("post", Some("trash"), 100, 0)
         .await
         .expect("回收站列表读取失败");
     assert!(trash_list.iter().any(|p| p.id == id), "回收站应列出该文章");
@@ -1758,7 +1848,7 @@ async fn post_can_be_trashed_and_deleted_permanently() {
         "永久删除后不应再按 ID 读到"
     );
     let after = repo
-        .list_admin_posts("post", None)
+        .list_admin_posts("post", None, 100, 0)
         .await
         .expect("删除后后台列表读取失败");
     assert_eq!(after.len(), initial, "永久删除后后台文章数量应回到基线");
