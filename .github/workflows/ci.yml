@@ -87,7 +87,7 @@ jobs:
             fi
             sleep 5
           done
-          docker exec -i "$CID" mysql -uroot -p"$DB_ROOT_PASSWORD" wordpress_rust < docker/init/01-schema-and-data.sql
+          docker exec -i "$CID" mysql -uroot -p"$DB_ROOT_PASSWORD" wordpress_rust < docker/ci-baseline.sql
           echo "baseline schema imported"
 
       - name: Build application binaries
