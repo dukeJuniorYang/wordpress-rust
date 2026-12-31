@@ -1,0 +1,64 @@
+name: prepare
+description: 统一准备 ubuntu runner 的构建依赖（Rust 工具链 / gcc / PowerShell 7 / 可选 cargo-deny），S1 与 S2 共用，避免各 job 重复维护安装步骤。
+
+inputs:
+  cargo-deny:
+    description: 是否安装 cargo-deny 0.22.3（仅静态门禁需要）
+    required: false
+    default: "false"
+  rust-cache:
+    description: 是否缓存 cargo registry 与 target（默认开启）
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust toolchain (stable, clippy, rustfmt)
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy, rustfmt
+
+    - name: Cache cargo registry and target
+      if: inputs.rust-cache == 'true'
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-cargo-
+
+    - name: System build dependencies (gcc for SQLite bundled)
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y gcc wget apt-transport-https
+
+    - name: Install PowerShell 7 (if runner image lacks pwsh)
+      shell: bash
+      run: |
+        set -euo pipefail
+        if command -v pwsh >/dev/null 2>&1; then
+          pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
+          exit 0
+        fi
+        wget -q "https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/packages-microsoft-prod.deb" -O /tmp/pwsh.deb
+        sudo dpkg -i /tmp/pwsh.deb
+        sudo apt-get update
+        sudo apt-get install -y powershell
+        pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
+
+    - name: Install cargo-deny 0.22.3 (prebuilt musl)
+      if: inputs.cargo-deny == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "$HOME/.cargo/bin"
+        curl -fsSL "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz" -o /tmp/deny.tar.gz
+        tar -xzf /tmp/deny.tar.gz -C /tmp
+        install -m 755 "/tmp/cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
+        cargo-deny --version

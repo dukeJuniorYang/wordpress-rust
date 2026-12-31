@@ -30,6 +30,16 @@
     DB_HOST（默认 127.0.0.1）、DB_PORT（默认 3306）、DB_ROOT_USER（默认 root）。
 #>
 
+# 临时目录兜底：Windows 上 $env:TEMP 恒有值；Linux/macOS 的 pwsh 可能只有 TMPDIR，
+# 而各回归脚本用 $env:TEMP 拼临时文件路径，缺值会让 Join-Path 直接抛错。
+# 这里统一回填，保证同一份脚本在本地 Windows 与 CI runner（ubuntu）都能跑。
+if ([string]::IsNullOrWhiteSpace($env:TEMP)) {
+    $env:TEMP = [System.IO.Path]::GetTempPath().TrimEnd([char[]]@('/', '\'))
+}
+if ([string]::IsNullOrWhiteSpace($env:TMP)) {
+    $env:TMP = $env:TEMP
+}
+
 $RegressionEnvMap = [ordered]@{
     BaseUrl         = "WP_BASE_URL"
     DbName          = "DB_NAME"
@@ -40,6 +50,10 @@ $RegressionEnvMap = [ordered]@{
     UploadDir       = "WP_UPLOAD_DIR"
     TestLogin       = "WP_TEST_LOGIN"
     TestPassword    = "WP_TEST_PASSWORD"
+    # 部分脚本（AdminUser / AuthSession / Register / ResetPassword / RoleCapability）用的是夹具账号口令变量名，
+    # 与 TestPassword 同源；CI 只注入 WP_TEST_PASSWORD，这里一并映射，避免这些脚本在无 docker/.env 的 runner 上拿到空口令。
+    FixturePassword = "WP_TEST_PASSWORD"
+    AdminPassword   = "WP_TEST_PASSWORD"
     TestBcryptHash  = "WP_TEST_BCRYPT_HASH"
     PlaceholderHash = "WP_PLACEHOLDER_HASH"
 }
@@ -145,4 +159,145 @@ function Invoke-DbQuery {
     param([string]$sql)
     $bin = Get-DbQueryBin
     $sql | & $bin
+}
+
+# ============ 测试用 PNG 生成（跨平台，不依赖 System.Drawing / GDI+） ============
+# 背景：媒体类回归脚本原先用 New-Object System.Drawing.Bitmap 画纯色图，GDI+ 只在 Windows 可用，
+# Linux runner（CI 的 S2）会抛 "The type initializer for 'Windows.Win32.PInvokeGdiPlus' threw"。
+# 这里用纯托管代码写 PNG：8bit RGB 纯色 + zlib 存储块（不压缩）+ CRC32，字节可预期、无外部依赖。
+
+$script:RegressionCrc32Table = $null
+
+function Get-RegressionCrc32 {
+    param([byte[]]$Bytes, [int]$Start, [int]$Count)
+    if ($null -eq $script:RegressionCrc32Table) {
+        $table = New-Object 'uint32[]' 256
+        for ($i = 0; $i -lt 256; $i++) {
+            # 全程用 int64 运算并逐次掩码 0xFFFFFFFF，避免 PowerShell 把 -bxor 结果算成负数后无法转回 UInt32
+            $c = [int64]$i
+            for ($k = 0; $k -lt 8; $k++) {
+                if ($c -band 1) {
+                    $c = ((($c -shr 1) -bxor [int64]3988292384) -band [int64]4294967295)
+                } else {
+                    $c = (($c -shr 1) -band [int64]4294967295)
+                }
+            }
+            $table[$i] = [uint32]$c
+        }
+        $script:RegressionCrc32Table = $table
+    }
+    $crc = [int64]4294967295
+    for ($i = $Start; $i -lt ($Start + $Count); $i++) {
+        $index = ($crc -bxor [int64]$Bytes[$i]) -band 0xFF
+        $crc = ((($crc -shr 8) -bxor [int64]$script:RegressionCrc32Table[$index]) -band [int64]4294967295)
+    }
+    return [uint32](($crc -bxor [int64]4294967295) -band [int64]4294967295)
+}
+
+function New-TestPngBytes {
+    param(
+        [int]$Width = 200,
+        [int]$Height = 120,
+        [int]$Red = 70,
+        [int]$Green = 100,
+        [int]$Blue = 160
+    )
+    # 原始扫描行：每行 1 字节过滤类型（0=None）+ RGB 三元组
+    $rowLength = 1 + $Width * 3
+    $row = New-Object byte[] $rowLength
+    $row[0] = 0
+    for ($x = 0; $x -lt $Width; $x++) {
+        $row[1 + $x * 3] = [byte]$Red
+        $row[2 + $x * 3] = [byte]$Green
+        $row[3 + $x * 3] = [byte]$Blue
+    }
+    $raw = New-Object byte[] ($rowLength * $Height)
+    for ($y = 0; $y -lt $Height; $y++) {
+        [Array]::Copy($row, 0, $raw, $y * $rowLength, $rowLength)
+    }
+
+    # zlib 容器：0x78 0x01 + deflate 存储块 + adler32
+    $z = New-Object System.Collections.Generic.List[byte]
+    $z.Add([byte]0x78)
+    $z.Add([byte]0x01)
+    $offset = 0
+    while ($offset -lt $raw.Length) {
+        $chunk = [Math]::Min(65535, $raw.Length - $offset)
+        $final = 0
+        if (($offset + $chunk) -ge $raw.Length) { $final = 1 }
+        $nlen = (-bnot $chunk) -band 0xFFFF
+        $z.Add([byte]$final)
+        $z.Add([byte]($chunk -band 0xFF))
+        $z.Add([byte](($chunk -shr 8) -band 0xFF))
+        $z.Add([byte]($nlen -band 0xFF))
+        $z.Add([byte](($nlen -shr 8) -band 0xFF))
+        $slice = New-Object byte[] $chunk
+        [Array]::Copy($raw, $offset, $slice, 0, $chunk)
+        $z.AddRange($slice)
+        $offset += $chunk
+    }
+    $a = 1
+    $b = 0
+    foreach ($value in $raw) {
+        $a = ($a + $value) % 65521
+        $b = ($b + $a) % 65521
+    }
+    $adler = ($b -shl 16) -bor $a
+    $z.Add([byte](($adler -shr 24) -band 0xFF))
+    $z.Add([byte](($adler -shr 16) -band 0xFF))
+    $z.Add([byte](($adler -shr 8) -band 0xFF))
+    $z.Add([byte]($adler -band 0xFF))
+
+    # IHDR：宽高（大端）+ 位深 8 + 颜色类型 2（真彩）+ 压缩/过滤/隔行 0
+    $ihdr = New-Object System.Collections.Generic.List[byte]
+    foreach ($dim in @($Width, $Height)) {
+        $ihdr.Add([byte](($dim -shr 24) -band 0xFF))
+        $ihdr.Add([byte](($dim -shr 16) -band 0xFF))
+        $ihdr.Add([byte](($dim -shr 8) -band 0xFF))
+        $ihdr.Add([byte]($dim -band 0xFF))
+    }
+    $ihdr.Add([byte]8)
+    $ihdr.Add([byte]2)
+    $ihdr.Add([byte]0)
+    $ihdr.Add([byte]0)
+    $ihdr.Add([byte]0)
+
+    $png = New-Object System.Collections.Generic.List[byte]
+    $png.AddRange([byte[]]@(0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A))
+    foreach ($chunk in @(
+            @{ Type = 'IHDR'; Data = $ihdr.ToArray() },
+            @{ Type = 'IDAT'; Data = $z.ToArray() },
+            @{ Type = 'IEND'; Data = (New-Object byte[] 0) })) {
+        $data = [byte[]]$chunk.Data
+        $typeBytes = [System.Text.Encoding]::ASCII.GetBytes([string]$chunk.Type)
+        $png.Add([byte](($data.Length -shr 24) -band 0xFF))
+        $png.Add([byte](($data.Length -shr 16) -band 0xFF))
+        $png.Add([byte](($data.Length -shr 8) -band 0xFF))
+        $png.Add([byte]($data.Length -band 0xFF))
+        $png.AddRange($typeBytes)
+        $png.AddRange($data)
+        $crcInput = New-Object byte[] ($typeBytes.Length + $data.Length)
+        [Array]::Copy($typeBytes, 0, $crcInput, 0, $typeBytes.Length)
+        [Array]::Copy($data, 0, $crcInput, $typeBytes.Length, $data.Length)
+        $crc = Get-RegressionCrc32 -Bytes $crcInput -Start 0 -Count $crcInput.Length
+        $png.Add([byte](($crc -shr 24) -band 0xFF))
+        $png.Add([byte](($crc -shr 16) -band 0xFF))
+        $png.Add([byte](($crc -shr 8) -band 0xFF))
+        $png.Add([byte]($crc -band 0xFF))
+    }
+    return , ([byte[]]$png.ToArray())
+}
+
+function Save-TestPng {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [int]$Width = 200,
+        [int]$Height = 120,
+        [int]$Red = 70,
+        [int]$Green = 100,
+        [int]$Blue = 160
+    )
+    $bytes = New-TestPngBytes -Width $Width -Height $Height -Red $Red -Green $Green -Blue $Blue
+    [System.IO.File]::WriteAllBytes($Path, $bytes)
+    return $Path
 }

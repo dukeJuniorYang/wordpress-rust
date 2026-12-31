@@ -25,13 +25,16 @@
 
 ### 修复
 
-- 无。
+- MySQL 8.4 非 TLS 连接启动失败：sqlx 启用 `mysql-rsa` 特性，`caching_sha2_password` 首连可完成 RSA 公钥交换（此前报 `RSA auth backend disabled`）。
 
 ### 工程化
 
 - `.github/SECURITY.md` 安全上报策略与披露口径；README 补许可段与版权/商用授权说明。
 - 本地门禁入口 `scripts/Invoke-Gate.ps1` 串跑 fmt / deny / clippy / test；`cargo deny check licenses bans sources` 作为许可证与来源校验基线。
 - GitHub Actions S1 工作流把 deny 拆为独立门禁步骤，runner 预编译安装 cargo-deny 0.22.3（musl 静态二进制）；Gitee Go 成品草稿对等补 deny 安装与检查步骤。
+- 远程 CI 扩为三阶段（`docs/16` §2）：S1 静态门禁、S2 真实库回归（`mysql:8.4` 服务容器 + 导入 `docker/ci-baseline.sql` + 后台起应用 + 40 条回归脚本 + 日志归档）、S3 release 打包（标签或手动触发，产出 tar.gz + SHA256SUMS，标签时建 Release）。三阶段共用 `.github/actions/prepare` 复合动作（Rust/gcc/pwsh/cargo-deny/cargo 缓存），门禁判断仍只落在 `Invoke-Gate.ps1` 与 `*Acceptance.ps1`。
+- 新增受控基线 `docker/ci-baseline.sql`（不含真实哈希，本地导出仍由 `.gitignore` 排除），使 runner 能每轮重建同一套 schema 与样例数据。
+- 回归脚本跨平台化：`RegressionCommon.ps1` 补 `TEMP/TMP` 回填、`FixturePassword`/`AdminPassword` ← `WP_TEST_PASSWORD` 映射，新增纯托管 `New-TestPngBytes`/`Save-TestPng`（8bit 真彩 + zlib 存储块 + CRC32）替换 GDI+ 绘图片段，路径拼接改用 `[System.IO.Path]::DirectorySeparatorChar`；`Invoke-PerfBaseline.ps1` 补 dot-source 共享模块。
 
 ### 破坏性变更
 

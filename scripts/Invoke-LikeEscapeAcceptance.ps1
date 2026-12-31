@@ -32,7 +32,7 @@ param(
     [string]$DbUser = "wp_rust",
     [string]$DbPassword = "",
     [string]$TablePrefix = "wp_",
-    [string]$UploadDir = (Join-Path $PSScriptRoot "..\uploads"),
+    [string]$UploadDir = (Join-Path $PSScriptRoot "../uploads"),
     [string]$TestLogin = "admin",
     [string]$TestPassword = "",
     [string]$TestBcryptHash = "",
@@ -82,13 +82,7 @@ function Get-MediaList([string]$query) {
 
 function New-TestPng([string]$name) {
     $path = Join-Path $env:TEMP $name
-    Add-Type -AssemblyName System.Drawing
-    $bitmap = New-Object System.Drawing.Bitmap 200, 120
-    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-    $graphics.Clear([System.Drawing.Color]::FromArgb(70, 100, 160))
-    $bitmap.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
-    $graphics.Dispose()
-    $bitmap.Dispose()
+    Save-TestPng -Path $path -Width 200 -Height 120 -Red 70 -Green 100 -Blue 160 | Out-Null
     $script:pngPaths += $path
     return $path
 }
@@ -178,13 +172,13 @@ try {
     # 10. 清理物理文件与缩略图，回退 user_pass。
     foreach ($rel in $createdAttachmentFiles) {
         if ($rel) {
-            $abs = Join-Path $UploadDir ($rel -replace '/', '\')
+            $abs = Join-Path $UploadDir ($rel -replace '/', [System.IO.Path]::DirectorySeparatorChar)
             if (Test-Path $abs) { Remove-Item $abs -Force }
         }
     }
     foreach ($rel in $createdThumbnailFiles) {
         if ($rel) {
-            $thumbAbs = Join-Path $UploadDir ($rel -replace '/', '\')
+            $thumbAbs = Join-Path $UploadDir ($rel -replace '/', [System.IO.Path]::DirectorySeparatorChar)
             if (Test-Path $thumbAbs) { Remove-Item $thumbAbs -Force }
         }
     }

@@ -28,7 +28,7 @@ param(
     [string]$DbUser = "wp_rust",
     [string]$DbPassword = "",
     [string]$TablePrefix = "wp_",
-    [string]$UploadDir = (Join-Path $PSScriptRoot "..\uploads"),
+    [string]$UploadDir = (Join-Path $PSScriptRoot "../uploads"),
     [string]$TestLogin = "admin",
     [string]$TestPassword = "",
     [string]$TestBcryptHash = "",
@@ -160,7 +160,7 @@ try {
         Invoke-MysqlSql "DELETE FROM ${TablePrefix}posts WHERE ID=$createdAttachmentId;" | Out-Null
     }
     if ($createdAttachmentFile) {
-        $origAbs = Join-Path $UploadDir ($createdAttachmentFile -replace '/', '\')
+        $origAbs = Join-Path $UploadDir ($createdAttachmentFile -replace '/', [System.IO.Path]::DirectorySeparatorChar)
         if (Test-Path $origAbs) { Remove-Item $origAbs -Force }
     }
     if ($originalHash) {

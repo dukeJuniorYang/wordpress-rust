@@ -11,6 +11,7 @@
 /docker/.env
 
 # 本地初始化 SQL（可能含基线账号/哈希，不入库）
+# CI 用的受控基线放在 docker/ci-baseline.sql（不在 ./init 挂载目录内，不受本规则影响）
 docker/init/*.sql
 
 # 上传产物（运行时生成，不入库）

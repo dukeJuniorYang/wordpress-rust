@@ -33,7 +33,7 @@ param(
     [string]$DbUser = "wp_rust",
     [string]$DbPassword = "",
     [string]$TablePrefix = "wp_",
-    [string]$UploadDir = (Join-Path $PSScriptRoot "..\uploads"),
+    [string]$UploadDir = (Join-Path $PSScriptRoot "../uploads"),
     [string]$TestLogin = "admin",
     [string]$TestPassword = "",
     [string]$TestBcryptHash = "",
@@ -79,7 +79,7 @@ function Get-ResponseHeader($response, [string]$name) {
 }
 
 function Get-AbsolutePath([string]$relative) {
-    $normalized = $relative -replace '/', '\'
+    $normalized = $relative -replace '/', [System.IO.Path]::DirectorySeparatorChar
     return Join-Path $UploadDir $normalized
 }
 
@@ -89,13 +89,7 @@ function Test-FileExists([string]$relative) {
 }
 
 function New-TempPng([string]$path, [int]$red, [int]$green, [int]$blue) {
-    Add-Type -AssemblyName System.Drawing
-    $bitmap = New-Object System.Drawing.Bitmap 200, 120
-    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-    $graphics.Clear([System.Drawing.Color]::FromArgb($red, $green, $blue))
-    $bitmap.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
-    $graphics.Dispose()
-    $bitmap.Dispose()
+    Save-TestPng -Path $path -Width 200 -Height 120 -Red $red -Green $green -Blue $blue | Out-Null
 }
 
 function Upload-TempAttachment([string]$title, [string]$pngPath) {

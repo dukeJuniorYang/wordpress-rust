@@ -25,7 +25,7 @@ param(
     [string]$DbUser = "wp_rust",
     [string]$DbPassword = "",
     [string]$TablePrefix = "wp_",
-    [string]$UploadDir = (Join-Path $PSScriptRoot "..\uploads"),
+    [string]$UploadDir = (Join-Path $PSScriptRoot "../uploads"),
     # 测试向量口令与原生 bcrypt 哈希（来自 src/password_hash.rs 测试向量，仅本地验收用）
     [string]$TestLogin = "admin",
     [string]$TestPassword = "",
@@ -122,13 +122,7 @@ $baselineCount = [int]$list.count
 
 # 6. 生成测试 PNG
 $pngPath = Join-Path $env:TEMP "wp-acceptance-upload.png"
-Add-Type -AssemblyName System.Drawing
-$bitmap = New-Object System.Drawing.Bitmap 200, 120
-$graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-$graphics.Clear([System.Drawing.Color]::FromArgb(40, 90, 160))
-$bitmap.Save($pngPath, [System.Drawing.Imaging.ImageFormat]::Png)
-$graphics.Dispose()
-$bitmap.Dispose()
+Save-TestPng -Path $pngPath -Width 200 -Height 120 -Red 40 -Green 90 -Blue 160 | Out-Null
 
 # 7. 上传媒体
 $upload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers @{ Cookie = $sessionCookie } -Form @{
@@ -168,11 +162,11 @@ try {
     Invoke-MysqlSql "DELETE FROM ${TablePrefix}postmeta WHERE post_id=$createdAttachmentId;" | Out-Null
     Invoke-MysqlSql "DELETE FROM ${TablePrefix}posts WHERE ID=$createdAttachmentId;" | Out-Null
     if ($createdAttachmentFile) {
-        $rel = $createdAttachmentFile -replace '/', '\'
+        $rel = $createdAttachmentFile -replace '/', [System.IO.Path]::DirectorySeparatorChar
         $abs = Join-Path $UploadDir $rel
         if (Test-Path $abs) { Remove-Item $abs -Force }
         if ($createdThumbnailFile) {
-            $thumbAbs = Join-Path $UploadDir ($createdThumbnailFile -replace '/', '\')
+            $thumbAbs = Join-Path $UploadDir ($createdThumbnailFile -replace '/', [System.IO.Path]::DirectorySeparatorChar)
             if (Test-Path $thumbAbs) { Remove-Item $thumbAbs -Force }
         }
     }
