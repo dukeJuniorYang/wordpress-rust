@@ -30,6 +30,16 @@
     DB_HOST（默认 127.0.0.1）、DB_PORT（默认 3306）、DB_ROOT_USER（默认 root）。
 #>
 
+# 临时目录兜底：Windows 上 $env:TEMP 恒有值；Linux/macOS 的 pwsh 可能只有 TMPDIR，
+# 而各回归脚本用 $env:TEMP 拼临时文件路径，缺值会让 Join-Path 直接抛错。
+# 这里统一回填，保证同一份脚本在本地 Windows 与 CI runner（ubuntu）都能跑。
+if ([string]::IsNullOrWhiteSpace($env:TEMP)) {
+    $env:TEMP = [System.IO.Path]::GetTempPath().TrimEnd([char[]]@('/', '\'))
+}
+if ([string]::IsNullOrWhiteSpace($env:TMP)) {
+    $env:TMP = $env:TEMP
+}
+
 $RegressionEnvMap = [ordered]@{
     BaseUrl         = "WP_BASE_URL"
     DbName          = "DB_NAME"

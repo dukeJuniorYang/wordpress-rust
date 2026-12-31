@@ -25,7 +25,7 @@ param(
     [string]$DbUser = "wp_rust",
     [string]$DbPassword = "",
     [string]$TablePrefix = "wp_",
-    [string]$UploadDir = (Join-Path $PSScriptRoot "..\uploads"),
+    [string]$UploadDir = (Join-Path $PSScriptRoot "../uploads"),
     # 测试向量口令与原生 bcrypt 哈希（来自 src/password_hash.rs 测试向量，仅本地验收用）
     [string]$TestLogin = "admin",
     [string]$TestPassword = "",

@@ -3,53 +3,215 @@ name: ci
 on:
   push:
     branches: [master]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
 
-# S1 静态门禁：fmt / deny / clippy / 单元与集成测试，不接数据库、不起后台进程。
-# 门禁判断只维护在 scripts/Invoke-Gate.ps1 与 deny.toml，本工作流不复制 fmt/clippy/test/deny 规则。
-# S2 真实库回归、S3 release 构建尚未接线（见 docs/16 §2）。
+# 三阶段流水线（docs/16 §2）：
+#   S1 static      —— 格式 / 依赖合规 / clippy / 单元与集成测试，不接数据库、不起服务。
+#   S2 regression  —— 起 MySQL 服务容器 → 导入基线 schema → 后台起应用 → 跑全部真实库回归。
+#   S3 release     —— 打标签或手动触发时构建 release 产物并归档（标签时同时建 Release）。
+# 门禁判断只维护在 scripts/Invoke-Gate.ps1、deny.toml 与 scripts/Invoke-*Acceptance.ps1，
+# 本工作流只准备环境、起服务、调入口、收日志，不复制任何门禁规则。
+# 凭据一律来自仓库 secrets，工作流文件不出现明文密码。
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   static:
+    name: S1 static
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
-      - name: Install Rust toolchain (stable, clippy, rustfmt)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Prepare toolchain (Rust / gcc / pwsh / cargo-deny)
+        uses: ./.github/actions/prepare
         with:
-          components: clippy, rustfmt
-
-      - name: System C compiler (SQLite bundled)
-        run: sudo apt-get update && sudo apt-get install -y gcc
-
-      - name: Install PowerShell 7 (Linux runner)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y wget apt-transport-https
-          wget -q "https://packages.microsoft.com/config/ubuntu/$(lsb_release -rs)/packages-microsoft-prod.deb" -O /tmp/pwsh.deb
-          sudo dpkg -i /tmp/pwsh.deb
-          sudo apt-get update
-          sudo apt-get install -y powershell
-
-      - name: Install cargo-deny 0.22.3 (prebuilt musl)
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.cargo/bin"
-          curl -fsSL "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz" -o /tmp/deny.tar.gz
-          tar -xzf /tmp/deny.tar.gz -C /tmp
-          install -m 755 "/tmp/cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny" "$HOME/.cargo/bin/cargo-deny"
-          cargo-deny --version
+          cargo-deny: "true"
 
       - name: License / bans / sources check (cargo deny)
-        run: pwsh -File scripts/Invoke-Gate.ps1 -SkipFmt -SkipClippy -SkipTest
+        run: pwsh -NoProfile -File scripts/Invoke-Gate.ps1 -SkipFmt -SkipClippy -SkipTest
 
       - name: Format check (cargo fmt --check)
-        run: pwsh -File scripts/Invoke-Gate.ps1 -SkipDeny -SkipClippy -SkipTest
+        run: pwsh -NoProfile -File scripts/Invoke-Gate.ps1 -SkipDeny -SkipClippy -SkipTest
 
       - name: Clippy (cargo clippy --all-targets)
-        run: pwsh -File scripts/Invoke-Gate.ps1 -SkipFmt -SkipDeny -SkipTest
+        run: pwsh -NoProfile -File scripts/Invoke-Gate.ps1 -SkipFmt -SkipDeny -SkipTest
 
       - name: Unit / integration tests (cargo test)
-        run: pwsh -File scripts/Invoke-Gate.ps1 -SkipFmt -SkipDeny -SkipClippy
+        run: pwsh -NoProfile -File scripts/Invoke-Gate.ps1 -SkipFmt -SkipDeny -SkipClippy
+
+  regression:
+    name: S2 regression
+    needs: static
+    runs-on: ubuntu-latest
+    # 同一 runner 内单进程起应用（docs/09 R6：会话为进程内存态，不横向扩副本）
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ${{ secrets.DB_ROOT_PASSWORD }}
+          MYSQL_DATABASE: wordpress_rust
+          MYSQL_USER: wp_rust
+          MYSQL_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Prepare toolchain (Rust / gcc / pwsh)
+        uses: ./.github/actions/prepare
+        with:
+          cargo-deny: "false"
+
+      - name: Import baseline schema and sample data
+        shell: bash
+        env:
+          DB_ROOT_PASSWORD: ${{ secrets.DB_ROOT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          CID="${{ job.services.mysql.id }}"
+          for i in $(seq 1 30); do
+            if docker exec "$CID" mysqladmin ping -uroot -p"$DB_ROOT_PASSWORD" --silent >/dev/null 2>&1; then
+              echo "mysql ready after ${i} attempt(s)"
+              break
+            fi
+            sleep 5
+          done
+          docker exec -i "$CID" mysql -uroot -p"$DB_ROOT_PASSWORD" wordpress_rust < docker/init/01-schema-and-data.sql
+          echo "baseline schema imported"
+
+      - name: Build application binaries
+        run: cargo build --locked --bins
+
+      - name: Start backend with real database
+        shell: bash
+        env:
+          DB_HOST: 127.0.0.1
+          DB_PORT: "3306"
+          DB_NAME: wordpress_rust
+          DB_USER: wp_rust
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          WP_TABLE_PREFIX: wp_
+          BIND_ADDR: 127.0.0.1:8080
+          WP_UPLOAD_DIR: ${{ github.workspace }}/uploads
+          WP_LOG_DIR: ${{ github.workspace }}/logs
+        run: |
+          set -euo pipefail
+          mkdir -p uploads logs
+          ./target/debug/wordpress-rust > logs/stdout.log 2>&1 &
+          echo $! > /tmp/app.pid
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1; then
+              echo "backend healthy after ${i} attempt(s)"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "backend failed to become healthy"
+          tail -n 200 logs/stdout.log || true
+          exit 1
+
+      - name: Run real-database regression (Invoke-Gate.ps1 -Regression)
+        shell: bash
+        env:
+          DB_ROOT_PASSWORD: ${{ secrets.DB_ROOT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          pwsh -NoProfile -File scripts/Invoke-Gate.ps1 -Regression \
+            -SkipFmt -SkipDeny -SkipClippy -SkipTest \
+            -BaseUrl "http://127.0.0.1:8080" \
+            -DbHost "127.0.0.1" -DbPort "3306" \
+            -DbName "wordpress_rust" -DbUser "wp_rust" \
+            -DbPassword "${{ secrets.DB_PASSWORD }}" \
+            -DbRootUser "root" -DbRootPassword "$DB_ROOT_PASSWORD" \
+            -TablePrefix "wp_" \
+            -UploadDir "${{ github.workspace }}/uploads" \
+            -TestLogin "admin" \
+            -TestPassword "${{ secrets.TEST_PASSWORD }}" \
+            -TestBcryptHash "${{ secrets.TEST_BCRYPT_HASH }}"
+
+      - name: Backend and crash logs (on failure)
+        if: failure()
+        shell: bash
+        run: |
+          for f in logs/app.log logs/crash.log logs/stdout.log; do
+            if [ -f "$f" ]; then
+              echo "===== $f (tail 200) ====="
+              tail -n 200 "$f" || true
+            fi
+          done
+
+      - name: Upload backend logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-backend-logs
+          path: logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Stop backend
+        if: always()
+        shell: bash
+        run: |
+          if [ -f /tmp/app.pid ]; then
+            kill "$(cat /tmp/app.pid)" 2>/dev/null || true
+          fi
+
+  release:
+    name: S3 release
+    needs: static
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Prepare toolchain (Rust / gcc)
+        uses: ./.github/actions/prepare
+        with:
+          cargo-deny: "false"
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME}"
+          mkdir -p dist
+          tar -czf "dist/wordpress-rust-${VERSION}-x86_64-linux-gnu.tar.gz" \
+            -C target/release wordpress-rust \
+            -C "$GITHUB_WORKSPACE" LICENSE NOTICE.md README.md CHANGELOG.md
+          ( cd dist && sha256sum ./*.tar.gz > SHA256SUMS.txt )
+          ls -l dist
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ github.ref_name }}
+          path: dist/
+          retention-days: 30
+
+      - name: Create GitHub Release (tag only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes

@@ -26,7 +26,7 @@ param(
     [string]$DbUser = "wp_rust",
     [string]$DbPassword = "",
     [string]$TablePrefix = "wp_",
-    [string]$UploadDir = (Join-Path $PSScriptRoot "..\uploads"),
+    [string]$UploadDir = (Join-Path $PSScriptRoot "../uploads"),
     [string]$TestLogin = "admin",
     [string]$TestPassword = "",
     [string]$TestBcryptHash = "",
