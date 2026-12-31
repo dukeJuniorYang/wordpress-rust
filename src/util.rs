@@ -659,7 +659,34 @@ pub fn diff_lines(old: &str, new: &str) -> Vec<DiffLine> {
     out
 }
 
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// 找回密码令牌寿命（Unix 秒）；最小口径取 1 小时，过期令牌不可用于重置。
+pub const RESET_TOKEN_TTL_SECS: i64 = 3600;
+
+static RESET_TOKEN_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// 生成一次性找回密码令牌：32 位十六进制，RandomState 种子由 OS 随机源注入，
+/// 混合单调计数器与高分辨率时钟，避免同进程内重复或可预测。
+pub fn new_reset_token() -> String {
+    let counter = RESET_TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(counter);
+    hasher.write_u64(nanos);
+    let high = hasher.finish();
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(high);
+    hasher.write_u64(counter.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let low = hasher.finish();
+    format!("{high:016x}{low:016x}")
+}
 
 /// 从可信代理链中解析真实客户端 IP。
 ///

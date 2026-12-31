@@ -2675,6 +2675,90 @@ async fn admin_user_list_create_update_round_trips() {
 }
 
 #[tokio::test]
+async fn reset_user_lookup_and_token_round_trip() {
+    let repo = sqlite_repo().await;
+
+    let user_id = repo
+        .create_admin_user(&NewAdminUser {
+            user_login: "reset_user".into(),
+            user_email: "reset@example.test".into(),
+            display_name: "找回用户".into(),
+            password_hash: "$P$dummy".into(),
+            roles: vec!["subscriber".into()],
+        })
+        .await
+        .expect("新建找回用户失败");
+
+    // 按登录名与邮箱均能命中同一用户；未命中返回 None。
+    let by_login = repo
+        .find_reset_user("reset_user")
+        .await
+        .expect("按登录名查找失败")
+        .expect("登录名应命中");
+    assert_eq!(by_login.id, user_id);
+    let by_email = repo
+        .find_reset_user("reset@example.test")
+        .await
+        .expect("按邮箱查找失败")
+        .expect("邮箱应命中");
+    assert_eq!(by_email.id, user_id);
+    assert!(
+        repo.find_reset_user("nobody@example.test")
+            .await
+            .expect("未命中查找不应报错")
+            .is_none()
+    );
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let token = "reset-token-001";
+    repo.create_reset_token(user_id, token, now + 3600)
+        .await
+        .expect("落库令牌失败");
+
+    let stored = repo
+        .take_reset_token(token)
+        .await
+        .expect("读取令牌失败")
+        .expect("令牌应存在");
+    assert_eq!(stored.user_id, user_id);
+    assert!(stored.expires_at > now, "令牌应在有效期内");
+
+    // 一次性令牌：作废后再次读取应为 None。
+    repo.consume_reset_token(token).await.expect("作废令牌失败");
+    assert!(
+        repo.take_reset_token(token)
+            .await
+            .expect("作废后读取不应报错")
+            .is_none()
+    );
+
+    // 同用户重发令牌：旧令牌被顶替，只保留最新一条。
+    let token_a = "reset-token-A";
+    let token_b = "reset-token-B";
+    repo.create_reset_token(user_id, token_a, now + 3600)
+        .await
+        .expect("落令牌 A 失败");
+    repo.create_reset_token(user_id, token_b, now + 3600)
+        .await
+        .expect("落令牌 B 失败");
+    assert!(
+        repo.take_reset_token(token_a)
+            .await
+            .expect("读取 A 失败")
+            .is_none()
+    );
+    assert!(
+        repo.take_reset_token(token_b)
+            .await
+            .expect("读取 B 失败")
+            .is_some()
+    );
+}
+
+#[tokio::test]
 async fn batch_author_terms_thumbnail_match_single_row_methods() {
     let repo = sqlite_repo().await;
     let posts = repo.list_posts(10, 0).await.expect("文章列表读取失败");

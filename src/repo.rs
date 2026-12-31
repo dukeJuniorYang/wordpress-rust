@@ -11,9 +11,9 @@ use crate::migrations::{self, CURRENT_SCHEMA_VERSION};
 use crate::models::{
     AdminCredential, AdminUserUpdate, AdminUserView, AttachmentRecord, AttachmentSummary,
     AttachmentUpdateRequest, AttachmentWriteRequest, Author, CommentRow, CommentSummary,
-    CommentVerdict, CommentWriteRequest, NewAdminUser, PostRow, PostWriteRequest,
-    SettingsWriteRequest, SiteOptions, TermSummary, TermWriteRequest, resolve_author_display,
-    serialize_capabilities, wp_capability_roles,
+    CommentVerdict, CommentWriteRequest, NewAdminUser, PostRow, PostWriteRequest, ResetToken,
+    ResetUser, SettingsWriteRequest, SiteOptions, TermSummary, TermWriteRequest,
+    resolve_author_display, serialize_capabilities, wp_capability_roles,
 };
 use crate::seed::load_seed;
 
@@ -355,6 +355,19 @@ pub trait Repo: Send + Sync {
     async fn create_admin_user(&self, input: &NewAdminUser) -> RepoResult<i64>;
     /// 更新后台用户资料 / 角色 / 可选密码；用户不存在返回 `Ok(false)`。
     async fn update_admin_user(&self, id: i64, input: &AdminUserUpdate) -> RepoResult<bool>;
+    /// 按登录名或邮箱查找找回密码命中用户；未命中返回 `Ok(None)`，不含口令哈希。
+    async fn find_reset_user(&self, login_or_email: &str) -> RepoResult<Option<ResetUser>>;
+    /// 落库一条一次性找回密码令牌，绑定用户与 Unix 秒过期时间戳。
+    async fn create_reset_token(
+        &self,
+        user_id: i64,
+        token: &str,
+        expires_at: i64,
+    ) -> RepoResult<()>;
+    /// 按令牌读取记录；不存在返回 `Ok(None)`，不过滤过期（过期由调用方判定）。
+    async fn take_reset_token(&self, token: &str) -> RepoResult<Option<ResetToken>>;
+    /// 作废令牌（重置成功后删除）；令牌一次性，不可重复使用。
+    async fn consume_reset_token(&self, token: &str) -> RepoResult<()>;
     async fn list_posts_by_author(
         &self,
         author_id: i64,
@@ -539,6 +552,7 @@ pub struct MysqlRepo {
     comments: String,
     postmeta: String,
     usermeta: String,
+    password_tokens: String,
     schema_version: String,
 }
 
@@ -567,6 +581,7 @@ impl MysqlRepo {
             comments: config.table("comments"),
             postmeta: config.table("postmeta"),
             usermeta: config.table("usermeta"),
+            password_tokens: config.table("password_reset_tokens"),
             schema_version: migrations::version_table(&config.table_prefix),
         };
         repo.migrate_schema().await?;
@@ -604,6 +619,7 @@ pub struct SqliteRepo {
     comments: String,
     postmeta: String,
     usermeta: String,
+    password_tokens: String,
     schema_version: String,
 }
 
@@ -630,6 +646,7 @@ impl SqliteRepo {
             comments: config.table("comments"),
             postmeta: config.table("postmeta"),
             usermeta: config.table("usermeta"),
+            password_tokens: config.table("password_reset_tokens"),
             schema_version: migrations::version_table(&config.table_prefix),
         };
         repo.init_schema().await?;
@@ -759,6 +776,12 @@ impl SqliteRepo {
                 user_id INTEGER NOT NULL DEFAULT 0
             );
 
+            CREATE TABLE IF NOT EXISTS {password_tokens} (
+                token TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL DEFAULT 0,
+                expires_at INTEGER NOT NULL DEFAULT 0
+            );
+
             CREATE INDEX IF NOT EXISTS {posts}_type_status_date ON {posts} (post_type, post_status, post_date, ID);
             CREATE INDEX IF NOT EXISTS {posts}_post_author ON {posts} (post_author);
             CREATE INDEX IF NOT EXISTS {posts}_post_name ON {posts} (post_name);
@@ -773,6 +796,7 @@ impl SqliteRepo {
             CREATE INDEX IF NOT EXISTS {postmeta}_meta_key ON {postmeta} (meta_key);
             CREATE INDEX IF NOT EXISTS {comments}_comment_post_ID ON {comments} (comment_post_ID);
             CREATE INDEX IF NOT EXISTS {comments}_comment_approved ON {comments} (comment_approved);
+            CREATE INDEX IF NOT EXISTS {password_tokens}_user_id ON {password_tokens} (user_id);
             "#,
             options = self.options,
             users = self.users,
@@ -783,6 +807,7 @@ impl SqliteRepo {
             comments = self.comments,
             postmeta = self.postmeta,
             usermeta = self.usermeta,
+            password_tokens = self.password_tokens,
         )))
         .execute(&self.pool)
         .await?;
@@ -1009,6 +1034,20 @@ impl Repo for MysqlRepo {
         sqlx::query(sqlx::AssertSqlSafe(
             migrations::mysql_create_version_table_sql(&self.schema_version),
         ))
+        .execute(&self.pool)
+        .await?;
+        // 幂等补建找回密码令牌表：既有真实库不会重跑 init SQL，随启动迁移对齐。
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            CREATE TABLE IF NOT EXISTS {password_tokens} (
+                token VARCHAR(64) NOT NULL PRIMARY KEY,
+                user_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+                expires_at BIGINT NOT NULL DEFAULT 0,
+                KEY user_id (user_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            "#,
+            password_tokens = self.password_tokens,
+        )))
         .execute(&self.pool)
         .await?;
         let current = self.schema_version().await?;
@@ -1662,6 +1701,72 @@ impl Repo for MysqlRepo {
             self.update_user_password_hash(id, hash).await?;
         }
         Ok(true)
+    }
+    async fn find_reset_user(&self, login_or_email: &str) -> RepoResult<Option<ResetUser>> {
+        let row = sqlx::query_as::<_, ResetUser>(sqlx::AssertSqlSafe(format!(
+            "SELECT CAST(ID AS SIGNED) AS id, user_login, user_email FROM {users} WHERE user_login = ? OR user_email = ? LIMIT 1",
+            users = self.users,
+        )))
+        .bind(login_or_email)
+        .bind(login_or_email)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    async fn create_reset_token(
+        &self,
+        user_id: i64,
+        token: &str,
+        expires_at: i64,
+    ) -> RepoResult<()> {
+        // 同一用户只保留最新令牌：先清掉旧令牌再落新的，避免历史链接多份可用。
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {password_tokens} WHERE user_id = ?",
+            password_tokens = self.password_tokens,
+        )))
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {password_tokens} (token, user_id, expires_at) VALUES (?, ?, ?)",
+            password_tokens = self.password_tokens,
+        )))
+        .bind(token)
+        .bind(user_id)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn take_reset_token(&self, token: &str) -> RepoResult<Option<ResetToken>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT token, CAST(user_id AS SIGNED) AS user_id, CAST(expires_at AS SIGNED) AS expires_at FROM {password_tokens} WHERE token = ? LIMIT 1",
+            password_tokens = self.password_tokens,
+        )))
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match row {
+            Some(row) => Some(ResetToken {
+                token: row.try_get("token")?,
+                user_id: row.try_get("user_id")?,
+                expires_at: row.try_get("expires_at")?,
+            }),
+            None => None,
+        })
+    }
+
+    async fn consume_reset_token(&self, token: &str) -> RepoResult<()> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {password_tokens} WHERE token = ?",
+            password_tokens = self.password_tokens,
+        )))
+        .bind(token)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// 写入单条用户元数据：存在则更新，缺失则插入（昵称 / 名 / 姓 / 简介等）。
@@ -4039,6 +4144,71 @@ impl Repo for SqliteRepo {
             self.update_user_password_hash(id, hash).await?;
         }
         Ok(true)
+    }
+    async fn find_reset_user(&self, login_or_email: &str) -> RepoResult<Option<ResetUser>> {
+        let row = sqlx::query_as::<_, ResetUser>(sqlx::AssertSqlSafe(format!(
+            "SELECT ID AS id, user_login, user_email FROM {users} WHERE user_login = ? OR user_email = ? LIMIT 1",
+            users = self.users,
+        )))
+        .bind(login_or_email)
+        .bind(login_or_email)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    async fn create_reset_token(
+        &self,
+        user_id: i64,
+        token: &str,
+        expires_at: i64,
+    ) -> RepoResult<()> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {password_tokens} WHERE user_id = ?",
+            password_tokens = self.password_tokens,
+        )))
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {password_tokens} (token, user_id, expires_at) VALUES (?, ?, ?)",
+            password_tokens = self.password_tokens,
+        )))
+        .bind(token)
+        .bind(user_id)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn take_reset_token(&self, token: &str) -> RepoResult<Option<ResetToken>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT token, user_id, expires_at FROM {password_tokens} WHERE token = ? LIMIT 1",
+            password_tokens = self.password_tokens,
+        )))
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(match row {
+            Some(row) => Some(ResetToken {
+                token: row.try_get("token")?,
+                user_id: row.try_get("user_id")?,
+                expires_at: row.try_get("expires_at")?,
+            }),
+            None => None,
+        })
+    }
+
+    async fn consume_reset_token(&self, token: &str) -> RepoResult<()> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {password_tokens} WHERE token = ?",
+            password_tokens = self.password_tokens,
+        )))
+        .bind(token)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// 写入单条用户元数据：存在则更新，缺失则插入（昵称 / 名 / 姓 / 简介等）。

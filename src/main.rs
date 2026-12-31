@@ -16,7 +16,7 @@ use axum::{
 use config::{AppConfig, DatabaseBackend};
 use mail::{
     MailConfig, NotificationKind, NullMailer, SmtpMailer, build_comment_approved_notify,
-    build_comment_moderation_notify, comment_notification_kind,
+    build_comment_moderation_notify, build_reset_password_notify, comment_notification_kind,
 };
 use models::{
     AdminUserUpdate, AdminUserView, AttachmentRecord, AttachmentSummary, Author, Capability,
@@ -31,6 +31,7 @@ use std::sync::Arc;
 use state::AppState;
 use tracing::{error, info};
 use util::html_escape;
+use util::{RESET_TOKEN_TTL_SECS, new_reset_token};
 use wordpress_rust::password_hash::hash_wp_password;
 
 #[tokio::main]
@@ -230,6 +231,10 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/distribution", get(api_distribution))
         .route("/register", get(public_register_page))
         .route("/api/register", post(api_public_register))
+        .route("/forgot-password", get(public_forgot_page))
+        .route("/api/forgot-password", post(api_forgot_request))
+        .route("/reset-password", get(public_reset_page))
+        .route("/api/reset-password", post(api_reset_submit))
         .route("/wp-content/uploads/{*path}", get(media::serve_upload))
         .merge(auth::admin_public_routes())
         .merge(admin_protected)
@@ -1225,6 +1230,276 @@ fn render_register_page(error: Option<&str>) -> String {
 <label for="display_name">显示名（可选）</label><input id="display_name" name="display_name" autocomplete="name">
 <label for="password">密码</label><input id="password" name="password" type="password" autocomplete="new-password" required>
 <button type="submit">注册</button>
+</form>
+<p><a href="/admin/login">返回登录</a></p>
+</body></html>"#,
+    )
+}
+
+/// 当前 Unix 时间戳（秒），用于重置令牌有效期在 Rust 侧比对。
+fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 令牌是否仍在有效期内：过期时间戳严格大于当前秒时间方为有效。
+fn reset_token_is_valid(expires_at: i64, now: i64) -> bool {
+    expires_at > now
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+struct ResetQuery {
+    token: Option<String>,
+}
+
+/// 公开找回密码表单页（不挂后台能力门）。
+async fn public_forgot_page() -> Response {
+    Html(render_forgot_page(None)).into_response()
+}
+
+/// 公开找回密码提交：按登录名或邮箱命中用户后落一次性令牌并发重置邮件；
+/// 账号不存在时返回与命中时一致的提示，避免按响应枚举账号。
+async fn api_forgot_request(
+    State(state): State<AppState>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let login_or_email = form
+        .get("login_or_email")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    if login_or_email.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(render_forgot_page(Some("请填写登录名或邮箱"))),
+        )
+            .into_response();
+    }
+
+    let user = match state.repo.find_reset_user(&login_or_email).await {
+        Ok(found) => found,
+        Err(err) => {
+            error!(error = %err, "forgot password lookup failed");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html(render_forgot_page(Some("服务器读取数据失败"))),
+            )
+                .into_response();
+        }
+    };
+
+    // 账号不存在或邮箱为空：不发邮件，仍返回统一提示，避免泄露账号是否存在。
+    let Some(user) = user.filter(|u| !u.user_email.is_empty()) else {
+        return Html(render_forgot_page(Some(
+            "如果该账号存在，找回密码邮件已发送，请查收邮箱。",
+        )))
+        .into_response();
+    };
+
+    let token = new_reset_token();
+    let expires_at = now_unix_secs() + RESET_TOKEN_TTL_SECS;
+    if let Err(err) = state
+        .repo
+        .create_reset_token(user.id, &token, expires_at)
+        .await
+    {
+        error!(error = %err, "failed to persist reset token");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Html(render_forgot_page(Some("服务器写入数据失败"))),
+        )
+            .into_response();
+    }
+
+    let options = match state.repo.site_options().await {
+        Ok(options) => options,
+        Err(err) => {
+            error!(error = %err, "failed to load site options for reset link");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html(render_forgot_page(Some("服务器读取数据失败"))),
+            )
+                .into_response();
+        }
+    };
+    let home = options.home.trim().trim_end_matches('/');
+    let reset_url = format!("{}/reset-password?token={}", home, token);
+    let mail = build_reset_password_notify(&options.title, &reset_url, &user.user_email);
+    if let Err(err) = state.mailer.send(&mail).await {
+        // 邮件通道失败不阻断请求：令牌已落库，后续可凭有效令牌再次走重置链路。
+        tracing::warn!(error = %err, "找回密码邮件发送失败");
+    }
+
+    Html(render_forgot_page(Some(
+        "如果该账号存在，找回密码邮件已发送，请查收邮箱。",
+    )))
+    .into_response()
+}
+
+/// 公开重置密码页：按链接中的令牌校验有效性，有效则渲染新密码表单。
+async fn public_reset_page(
+    State(state): State<AppState>,
+    Query(query): Query<ResetQuery>,
+) -> Response {
+    let Some(token) = query.token.filter(|t| !t.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(render_reset_page(None, Some("重置令牌缺失或无效"))),
+        )
+            .into_response();
+    };
+    let now = now_unix_secs();
+    let record = match state.repo.take_reset_token(&token).await {
+        Ok(record) => record,
+        Err(err) => {
+            error!(error = %err, "failed to read reset token");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html(render_reset_page(None, Some("服务器读取数据失败"))),
+            )
+                .into_response();
+        }
+    };
+    let Some(record) = record.filter(|r| reset_token_is_valid(r.expires_at, now)) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(render_reset_page(
+                None,
+                Some("令牌无效或已过期，请重新发起找回密码"),
+            )),
+        )
+            .into_response();
+    };
+    Html(render_reset_page(Some(&record.token), None)).into_response()
+}
+
+/// 公开重置密码提交：校验令牌一次性且有效，更新口令后作废令牌。
+async fn api_reset_submit(
+    State(state): State<AppState>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let token = form.get("token").cloned().unwrap_or_default();
+    let password = form.get("password").cloned().unwrap_or_default();
+    let password2 = form.get("password2").cloned().unwrap_or_default();
+
+    if token.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(render_reset_page(None, Some("令牌无效或已失效"))),
+        )
+            .into_response();
+    }
+    if password.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(render_reset_page(Some(&token), Some("密码不能为空"))),
+        )
+            .into_response();
+    }
+    if password != password2 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(render_reset_page(
+                Some(&token),
+                Some("两次输入的密码不一致"),
+            )),
+        )
+            .into_response();
+    }
+
+    let now = now_unix_secs();
+    let record = match state.repo.take_reset_token(&token).await {
+        Ok(record) => record,
+        Err(err) => {
+            error!(error = %err, "failed to read reset token on submit");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html(render_reset_page(None, Some("服务器读取数据失败"))),
+            )
+                .into_response();
+        }
+    };
+    let Some(record) = record.filter(|r| reset_token_is_valid(r.expires_at, now)) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(render_reset_page(
+                None,
+                Some("令牌无效或已过期，请重新发起找回密码"),
+            )),
+        )
+            .into_response();
+    };
+
+    let Some(password_hash) = hash_wp_password(&password) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Html(render_reset_page(Some(&token), Some("密码哈希生成失败"))),
+        )
+            .into_response();
+    };
+
+    if let Err(err) = state
+        .repo
+        .update_user_password_hash(record.user_id, &password_hash)
+        .await
+    {
+        error!(error = %err, "failed to update password hash");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Html(render_reset_page(Some(&token), Some("服务器写入数据失败"))),
+        )
+            .into_response();
+    }
+    if let Err(err) = state.repo.consume_reset_token(&token).await {
+        error!(error = %err, "failed to consume reset token");
+    }
+    Redirect::to("/admin/login").into_response()
+}
+
+fn render_forgot_page(message: Option<&str>) -> String {
+    let message_html = match message {
+        Some(message) => format!(
+            "<p class=\"notice\" style=\"color:#066\">{}</p>",
+            html_escape(message)
+        ),
+        None => String::new(),
+    };
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>找回密码</title>
+<style>body{{max-width:360px;margin:64px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0 4px}}input{{width:100%;box-sizing:border-box}}button{{margin-top:16px;width:100%}}.notice{{margin:8px 0}}</style>
+<body>
+<h1>找回密码</h1>
+{message_html}
+<form method="post" action="/api/forgot-password">
+<label for="login_or_email">登录名或邮箱</label><input id="login_or_email" name="login_or_email" autocomplete="username" required>
+<button type="submit">发送找回邮件</button>
+</form>
+<p><a href="/admin/login">返回登录</a></p>
+</body></html>"#,
+    )
+}
+
+fn render_reset_page(token: Option<&str>, message: Option<&str>) -> String {
+    let message_html = match message {
+        Some(message) => format!(
+            "<p class=\"error\" style=\"color:#b00\">{}</p>",
+            html_escape(message)
+        ),
+        None => String::new(),
+    };
+    let token_value = token.unwrap_or_default();
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>设置新密码</title>
+<style>body{{max-width:360px;margin:64px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0 4px}}input{{width:100%;box-sizing:border-box}}button{{margin-top:16px;width:100%}}.error{{margin:8px 0}}</style>
+<body>
+<h1>设置新密码</h1>
+{message_html}
+<form method="post" action="/api/reset-password">
+<input type="hidden" name="token" value="{token_value}">
+<label for="password">新密码</label><input id="password" name="password" type="password" autocomplete="new-password" required>
+<label for="password2">确认新密码</label><input id="password2" name="password2" type="password" autocomplete="new-password" required>
+<button type="submit">保存新密码</button>
 </form>
 <p><a href="/admin/login">返回登录</a></p>
 </body></html>"#,
@@ -4223,6 +4498,45 @@ mod tests {
     fn register_form_renders_error_message() {
         let html = render_register_page(Some("邮箱格式不正确"));
         assert!(html.contains("邮箱格式不正确"));
+    }
+
+    #[test]
+    fn forgot_form_renders_login_or_email_field() {
+        let html = render_forgot_page(None);
+        assert!(html.contains("name=\"login_or_email\""));
+        assert!(html.contains("/api/forgot-password"));
+    }
+
+    #[test]
+    fn reset_form_renders_hidden_token_and_password_fields() {
+        let html = render_reset_page(Some("tok123"), None);
+        assert!(html.contains("name=\"token\" value=\"tok123\""));
+        assert!(html.contains("name=\"password\""));
+        assert!(html.contains("name=\"password2\""));
+        assert!(html.contains("/api/reset-password"));
+    }
+
+    #[test]
+    fn reset_form_escapes_error_message() {
+        let html = render_reset_page(None, Some("<script>x</script>"));
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn reset_token_validity_uses_strict_future_timestamp() {
+        assert!(reset_token_is_valid(2000, 1000));
+        assert!(!reset_token_is_valid(1000, 1000));
+        assert!(!reset_token_is_valid(500, 1000));
+    }
+
+    #[test]
+    fn reset_tokens_are_unique_and_long_enough() {
+        let a = new_reset_token();
+        let b = new_reset_token();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
     }
 
     #[test]

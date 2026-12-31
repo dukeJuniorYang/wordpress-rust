@@ -319,6 +319,28 @@ pub fn build_comment_moderation_notify(
     }
 }
 
+/// 构建「找回密码」通知邮件：收件人由调用方传入，正文含一次性重置链接。
+pub fn build_reset_password_notify(
+    site_title: &str,
+    reset_url: &str,
+    recipient: &str,
+) -> MailMessage {
+    let subject = format!("[{}] 找回密码", site_title);
+    let body = format!(
+        "站点「{site_title}」收到找回密码请求。\n\n\
+         如系本人操作，请访问下面的链接设置新密码：\n{reset_url}\n\n\
+         该链接仅在有效期内有效，使用后即失效。\n\
+         如非本人操作，可忽略本邮件，账号密码保持不变。\n",
+        site_title = escape_mail_text(site_title),
+        reset_url = escape_mail_text(reset_url),
+    );
+    MailMessage {
+        to: recipient.to_string(),
+        subject,
+        body,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,6 +405,19 @@ mod tests {
         );
         assert!(mail.subject.contains("待审"));
         assert!(mail.body.contains("待审核"));
+    }
+
+    #[test]
+    fn reset_mail_carries_recipient_and_link() {
+        let mail = build_reset_password_notify(
+            "演示站点",
+            "https://example.test/reset-password?token=abc123",
+            "reader@example.test",
+        );
+        assert_eq!(mail.to, "reader@example.test");
+        assert!(mail.subject.contains("找回密码"));
+        assert!(mail.body.contains("abc123"));
+        assert!(mail.body.contains("演示站点"));
     }
 
     #[tokio::test]

@@ -298,6 +298,22 @@ pub struct NewAdminUser {
     pub roles: Vec<String>,
 }
 
+/// 找回密码命中用户的只读视图：按登录名或邮箱查找，不含口令哈希。
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct ResetUser {
+    pub id: i64,
+    pub user_login: String,
+    pub user_email: String,
+}
+
+/// 有效找回密码令牌解析结果；过期判定由调用方按 Unix 秒时间戳在 Rust 侧完成。
+#[derive(Clone, Debug)]
+pub struct ResetToken {
+    pub token: String,
+    pub user_id: i64,
+    pub expires_at: i64,
+}
+
 /// 更新后台用户；角色与密码为可选项，缺省保持原值。昵称 / 名 / 姓 / 简介按全字段回写。
 #[derive(Clone, Debug, Default)]
 pub struct AdminUserUpdate {
