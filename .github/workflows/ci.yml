@@ -124,7 +124,12 @@ jobs:
       - name: Run real-database regression (Invoke-Gate.ps1 -Regression)
         shell: bash
         env:
+          # 凭据与测试向量一律经 env 传入再由 shell 变量引用：secret 里含 $ 段（如 bcrypt 哈希的 $2y$），
+          # 直接内联到 run 脚本会被 bash 当作变量展开（set -u 下报 unbound variable），且内联会进 argv。
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
           DB_ROOT_PASSWORD: ${{ secrets.DB_ROOT_PASSWORD }}
+          TEST_PASSWORD: ${{ secrets.TEST_PASSWORD }}
+          TEST_BCRYPT_HASH: ${{ secrets.TEST_BCRYPT_HASH }}
         run: |
           set -euo pipefail
           pwsh -NoProfile -File scripts/Invoke-Gate.ps1 -Regression \
@@ -132,13 +137,13 @@ jobs:
             -BaseUrl "http://127.0.0.1:8080" \
             -DbHost "127.0.0.1" -DbPort "3306" \
             -DbName "wordpress_rust" -DbUser "wp_rust" \
-            -DbPassword "${{ secrets.DB_PASSWORD }}" \
+            -DbPassword "$DB_PASSWORD" \
             -DbRootUser "root" -DbRootPassword "$DB_ROOT_PASSWORD" \
             -TablePrefix "wp_" \
             -UploadDir "${{ github.workspace }}/uploads" \
             -TestLogin "admin" \
-            -TestPassword "${{ secrets.TEST_PASSWORD }}" \
-            -TestBcryptHash "${{ secrets.TEST_BCRYPT_HASH }}"
+            -TestPassword "$TEST_PASSWORD" \
+            -TestBcryptHash "$TEST_BCRYPT_HASH"
 
       - name: Backend and crash logs (on failure)
         if: failure()
