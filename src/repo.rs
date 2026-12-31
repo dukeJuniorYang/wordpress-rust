@@ -349,6 +349,8 @@ pub trait Repo: Send + Sync {
     async fn list_admin_users(&self) -> RepoResult<Vec<AdminUserView>>;
     /// 判定登录名是否已被占用（新建时查重）。
     async fn admin_user_login_taken(&self, login: &str) -> RepoResult<bool>;
+    /// 判定邮箱是否已被占用（新建 / 注册时查重）。
+    async fn admin_user_email_taken(&self, email: &str) -> RepoResult<bool>;
     /// 新建后台用户并落库能力 / 昵称元数据，返回新用户 ID。
     async fn create_admin_user(&self, input: &NewAdminUser) -> RepoResult<i64>;
     /// 更新后台用户资料 / 角色 / 可选密码；用户不存在返回 `Ok(false)`。
@@ -1533,9 +1535,24 @@ impl Repo for MysqlRepo {
         Ok(total > 0)
     }
 
+    async fn admin_user_email_taken(&self, email: &str) -> RepoResult<bool> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) AS total FROM {users} WHERE user_email = ?",
+            users = self.users,
+        )))
+        .bind(email)
+        .fetch_one(&self.pool)
+        .await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total > 0)
+    }
+
     async fn create_admin_user(&self, input: &NewAdminUser) -> RepoResult<i64> {
         if self.admin_user_login_taken(&input.user_login).await? {
             return Err(RepoError::Conflict("登录名已存在".to_string()));
+        }
+        if self.admin_user_email_taken(&input.user_email).await? {
+            return Err(RepoError::Conflict("邮箱已存在".to_string()));
         }
         let now = chrono_now_string();
         let mut tx = self.pool.begin().await?;
@@ -3895,9 +3912,24 @@ impl Repo for SqliteRepo {
         Ok(total > 0)
     }
 
+    async fn admin_user_email_taken(&self, email: &str) -> RepoResult<bool> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) AS total FROM {users} WHERE user_email = ?",
+            users = self.users,
+        )))
+        .bind(email)
+        .fetch_one(&self.pool)
+        .await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total > 0)
+    }
+
     async fn create_admin_user(&self, input: &NewAdminUser) -> RepoResult<i64> {
         if self.admin_user_login_taken(&input.user_login).await? {
             return Err(RepoError::Conflict("登录名已存在".to_string()));
+        }
+        if self.admin_user_email_taken(&input.user_email).await? {
+            return Err(RepoError::Conflict("邮箱已存在".to_string()));
         }
         let now = chrono_now_string();
         let mut tx = self.pool.begin().await?;

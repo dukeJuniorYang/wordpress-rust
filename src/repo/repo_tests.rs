@@ -2600,6 +2600,20 @@ async fn admin_user_list_create_update_round_trips() {
         "重复登录名应返回 Conflict"
     );
 
+    let dup_email = repo
+        .create_admin_user(&NewAdminUser {
+            user_login: "another_one".into(),
+            user_email: "editor@example.test".into(),
+            display_name: "邮箱重复".into(),
+            password_hash: "$P$dummy".into(),
+            roles: vec!["subscriber".into()],
+        })
+        .await;
+    assert!(
+        matches!(dup_email, Err(RepoError::Conflict(_))),
+        "重复邮箱应返回 Conflict"
+    );
+
     let after = repo.list_admin_users().await.expect("新建后列表读取失败");
     assert_eq!(after.len(), 2);
     let new_user = after

@@ -228,6 +228,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/{slug}", get(page_page))
         .route("/api/page/{slug}", get(api_page))
         .route("/api/distribution", get(api_distribution))
+        .route("/register", get(public_register_page))
+        .route("/api/register", post(api_public_register))
         .route("/wp-content/uploads/{*path}", get(media::serve_upload))
         .merge(auth::admin_public_routes())
         .merge(admin_protected)
@@ -1124,6 +1126,109 @@ async fn api_admin_user_create(
         Ok(_) => Redirect::to("/admin/users").into_response(),
         Err(err) => repo_error_response(err),
     }
+}
+
+/// 公开注册表单页（不挂后台能力门）。
+async fn public_register_page() -> Response {
+    Html(render_register_page(None)).into_response()
+}
+
+/// 公开注册提交：最小字段集，角色固定 subscriber，不自动登录、不发激活邮件。
+async fn api_public_register(
+    State(state): State<AppState>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let login = form
+        .get("user_login")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    let email = form
+        .get("user_email")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    let display_name = form
+        .get("display_name")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    let password = form.get("password").cloned().unwrap_or_default();
+
+    if login.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(render_register_page(Some("登录名不能为空"))),
+        )
+            .into_response();
+    }
+    if !valid_user_email(&email) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(render_register_page(Some("邮箱格式不正确"))),
+        )
+            .into_response();
+    }
+    if password.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(render_register_page(Some("密码不能为空"))),
+        )
+            .into_response();
+    }
+    let Some(password_hash) = hash_wp_password(&password) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "密码哈希生成失败" })),
+        )
+            .into_response();
+    };
+    let display_name = if display_name.is_empty() {
+        login.clone()
+    } else {
+        display_name
+    };
+    let input = NewAdminUser {
+        user_login: login,
+        user_email: email,
+        display_name,
+        password_hash,
+        roles: vec!["subscriber".to_string()],
+    };
+    match state.repo.create_admin_user(&input).await {
+        Ok(_) => Redirect::to("/admin/login").into_response(),
+        Err(RepoError::Conflict(message)) => (
+            StatusCode::CONFLICT,
+            Html(render_register_page(Some(&message))),
+        )
+            .into_response(),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+fn render_register_page(error: Option<&str>) -> String {
+    let error_html = match error {
+        Some(message) => {
+            format!(
+                "<p class=\"error\" style=\"color:#b00\">{}</p>",
+                html_escape(message)
+            )
+        }
+        None => String::new(),
+    };
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>注册账号</title>
+<style>body{{max-width:360px;margin:64px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0 4px}}input{{width:100%;box-sizing:border-box}}button{{margin-top:16px;width:100%}}.error{{margin:8px 0}}</style>
+<body>
+<h1>注册账号</h1>
+{error_html}
+<form method="post" action="/api/register">
+<label for="user_login">登录名</label><input id="user_login" name="user_login" autocomplete="username" required>
+<label for="user_email">邮箱</label><input id="user_email" name="user_email" type="email" autocomplete="email" required>
+<label for="display_name">显示名（可选）</label><input id="display_name" name="display_name" autocomplete="name">
+<label for="password">密码</label><input id="password" name="password" type="password" autocomplete="new-password" required>
+<button type="submit">注册</button>
+</form>
+<p><a href="/admin/login">返回登录</a></p>
+</body></html>"#,
+    )
 }
 
 async fn api_admin_user_update(
@@ -4103,6 +4208,21 @@ mod tests {
         assert!(html.contains("name=\"password\""));
         assert!(html.contains("/admin/api/users/new"));
         assert!(!html.contains("disabled"));
+    }
+
+    #[test]
+    fn register_form_renders_public_fields() {
+        let html = render_register_page(None);
+        assert!(html.contains("name=\"user_login\""));
+        assert!(html.contains("name=\"user_email\""));
+        assert!(html.contains("name=\"password\""));
+        assert!(html.contains("/api/register"));
+    }
+
+    #[test]
+    fn register_form_renders_error_message() {
+        let html = render_register_page(Some("邮箱格式不正确"));
+        assert!(html.contains("邮箱格式不正确"));
     }
 
     #[test]
