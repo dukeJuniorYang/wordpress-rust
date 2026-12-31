@@ -187,6 +187,7 @@ fn options_from_map(map: &HashMap<String, String>) -> SiteOptions {
     let moderation_notify = get("moderation_notify") != "0";
     // WP `show_avatars` 缺省开启；仅显式 "0" 视为关闭。
     let show_avatars = get("show_avatars") != "0";
+    let avatar_default = crate::util::normalize_avatar_default(&get("avatar_default"));
     let admin_email = get("admin_email");
     let default_category = get("default_category").parse::<i64>().unwrap_or(1).max(0);
     let page_for_privacy_policy = get("wp_page_for_privacy_policy")
@@ -247,6 +248,7 @@ fn options_from_map(map: &HashMap<String, String>) -> SiteOptions {
         comments_notify,
         moderation_notify,
         show_avatars,
+        avatar_default,
         admin_email,
         default_category,
         page_for_privacy_policy,
@@ -1128,6 +1130,10 @@ impl Repo for MysqlRepo {
                 } else {
                     "0".to_string()
                 },
+            ),
+            (
+                "avatar_default",
+                crate::util::normalize_avatar_default(&request.avatar_default),
             ),
             ("admin_email", request.admin_email.trim().to_string()),
             (
@@ -3369,6 +3375,10 @@ impl Repo for SqliteRepo {
                 } else {
                     "0".to_string()
                 },
+            ),
+            (
+                "avatar_default",
+                crate::util::normalize_avatar_default(&request.avatar_default),
             ),
             ("admin_email", request.admin_email.trim().to_string()),
             (

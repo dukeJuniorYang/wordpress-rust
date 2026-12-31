@@ -27,16 +27,37 @@ pub fn url_encode(input: &str) -> String {
 /// Gravatar 头像默认尺寸（像素，对齐 WP 讨论设置头像尺寸缺省口径）。
 pub const GRAVATAR_DEFAULT_SIZE: u16 = 96;
 
-/// 派生 Gravatar 头像 URL：邮箱 trim + 小写后取 MD5 小写十六进制；空邮箱回退 mystery-person
-/// 占位图（`d=mp`）。固定尺寸；是否展示头像由 `show_avatars` 开关控制，默认头像选择 `avatar_default` 尚未接线。
-pub fn gravatar_url(email: &str, size: u16) -> String {
+/// 默认头像样式白名单（对齐 WP 讨论设置默认头像选择；Gravatar `d` 参数透传值）。
+const AVATAR_DEFAULT_ALLOWED: [&str; 6] = [
+    "mp",
+    "identicon",
+    "monsterid",
+    "wavatar",
+    "retro",
+    "robohash",
+];
+
+/// 归一化 `avatar_default` 选项：WP 旧称 `mystery` 映射到 `mp`；白名单外非法 / 空值回退 `mp`。
+pub fn normalize_avatar_default(raw: &str) -> String {
+    let value = raw.trim().to_lowercase();
+    match value.as_str() {
+        "mystery" => "mp".to_string(),
+        v if AVATAR_DEFAULT_ALLOWED.contains(&v) => v.to_string(),
+        _ => "mp".to_string(),
+    }
+}
+
+/// 派生 Gravatar 头像 URL：邮箱 trim + 小写后取 MD5 小写十六进制；空邮箱回退所选默认头像样式。
+/// `default_style` 经 [`normalize_avatar_default`] 归一化。固定尺寸；是否展示头像由 `show_avatars` 开关控制。
+pub fn gravatar_url(email: &str, size: u16, default_style: &str) -> String {
     let trimmed = email.trim().to_lowercase();
     let size = size.max(1);
+    let default = normalize_avatar_default(default_style);
     if trimmed.is_empty() {
-        return format!("https://www.gravatar.com/avatar/?s={size}&d=mp&r=g");
+        return format!("https://www.gravatar.com/avatar/?s={size}&d={default}&r=g");
     }
     let digest = md5::compute(trimmed.as_bytes());
-    format!("https://www.gravatar.com/avatar/{digest:x}?s={size}&d=mp&r=g")
+    format!("https://www.gravatar.com/avatar/{digest:x}?s={size}&d={default}&r=g")
 }
 
 /// WP `post_name` slug 最大长度（编码后字符串长度，对齐 `_truncate_post_slug` 默认值）。
@@ -983,12 +1004,12 @@ mod client_ip_tests {
 
 #[cfg(test)]
 mod gravatar_tests {
-    use super::gravatar_url;
+    use super::{gravatar_url, normalize_avatar_default};
 
     #[test]
     fn normalizes_case_and_trim_before_hashing() {
         // md5("user@example.com") 小写十六进制。
-        let url = gravatar_url("  User@Example.COM ", 96);
+        let url = gravatar_url("  User@Example.COM ", 96, "mp");
         assert_eq!(
             url,
             "https://www.gravatar.com/avatar/b58996c504c5638798eb6b511e6f49af?s=96&d=mp&r=g"
@@ -996,14 +1017,23 @@ mod gravatar_tests {
     }
 
     #[test]
-    fn empty_email_falls_back_to_mystery_person() {
-        let url = gravatar_url("   ", 48);
-        assert_eq!(url, "https://www.gravatar.com/avatar/?s=48&d=mp&r=g");
+    fn empty_email_falls_back_to_selected_default_style() {
+        let url = gravatar_url("   ", 48, "identicon");
+        assert_eq!(url, "https://www.gravatar.com/avatar/?s=48&d=identicon&r=g");
     }
 
     #[test]
     fn size_floored_to_one() {
-        let url = gravatar_url("a@b.com", 0);
+        let url = gravatar_url("a@b.com", 0, "mp");
         assert!(url.contains("s=1"));
+    }
+
+    #[test]
+    fn normalize_default_style_maps_legacy_mystery_and_rejects_unknown() {
+        assert_eq!(normalize_avatar_default("mystery"), "mp");
+        assert_eq!(normalize_avatar_default("  Identicon "), "identicon");
+        assert_eq!(normalize_avatar_default("robohash"), "robohash");
+        assert_eq!(normalize_avatar_default(""), "mp");
+        assert_eq!(normalize_avatar_default("custom-local"), "mp");
     }
 }

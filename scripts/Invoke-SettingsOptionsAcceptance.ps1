@@ -97,6 +97,7 @@ function New-Patch($baseline, [hashtable]$overrides) {
         comments_notify             = $baseline.comments_notify
         moderation_notify           = $baseline.moderation_notify
         show_avatars                = $baseline.show_avatars
+        avatar_default              = $baseline.avatar_default
         admin_email                 = $baseline.admin_email
         default_category            = $baseline.default_category
         page_for_privacy_policy     = $baseline.page_for_privacy_policy
@@ -161,6 +162,7 @@ try {
         comments_notify         = $false
         moderation_notify       = $true
         show_avatars            = $false
+        avatar_default          = "identicon"
     }
     $save = Post-Json "/admin/api/settings" $patch
     Assert-True ($save.status -eq "saved") "保存新选项返回 saved（实际 $($save.status)）"
@@ -182,6 +184,7 @@ try {
     Assert-True (-not $updated.comments_notify) "新评论通知开关关闭已落库（实际 $($updated.comments_notify)）"
     Assert-True ($updated.moderation_notify) "待审通知开关开启已落库（实际 $($updated.moderation_notify)）"
     Assert-True (-not $updated.show_avatars) "头像展示开关关闭已落库（实际 $($updated.show_avatars)）"
+    Assert-True ($updated.avatar_default -eq "identicon") "默认头像样式回读一致（实际 $($updated.avatar_default)）"
 
     # 4. 非法枚举与负值归一化。
     $badPatch = New-Patch $updated @{
@@ -195,6 +198,7 @@ try {
         large_size_w           = -5
         large_size_h           = -6
         comment_max_links      = -7
+        avatar_default         = "bogus-local"
     }
     Post-Json "/admin/api/settings" $badPatch | Out-Null
     $normalized = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers @{ Cookie = $sessionCookie }
@@ -208,6 +212,7 @@ try {
     Assert-True ($normalized.large_size_w -eq 0) "负大尺寸宽归 0（实际 $($normalized.large_size_w)）"
     Assert-True ($normalized.large_size_h -eq 0) "负大尺寸高归 0（实际 $($normalized.large_size_h)）"
     Assert-True ($normalized.comment_max_links -eq 0) "负外链阈值归 0（实际 $($normalized.comment_max_links)）"
+    Assert-True ($normalized.avatar_default -eq "mp") "非法默认头像样式归一为 mp（实际 $($normalized.avatar_default)）"
 } finally {
     # 5. 回退基线设置与管理员口令哈希。
     if ($sessionCookie) {
@@ -238,6 +243,7 @@ Assert-True ($restored.disallowed_keys -eq $baseline.disallowed_keys) "结束后
 Assert-True ($restored.comments_notify -eq $baseline.comments_notify) "结束后新评论通知开关回退基线"
 Assert-True ($restored.moderation_notify -eq $baseline.moderation_notify) "结束后待审通知开关回退基线"
 Assert-True ($restored.show_avatars -eq $baseline.show_avatars) "结束后头像展示开关回退基线"
+Assert-True ($restored.avatar_default -eq $baseline.avatar_default) "结束后默认头像样式回退基线"
 
 Write-Host ""
 if ($failures.Count -eq 0) {

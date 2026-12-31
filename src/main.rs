@@ -1999,6 +1999,14 @@ fn render_settings_page(options: &SiteOptions) -> String {
     <label><input type="checkbox" name="comments_notify" value="1" {comments_notify_checked}> 新评论发布后通知管理员</label>
     <label><input type="checkbox" name="moderation_notify" value="1" {moderation_notify_checked}> 评论进入待审时通知管理员</label>
     <label><input type="checkbox" name="show_avatars" value="1" {show_avatars_checked}> 展示评论头像</label>
+    <label>默认头像<select name="avatar_default">
+      <option value="mp" {avatar_sel_mp}>神秘人</option>
+      <option value="identicon" {avatar_sel_identicon}>Identicon</option>
+      <option value="monsterid" {avatar_sel_monsterid}>MonsterID</option>
+      <option value="wavatar" {avatar_sel_wavatar}>Wavatar</option>
+      <option value="retro" {avatar_sel_retro}>Retro</option>
+      <option value="robohash" {avatar_sel_robohash}>RoboHash</option>
+    </select></label>
   </section>
   <section><h2>隐私</h2>
     <label>隐私政策页页面 ID<input name="page_for_privacy_policy" type="number" min="0" value="{privacy_page}"></label>
@@ -2070,6 +2078,12 @@ fn render_settings_page(options: &SiteOptions) -> String {
             ""
         },
         show_avatars_checked = if options.show_avatars { "checked" } else { "" },
+        avatar_sel_mp = selected(options.avatar_default == "mp"),
+        avatar_sel_identicon = selected(options.avatar_default == "identicon"),
+        avatar_sel_monsterid = selected(options.avatar_default == "monsterid"),
+        avatar_sel_wavatar = selected(options.avatar_default == "wavatar"),
+        avatar_sel_retro = selected(options.avatar_default == "retro"),
+        avatar_sel_robohash = selected(options.avatar_default == "robohash"),
         privacy_page = options.page_for_privacy_policy,
         posts_per_page = options.posts_per_page,
         show_posts = selected(options.show_on_front == "posts"),
@@ -2436,6 +2450,7 @@ fn render_comment_node(
         let avatar = html_escape(&util::gravatar_url(
             &comment.email,
             util::GRAVATAR_DEFAULT_SIZE,
+            &options.avatar_default,
         ));
         format!("<img class=\"avatar\" src=\"{avatar}\" alt=\"{author_label}\"> ")
     } else {

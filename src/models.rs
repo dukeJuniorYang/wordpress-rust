@@ -45,6 +45,8 @@ pub struct SiteOptions {
     pub moderation_notify: bool,
     /// 是否在前台评论列表展示头像（对齐 WP `show_avatars`，缺省开启）。
     pub show_avatars: bool,
+    /// 默认头像样式（对齐 WP `avatar_default`，白名单归一化后透传 Gravatar `d` 参数）。
+    pub avatar_default: String,
     /// 站点管理员邮箱（对齐 WP `admin_email`）。
     pub admin_email: String,
     /// 新文章默认分类 ID（对齐 WP `default_category`；缺省 1，即未分类）。
@@ -597,6 +599,9 @@ pub struct SettingsWriteRequest {
     /// 是否在前台评论列表展示头像（`show_avatars`，缺省开启；库内无记录时读取侧视为开）。
     #[serde(default = "default_true")]
     pub show_avatars: bool,
+    /// 默认头像样式（`avatar_default`，缺省 `mp`；非法值读取侧归一化为 `mp`）。
+    #[serde(default)]
+    pub avatar_default: String,
     /// 站点管理员邮箱（`admin_email`）。
     #[serde(default)]
     pub admin_email: String,
