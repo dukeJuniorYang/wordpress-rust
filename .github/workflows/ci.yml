@@ -121,17 +121,6 @@ jobs:
           tail -n 200 logs/stdout.log || true
           exit 1
 
-      - name: Diagnostic secrets shape
-        shell: bash
-        env:
-          TEST_PASSWORD: ${{ secrets.TEST_PASSWORD }}
-          TEST_BCRYPT_HASH: ${{ secrets.TEST_BCRYPT_HASH }}
-        run: |
-          echo "password length: ${#TEST_PASSWORD}"
-          echo "hash length: ${#TEST_BCRYPT_HASH}"
-          echo "hash prefix: ${TEST_BCRYPT_HASH:0:4}"
-          echo "hash parts: $(printf '%s' "$TEST_BCRYPT_HASH" | awk -F'\$' '{print NF}')"
-
       - name: Run real-database regression (Invoke-Gate.ps1 -Regression)
         shell: bash
         env:
