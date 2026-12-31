@@ -50,6 +50,10 @@ $RegressionEnvMap = [ordered]@{
     UploadDir       = "WP_UPLOAD_DIR"
     TestLogin       = "WP_TEST_LOGIN"
     TestPassword    = "WP_TEST_PASSWORD"
+    # 部分脚本（AdminUser / AuthSession / Register / ResetPassword / RoleCapability）用的是夹具账号口令变量名，
+    # 与 TestPassword 同源；CI 只注入 WP_TEST_PASSWORD，这里一并映射，避免这些脚本在无 docker/.env 的 runner 上拿到空口令。
+    FixturePassword = "WP_TEST_PASSWORD"
+    AdminPassword   = "WP_TEST_PASSWORD"
     TestBcryptHash  = "WP_TEST_BCRYPT_HASH"
     PlaceholderHash = "WP_PLACEHOLDER_HASH"
 }
