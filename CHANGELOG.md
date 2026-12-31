@@ -38,6 +38,7 @@
 - master 保护规则升级：必过检查由单一 `static` 扩为 `static` + `S2 regression`（`strict` 保留），并开启 `require_code_owner_reviews`（`.github/CODEOWNERS` 生效）；签名提交因签名密钥未注册（PAT 缺 `admin:ssh_signing_key`）仍暂缓。
 - S3 release 首轮实跑验证：以 `workflow_dispatch` 触发 master `8e60e23`（run #63），S1/S2/S3 三 job 全绿，产出 `release-master` artifact（6.74 MB，含 tar.gz 与 `SHA256SUMS.txt`，保留 30 天）与 `regression-backend-logs`；非标签触发不创建 Release，符合设计。
 - 提交签名（SSH 方案）：新增专用无口令签名密钥 `~/.ssh/id_ed25519_signing`（与推送用 `id_ed25519` 分离），仓库级配置 `gpg.format=ssh`、`user.signingkey`、`commit/tag.gpgsign=true`、`gpg.ssh.allowedSignersFile`，提交者身份改为账号 noreply 邮箱以避免 Unverified；该公钥已在 GitHub 注册为 Signing Key 并开启 master `required_signatures`，已签名提交经验签 `verified=true / reason=valid`（口径见 `docs/16` §4.3）。
+- Gitee Go 侧 S1 流水线落地：定义回写到 `.workflow/wordpress-rust-ci.yml`（非旧例 `.gitee/workflows/`，该旧文件已删除），Gitee master `80bcde0` 生效；自托管主机组 `wordpress-rust-linux`（id `30519`）在云主机注册 runner 并保持 ONLINE、心跳正常。但第 1–10 次构建全部在调度阶段失败（`agents not available`）——公共池 `gitee-go`、主机组标识、数字 id 三种取值与单步 `echo` 探针均复现；计费接口返回 `active / beUnLimitTime / 1000 核分` 而旧计费页显示「未开通 Gitee Go 仓库、0 分钟」，已提工单 [#IL7KMM](https://gitee.com/oschina/git-osc/issues/IL7KMM)，实测与待决见 `docs/16` §3.4。
 
 ### 破坏性变更
 
