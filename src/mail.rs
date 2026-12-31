@@ -1,11 +1,16 @@
-//! 邮件通知通道接缝：SMTP 配置、邮件模型、发送端口与评论通知构建纯函数。
+//! 邮件通知通道：SMTP 配置、邮件模型、发送端口与评论通知构建纯函数。
 //!
-//! 一期不接入真实 SMTP 客户端（外部通道后置）：装配层缺省注入 [`NullMailer`]，
-//! 发送调用静默丢弃；[`RecordingMailer`] 供单测捕获发出的邮件。后续接入真实
-//! SMTP（如 lettre）时仅需新增 [`Mailer`] 实现，构建器与调用点保持不变。
+//! 发送端口 [`Mailer`] 提供三种实现：[`NullMailer`]（静默丢弃，未配置或缺省）、
+//! [`RecordingMailer`]（单测捕获）、[`SmtpMailer`]（真实 SMTP 外发，按配置装配）。
+//! 未配置 `SMTP_HOST` 时不发起任何外发；真实投递链路的端到端联调由部署环境提供。
 
-use crate::error::RepoResult;
+use crate::error::{RepoError, RepoResult};
 use crate::models::CommentVerdict;
+use lettre::{
+    Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
+    message::{Mailbox, header::ContentType},
+    transport::smtp::authentication::Credentials,
+};
 use std::env;
 use std::sync::{Arc, Mutex};
 
@@ -36,7 +41,7 @@ impl SmtpEncryption {
     }
 }
 
-/// SMTP 连接配置（对齐 WP 插件式 SMTP 设置项）；一期仅持有参数、不建连。
+/// SMTP 连接配置（对齐 WP 插件式 SMTP 设置项）；由 [`SmtpMailer`] 据此建立连接。
 #[derive(Clone, Debug)]
 pub struct MailConfig {
     /// SMTP 主机；为空表示通道未启用，装配层回退 [`NullMailer`]。
@@ -95,7 +100,7 @@ impl MailConfig {
         }
     }
 
-    /// 是否配置了可用的 SMTP 主机；一期未配置时不发起任何外发。
+    /// 是否配置了可用的 SMTP 主机；未配置时不发起任何外发。
     pub fn enabled(&self) -> bool {
         self.host.is_some()
     }
@@ -133,13 +138,13 @@ pub fn comment_notification_kind(
     }
 }
 
-/// 邮件发送端口：一期由装配层注入空实现，真实 SMTP 实现后置。
+/// 邮件发送端口：装配层按 SMTP 配置注入真实或空实现。
 #[async_trait::async_trait]
 pub trait Mailer: Send + Sync {
     async fn send(&self, message: &MailMessage) -> RepoResult<()>;
 }
 
-/// 空邮件发送器：丢弃所有邮件，通道未配置 / 一期缺省使用。
+/// 空邮件发送器：丢弃所有邮件，通道未配置或缺省使用。
 #[derive(Clone, Debug, Default)]
 pub struct NullMailer;
 
@@ -176,6 +181,75 @@ impl Mailer for RecordingMailer {
         if let Ok(mut guard) = self.inner.lock() {
             guard.push(message.clone());
         }
+        Ok(())
+    }
+}
+
+/// 真实 SMTP 发送器：按 [`MailConfig`] 建立异步 SMTP 连接并外发邮件。
+///
+/// 仅在 [`MailConfig::enabled`] 为真时由装配层构造；连接 / 认证 / 投递失败归一为
+/// [`RepoError::Internal`]。本地无真实 SMTP 服务器时不做端到端外发验收。
+pub struct SmtpMailer {
+    transport: AsyncSmtpTransport<Tokio1Executor>,
+    from_address: String,
+    from_name: String,
+}
+
+impl SmtpMailer {
+    pub fn new(config: &MailConfig) -> RepoResult<Self> {
+        let host = config
+            .host
+            .clone()
+            .ok_or_else(|| RepoError::InvalidInput("SMTP 主机未配置".to_string()))?;
+        let mut builder = match config.encryption {
+            SmtpEncryption::Ssl => AsyncSmtpTransport::<Tokio1Executor>::relay(&host)
+                .map_err(|e| RepoError::Internal(e.into()))?,
+            SmtpEncryption::StartTls => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&host)
+                .map_err(|e| RepoError::Internal(e.into()))?,
+            SmtpEncryption::None => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&host),
+        };
+        builder = builder.port(config.port);
+        if let (Some(username), Some(password)) = (&config.username, &config.password) {
+            builder = builder.credentials(Credentials::new(username.clone(), password.clone()));
+        }
+        Ok(Self {
+            transport: builder.build(),
+            from_address: config.from_address.clone(),
+            from_name: config.from_name.clone(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl Mailer for SmtpMailer {
+    async fn send(&self, message: &MailMessage) -> RepoResult<()> {
+        let from_addr: Address = self
+            .from_address
+            .parse()
+            .map_err(|e| RepoError::InvalidInput(format!("发件人地址非法：{e}")))?;
+        let to_addr: Address = message
+            .to
+            .parse()
+            .map_err(|e| RepoError::InvalidInput(format!("收件人地址非法：{e}")))?;
+        let from = Mailbox::new(
+            match self.from_name.is_empty() {
+                true => None,
+                false => Some(self.from_name.clone()),
+            },
+            from_addr,
+        );
+        let to = Mailbox::new(None, to_addr);
+        let email = Message::builder()
+            .from(from)
+            .to(to)
+            .subject(&message.subject)
+            .header(ContentType::TEXT_PLAIN)
+            .body(message.body.clone())
+            .map_err(|e| RepoError::Internal(e.into()))?;
+        self.transport
+            .send(email)
+            .await
+            .map_err(|e| RepoError::Internal(anyhow::anyhow!("SMTP 投递失败：{e}")))?;
         Ok(())
     }
 }
@@ -329,5 +403,47 @@ mod tests {
         assert_eq!(SmtpEncryption::from_env(Some("ssl")), SmtpEncryption::Ssl);
         assert_eq!(SmtpEncryption::from_env(Some("none")), SmtpEncryption::None);
         assert_eq!(SmtpEncryption::from_env(None), SmtpEncryption::StartTls);
+    }
+
+    #[test]
+    fn smtp_mailer_rejects_missing_host() {
+        let cfg = MailConfig::default();
+        assert!(matches!(
+            SmtpMailer::new(&cfg),
+            Err(RepoError::InvalidInput(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn smtp_mailer_builds_with_relay_config() {
+        let cfg = MailConfig {
+            host: Some("smtp.example.test".to_string()),
+            port: 587,
+            username: Some("user".to_string()),
+            password: Some("secret".to_string()),
+            encryption: SmtpEncryption::StartTls,
+            from_address: "admin@example.test".to_string(),
+            from_name: "站点管理员".to_string(),
+        };
+        assert!(SmtpMailer::new(&cfg).is_ok());
+    }
+
+    #[tokio::test]
+    async fn smtp_mailer_rejects_invalid_recipient_before_connect() {
+        let cfg = MailConfig {
+            host: Some("smtp.example.test".to_string()),
+            from_address: "admin@example.test".to_string(),
+            ..Default::default()
+        };
+        let mailer = SmtpMailer::new(&cfg).expect("配置合法时构造应成功");
+        let msg = MailMessage {
+            to: "not-an-email".to_string(),
+            subject: "s".to_string(),
+            body: "b".to_string(),
+        };
+        assert!(matches!(
+            mailer.send(&msg).await,
+            Err(RepoError::InvalidInput(_))
+        ));
     }
 }

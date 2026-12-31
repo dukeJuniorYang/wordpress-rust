@@ -15,8 +15,8 @@ use axum::{
 };
 use config::{AppConfig, DatabaseBackend};
 use mail::{
-    NotificationKind, NullMailer, build_comment_approved_notify, build_comment_moderation_notify,
-    comment_notification_kind,
+    MailConfig, NotificationKind, NullMailer, SmtpMailer, build_comment_approved_notify,
+    build_comment_moderation_notify, comment_notification_kind,
 };
 use models::{
     AttachmentRecord, AttachmentSummary, Author, Capability, CommentSummary, CommentVerdict,
@@ -44,8 +44,19 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     let auth = Arc::new(AdminAuth::new());
-    // 一期邮件通道未接真实 SMTP：注入空发送器；后续接入时按 `MailConfig::enabled()` 切换实现。
-    let mailer: Arc<dyn mail::Mailer> = Arc::new(NullMailer);
+    // 按 SMTP 配置选择发送器：配置了主机则用真实 SMTP，构造失败回退空发送器；未配置用 NullMailer。
+    let mail_config = MailConfig::from_env();
+    let mailer: Arc<dyn mail::Mailer> = if mail_config.enabled() {
+        match SmtpMailer::new(&mail_config) {
+            Ok(smtp) => Arc::new(smtp),
+            Err(err) => {
+                tracing::warn!("SMTP 配置无效，回退空邮件发送器：{err}");
+                Arc::new(NullMailer)
+            }
+        }
+    } else {
+        Arc::new(NullMailer)
+    };
     let state = AppState {
         repo,
         auth: auth.clone(),
