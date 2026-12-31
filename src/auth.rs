@@ -30,6 +30,8 @@ use crate::state::AppState;
 
 pub const SESSION_COOKIE: &str = "wp_rust_session";
 const SESSION_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+/// 勾选「记住我」时的会话与 Cookie 寿命（对齐 WP 默认 14 天）。
+const REMEMBER_TTL: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 const MAX_FAILURES: u32 = 5;
 const FAILURE_WINDOW: Duration = Duration::from_secs(10 * 60);
 /// 登录名不存在时用于等时校验的固定 phpass 哈希（口令未知，恒不匹配）。
@@ -177,7 +179,10 @@ impl AdminAuth {
     }
 
     /// 为已验证用户创建会话并返回令牌。
-    pub fn login(&self, user: AdminUser) -> String {
+    ///
+    /// `remember` 为 true 时按「记住我」持久寿命（14 天），否则为浏览器会话寿命（2 小时）。
+    pub fn login(&self, user: AdminUser, remember: bool) -> String {
+        let ttl = if remember { REMEMBER_TTL } else { SESSION_TTL };
         let token = new_token();
         let now = Instant::now();
         let mut inner = self.inner.lock().expect("auth mutex poisoned");
@@ -186,7 +191,7 @@ impl AdminAuth {
             token.clone(),
             AdminSession {
                 user,
-                expires_at: now + SESSION_TTL,
+                expires_at: now + ttl,
             },
         );
         token
@@ -220,9 +225,12 @@ fn cookie_value(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
         .map(|(_, value)| value.to_string())
 }
 
-fn session_cookie(token: &str, max_age: i64) -> Option<HeaderValue> {
+fn session_cookie(token: &str, max_age: Option<i64>) -> Option<HeaderValue> {
+    let age = max_age
+        .map(|age| format!("; Max-Age={age}"))
+        .unwrap_or_default();
     HeaderValue::from_str(&format!(
-        "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}"
+        "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/{age}"
     ))
     .ok()
 }
@@ -344,6 +352,7 @@ fn render_login_page(error: Option<&str>) -> String {
 <form method="post" action="/admin/login">
 <label for="username">登录名</label><input id="username" name="username" autocomplete="username" required>
 <label for="password">密码</label><input id="password" name="password" type="password" autocomplete="current-password" required>
+<label style="display:flex;align-items:center;gap:8px"><input id="remember" name="remember_me" type="checkbox" value="1" style="width:auto">记住我</label>
 <button type="submit">登录</button>
 </form>
 <p><a href="/">返回前台</a></p>
@@ -381,6 +390,10 @@ pub async fn admin_login_submit(
         .map(|value| value.trim().to_string())
         .unwrap_or_default();
     let password = form.get("password").cloned().unwrap_or_default();
+    let remember = matches!(
+        form.get("remember_me").map(|value| value.as_str()),
+        Some("1" | "on" | "true" | "yes")
+    );
 
     let credential = match state.repo.admin_credentials_by_login(&username).await {
         Ok(found) => found,
@@ -447,11 +460,18 @@ pub async fn admin_login_submit(
     }
 
     state.auth.record_success();
-    let token = state
-        .auth
-        .login(credential.into_user_with_capabilities(capabilities));
+    let token = state.auth.login(
+        credential.into_user_with_capabilities(capabilities),
+        remember,
+    );
+    // 勾选记住我下发持久 Max-Age；未勾选为浏览器会话 Cookie（省略 Max-Age，浏览器关闭即清除）。
+    let cookie_age = if remember {
+        Some(REMEMBER_TTL.as_secs() as i64)
+    } else {
+        None
+    };
     let mut response = Redirect::to("/admin/posts").into_response();
-    if let Some(cookie) = session_cookie(&token, SESSION_TTL.as_secs() as i64) {
+    if let Some(cookie) = session_cookie(&token, cookie_age) {
         response.headers_mut().insert(header::SET_COOKIE, cookie);
     }
     response
@@ -465,7 +485,7 @@ pub async fn admin_logout(
         state.auth.logout(&token);
     }
     let mut response = Redirect::to("/admin/login").into_response();
-    if let Some(cookie) = session_cookie("", 0) {
+    if let Some(cookie) = session_cookie("", Some(0)) {
         response.headers_mut().insert(header::SET_COOKIE, cookie);
     }
     response
@@ -527,13 +547,42 @@ mod tests {
         let auth = AdminAuth::new();
         assert!(auth.current("missing").is_none());
 
-        let token = auth.login(user());
+        let token = auth.login(user(), false);
         let current = auth.current(&token).expect("登录后应可读取会话");
         assert_eq!(current.user_login, "admin");
         assert_eq!(current.display_name, "站点管理员");
 
         auth.logout(&token);
         assert!(auth.current(&token).is_none(), "退出后会话失效");
+    }
+
+    #[test]
+    fn remember_me_lengthens_session_ttl() {
+        let auth = AdminAuth::new();
+        let transient = auth.login(user(), false);
+        let remembered = auth.login(user(), true);
+
+        let inner = auth.inner.lock().expect("auth mutex poisoned");
+        let transient_exp = inner.sessions.get(&transient).expect("会话存在").expires_at;
+        let remembered_exp = inner
+            .sessions
+            .get(&remembered)
+            .expect("会话存在")
+            .expires_at;
+        assert!(
+            remembered_exp.duration_since(transient_exp) > Duration::from_secs(12 * 24 * 60 * 60),
+            "记住我会话应显著长于浏览器会话"
+        );
+    }
+
+    #[test]
+    fn session_cookie_omits_max_age_for_transient_login() {
+        let persistent =
+            session_cookie("tok", Some(REMEMBER_TTL.as_secs() as i64)).expect("Cookie 构造成功");
+        assert!(persistent.to_str().unwrap().contains("Max-Age=1209600"));
+
+        let transient = session_cookie("tok", None).expect("Cookie 构造成功");
+        assert!(!transient.to_str().unwrap().contains("Max-Age="));
     }
 
     #[test]
