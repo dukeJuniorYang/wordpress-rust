@@ -164,13 +164,7 @@ try {
     }
 
     # 7. 收窄清单内上传 PNG 图片仍成功
-    Add-Type -AssemblyName System.Drawing
-    $bitmap = New-Object System.Drawing.Bitmap 200, 120
-    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-    $graphics.Clear([System.Drawing.Color]::FromArgb(70, 90, 130))
-    $bitmap.Save($pngPath, [System.Drawing.Imaging.ImageFormat]::Png)
-    $graphics.Dispose()
-    $bitmap.Dispose()
+    Save-TestPng -Path $pngPath -Width 200 -Height 120 -Red 70 -Green 90 -Blue 130 | Out-Null
 
     $imageUpload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers @{ Cookie = $sessionCookie } -Form @{
         title = "收窄后图片"
@@ -200,11 +194,11 @@ try {
         Invoke-MysqlSql "DELETE FROM ${TablePrefix}posts WHERE ID=$id;" | Out-Null
     }
     foreach ($file in $createdAttachmentFiles) {
-        $abs = Join-Path $UploadDir ($file -replace '/', '\')
+        $abs = Join-Path $UploadDir ($file -replace '/', [System.IO.Path]::DirectorySeparatorChar)
         if (Test-Path $abs) { Remove-Item $abs -Force }
     }
     foreach ($derived in $createdDerivedFiles) {
-        $abs = Join-Path $UploadDir ($derived -replace '/', '\')
+        $abs = Join-Path $UploadDir ($derived -replace '/', [System.IO.Path]::DirectorySeparatorChar)
         if (Test-Path $abs) { Remove-Item $abs -Force }
     }
     if ($null -ne $settingsBaseline) {

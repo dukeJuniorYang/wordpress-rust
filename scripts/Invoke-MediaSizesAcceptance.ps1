@@ -102,13 +102,7 @@ try {
     }
 
     # 4. 生成 1600×1000 大图 PNG
-    Add-Type -AssemblyName System.Drawing
-    $bitmap = New-Object System.Drawing.Bitmap 1600, 1000
-    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-    $graphics.Clear([System.Drawing.Color]::FromArgb(60, 80, 120))
-    $bitmap.Save($pngPath, [System.Drawing.Imaging.ImageFormat]::Png)
-    $graphics.Dispose()
-    $bitmap.Dispose()
+    Save-TestPng -Path $pngPath -Width 1600 -Height 1000 -Red 60 -Green 80 -Blue 120 | Out-Null
 
     # 5. 上传大图
     $upload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers @{ Cookie = $sessionCookie } -Form @{
@@ -148,7 +142,7 @@ try {
     $fileDir = Split-Path $createdAttachmentFile -Parent
     foreach ($derived in $derivedFiles) {
         $rel = Join-Path $fileDir $derived
-        $abs = Join-Path $UploadDir ($rel -replace '/', '\')
+        $abs = Join-Path $UploadDir ($rel -replace '/', [System.IO.Path]::DirectorySeparatorChar)
         Assert-True (Test-Path $abs) "派生文件存在：$derived"
     }
 } finally {
@@ -158,13 +152,13 @@ try {
         Invoke-MysqlSql "DELETE FROM ${TablePrefix}posts WHERE ID=$createdAttachmentId;" | Out-Null
     }
     if ($createdAttachmentFile) {
-        $origAbs = Join-Path $UploadDir ($createdAttachmentFile -replace '/', '\')
+        $origAbs = Join-Path $UploadDir ($createdAttachmentFile -replace '/', [System.IO.Path]::DirectorySeparatorChar)
         if (Test-Path $origAbs) { Remove-Item $origAbs -Force }
     }
     foreach ($derived in $derivedFiles) {
         $fileDir = Split-Path $createdAttachmentFile -Parent
         $rel = Join-Path $fileDir $derived
-        $abs = Join-Path $UploadDir ($rel -replace '/', '\')
+        $abs = Join-Path $UploadDir ($rel -replace '/', [System.IO.Path]::DirectorySeparatorChar)
         if (Test-Path $abs) { Remove-Item $abs -Force }
     }
     if ($originalHash) {

@@ -46,6 +46,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "RegressionCommon.ps1")
 $alerts = New-Object System.Collections.Generic.List[string]
 
 # 健康检查：服务不通直接非零退出。
@@ -219,14 +220,8 @@ if ($IncludeUpload) {
         $alerts.Add("未登录，上传路径跳过")
         Write-Host "[WARN] 未登录，上传跳过" -ForegroundColor Yellow
     } else {
-        Add-Type -AssemblyName System.Drawing
         $pngPath = Join-Path $env:TEMP "wp-perf-upload.png"
-        $bitmap = New-Object System.Drawing.Bitmap 200, 120
-        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-        $graphics.Clear([System.Drawing.Color]::FromArgb(40, 90, 160))
-        $bitmap.Save($pngPath, [System.Drawing.Imaging.ImageFormat]::Png)
-        $graphics.Dispose()
-        $bitmap.Dispose()
+        Save-TestPng -Path $pngPath -Width 200 -Height 120 -Red 40 -Green 90 -Blue 160 | Out-Null
 
         $uploadId = 0
         try {

@@ -165,7 +165,7 @@ try {
         Invoke-MysqlSql "DELETE FROM ${TablePrefix}postmeta WHERE post_id=$($att.Id);" | Out-Null
         Invoke-MysqlSql "DELETE FROM ${TablePrefix}posts WHERE ID=$($att.Id);" | Out-Null
         if ($att.File) {
-            $origAbs = Join-Path $UploadDir ($att.File -replace '/', '\')
+            $origAbs = Join-Path $UploadDir ($att.File -replace '/', [System.IO.Path]::DirectorySeparatorChar)
             if (Test-Path $origAbs) { Remove-Item $origAbs -Force }
         }
     }

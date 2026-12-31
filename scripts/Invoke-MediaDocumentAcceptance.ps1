@@ -160,7 +160,7 @@ try {
         Invoke-MysqlSql "DELETE FROM ${TablePrefix}posts WHERE ID=$createdAttachmentId;" | Out-Null
     }
     if ($createdAttachmentFile) {
-        $origAbs = Join-Path $UploadDir ($createdAttachmentFile -replace '/', '\')
+        $origAbs = Join-Path $UploadDir ($createdAttachmentFile -replace '/', [System.IO.Path]::DirectorySeparatorChar)
         if (Test-Path $origAbs) { Remove-Item $origAbs -Force }
     }
     if ($originalHash) {

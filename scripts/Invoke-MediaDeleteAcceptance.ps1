@@ -141,13 +141,7 @@ try {
 
     # 7. 生成并上传一张临时附件
     $pngPath = Join-Path $env:TEMP "wp-media-delete-acceptance.png"
-    Add-Type -AssemblyName System.Drawing
-    $bitmap = New-Object System.Drawing.Bitmap 200, 120
-    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-    $graphics.Clear([System.Drawing.Color]::FromArgb(160, 60, 40))
-    $bitmap.Save($pngPath, [System.Drawing.Imaging.ImageFormat]::Png)
-    $graphics.Dispose()
-    $bitmap.Dispose()
+    Save-TestPng -Path $pngPath -Width 200 -Height 120 -Red 160 -Green 60 -Blue 40 | Out-Null
 
     $upload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers @{ Cookie = $sessionCookie } -Form @{
         title = "删除回归临时附件"
@@ -199,11 +193,11 @@ try {
 } finally {
     # 10. 清理临时附件物理文件与缩略图，回退 user_pass。
     if ($createdAttachmentFile) {
-        $rel = $createdAttachmentFile -replace '/', '\'
+        $rel = $createdAttachmentFile -replace '/', [System.IO.Path]::DirectorySeparatorChar
         $abs = Join-Path $UploadDir $rel
         if (Test-Path $abs) { Remove-Item $abs -Force }
         if ($createdThumbnailFile) {
-            $thumbAbs = Join-Path $UploadDir ($createdThumbnailFile -replace '/', '\')
+            $thumbAbs = Join-Path $UploadDir ($createdThumbnailFile -replace '/', [System.IO.Path]::DirectorySeparatorChar)
             if (Test-Path $thumbAbs) { Remove-Item $thumbAbs -Force }
         }
     }

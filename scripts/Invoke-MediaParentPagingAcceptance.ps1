@@ -109,13 +109,7 @@ try {
     Assert-True ($baselineList.count -eq $baselineTotal) "列表 count 与 total 一致（$baselineTotal）"
 
     # 6. 生成测试 PNG
-    Add-Type -AssemblyName System.Drawing
-    $bitmap = New-Object System.Drawing.Bitmap 200, 120
-    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-    $graphics.Clear([System.Drawing.Color]::FromArgb(80, 120, 70))
-    $bitmap.Save($pngPath, [System.Drawing.Imaging.ImageFormat]::Png)
-    $graphics.Dispose()
-    $bitmap.Dispose()
+    Save-TestPng -Path $pngPath -Width 200 -Height 120 -Red 80 -Green 120 -Blue 70 | Out-Null
 
     # 7. 上传归属到基线文章的附件
     $upload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers @{ Cookie = $sessionCookie } -Form @{
@@ -162,11 +156,11 @@ try {
         Invoke-MysqlSql "DELETE FROM ${TablePrefix}posts WHERE ID=$createdAttachmentId;" | Out-Null
     }
     if ($createdAttachmentFile) {
-        $rel = $createdAttachmentFile -replace '/', '\'
+        $rel = $createdAttachmentFile -replace '/', [System.IO.Path]::DirectorySeparatorChar
         $abs = Join-Path $UploadDir $rel
         if (Test-Path $abs) { Remove-Item $abs -Force }
         if ($createdThumbnailFile) {
-            $thumbAbs = Join-Path $UploadDir ($createdThumbnailFile -replace '/', '\')
+            $thumbAbs = Join-Path $UploadDir ($createdThumbnailFile -replace '/', [System.IO.Path]::DirectorySeparatorChar)
             if (Test-Path $thumbAbs) { Remove-Item $thumbAbs -Force }
         }
     }
