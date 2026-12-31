@@ -411,6 +411,9 @@ pub struct CommentRow {
     pub approved: String,
     pub comment_type: String,
     pub parent_id: i64,
+    /// 评论作者邮箱；仅服务端派生头像 URL 使用，不进入公开 JSON 响应。
+    #[serde(skip_serializing)]
+    pub email: String,
 }
 
 /// 嵌套评论树节点；仅领域/视图层使用，不承接 DB 行映射。
@@ -1054,7 +1057,24 @@ mod tests {
             approved: "1".to_string(),
             comment_type: "comment".to_string(),
             parent_id,
+            email: String::new(),
         }
+    }
+
+    #[test]
+    fn comment_row_serialization_hides_author_email() {
+        // 邮箱仅服务端派生头像用，不进入公开 JSON 响应。
+        let mut row = row(1, 0, "甲");
+        row.email = "secret@example.com".to_string();
+        let json = serde_json::to_string(&row).expect("CommentRow 可序列化");
+        assert!(
+            !json.contains("email"),
+            "公开 JSON 不应含 email 字段：{json}"
+        );
+        assert!(
+            !json.contains("secret@example.com"),
+            "公开 JSON 不应泄露邮箱原文"
+        );
     }
 
     #[test]

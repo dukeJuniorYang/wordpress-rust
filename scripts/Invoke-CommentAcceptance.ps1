@@ -117,6 +117,7 @@ try {
     $detail = Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 "$BaseUrl/posts/$OpenSlug"
     Assert-True ($detail.Content -match [regex]::Escape($MarkerAuthor)) "新评论作者在前台列表可见"
     Assert-True ($detail.Content -match [regex]::Escape($MarkerContent)) "新评论内容在前台列表可见"
+    Assert-True ($detail.Content -match '<img class="avatar" src="https://www\.gravatar\.com/avatar/') "评论头像走 Gravatar 渲染"
 } catch {
     Assert-True $false "回读评论详情页失败：$($_.Exception.Message)"
 }

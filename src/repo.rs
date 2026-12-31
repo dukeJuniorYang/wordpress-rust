@@ -2475,7 +2475,7 @@ impl Repo for MysqlRepo {
             r#"
             SELECT CAST(comment_ID AS SIGNED) AS id, CAST(comment_post_ID AS SIGNED) AS post_id, comment_author AS author,
                    CAST(comment_date AS CHAR) AS date, comment_content AS content, comment_approved AS approved,
-                   comment_type, CAST(comment_parent AS SIGNED) AS parent_id
+                   comment_type, CAST(comment_parent AS SIGNED) AS parent_id, comment_author_email AS email
             FROM {comments}
             WHERE comment_post_ID = ? AND comment_approved = '1' AND comment_type = 'comment'
             {order_by}
@@ -4871,7 +4871,7 @@ impl Repo for SqliteRepo {
             r#"
             SELECT CAST(comment_ID AS SIGNED) AS id, CAST(comment_post_ID AS SIGNED) AS post_id, comment_author AS author,
                    CAST(comment_date AS CHAR) AS date, comment_content AS content, comment_approved AS approved,
-                   comment_type, CAST(comment_parent AS SIGNED) AS parent_id
+                   comment_type, CAST(comment_parent AS SIGNED) AS parent_id, comment_author_email AS email
             FROM {comments}
             WHERE comment_post_ID = ? AND comment_approved = '1' AND comment_type = 'comment'
             {order_by}

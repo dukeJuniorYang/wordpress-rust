@@ -24,6 +24,21 @@ pub fn url_encode(input: &str) -> String {
     out
 }
 
+/// Gravatar 头像默认尺寸（像素，对齐 WP 讨论设置头像尺寸缺省口径）。
+pub const GRAVATAR_DEFAULT_SIZE: u16 = 96;
+
+/// 派生 Gravatar 头像 URL：邮箱 trim + 小写后取 MD5 小写十六进制；空邮箱回退 mystery-person
+/// 占位图（`d=mp`）。一期固定默认头像与尺寸，不读 `avatar_default` / `show_avatars` 选项。
+pub fn gravatar_url(email: &str, size: u16) -> String {
+    let trimmed = email.trim().to_lowercase();
+    let size = size.max(1);
+    if trimmed.is_empty() {
+        return format!("https://www.gravatar.com/avatar/?s={size}&d=mp&r=g");
+    }
+    let digest = md5::compute(trimmed.as_bytes());
+    format!("https://www.gravatar.com/avatar/{digest:x}?s={size}&d=mp&r=g")
+}
+
 /// WP `post_name` slug 最大长度（编码后字符串长度，对齐 `_truncate_post_slug` 默认值）。
 pub const SLUG_MAX_LEN: usize = 200;
 
@@ -963,5 +978,32 @@ mod client_ip_tests {
             resolve_client_ip("10.0.0.1", Some("203.0.113.8, not-an-ip"), &trusted),
             "203.0.113.8"
         );
+    }
+}
+
+#[cfg(test)]
+mod gravatar_tests {
+    use super::gravatar_url;
+
+    #[test]
+    fn normalizes_case_and_trim_before_hashing() {
+        // md5("user@example.com") 小写十六进制。
+        let url = gravatar_url("  User@Example.COM ", 96);
+        assert_eq!(
+            url,
+            "https://www.gravatar.com/avatar/b58996c504c5638798eb6b511e6f49af?s=96&d=mp&r=g"
+        );
+    }
+
+    #[test]
+    fn empty_email_falls_back_to_mystery_person() {
+        let url = gravatar_url("   ", 48);
+        assert_eq!(url, "https://www.gravatar.com/avatar/?s=48&d=mp&r=g");
+    }
+
+    #[test]
+    fn size_floored_to_one() {
+        let url = gravatar_url("a@b.com", 0);
+        assert!(url.contains("s=1"));
     }
 }

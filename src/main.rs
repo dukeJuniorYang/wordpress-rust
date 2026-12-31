@@ -2429,12 +2429,17 @@ fn render_comment_node(
     } else {
         String::new()
     };
+    let avatar = html_escape(&util::gravatar_url(
+        &comment.email,
+        util::GRAVATAR_DEFAULT_SIZE,
+    ));
     format!(
-        r#"<li><strong>{}</strong> · {} <a href="?replyto={cid}">回复</a><p>{}</p>{}</li>"#,
-        html_escape(&comment.author),
+        r#"<li><img class="avatar" src="{avatar}" alt="{author}"> <strong>{author}</strong> · {} <a href="?replyto={cid}">回复</a><p>{}</p>{}</li>"#,
         html_escape(&formatted),
         html_escape(&comment.content),
         children_html,
+        avatar = avatar,
+        author = html_escape(&comment.author),
         cid = comment.id,
     )
 }
