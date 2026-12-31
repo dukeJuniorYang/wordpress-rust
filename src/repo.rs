@@ -379,6 +379,10 @@ pub trait Repo: Send + Sync {
     async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> RepoResult<()>;
     /// 列出某主文章的修订快照（`post_type='revision'`），按修改时间 / ID 倒序。
     async fn list_revisions(&self, parent_id: i64) -> RepoResult<Vec<PostRow>>;
+    /// 回滚修订快照：把快照全量内容（标题/摘要/正文/状态/评论开关/slug/作者/排序）复制回主文章；
+    /// 还原前先把当前版本存为一条新修订快照（保留回退点），术语关联与特色封面保持当前版本不变。
+    /// 主文章不存在返回 NotFound；快照不存在返回 NotFound；快照不属于当前文章返回 InvalidInput。
+    async fn restore_revision(&self, post_id: i64, rev_id: i64) -> RepoResult<()>;
     async fn trash_post(&self, post_id: i64) -> RepoResult<()>;
     /// 回收站恢复：仅 `trash` 状态文章可恢复，回退为 `publish`；非回收站文章返回 InvalidInput，不存在返回 NotFound。
     async fn restore_post(&self, post_id: i64) -> RepoResult<()>;
@@ -2145,6 +2149,84 @@ impl Repo for MysqlRepo {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    async fn restore_revision(&self, post_id: i64, rev_id: i64) -> RepoResult<()> {
+        let existing = match self.get_post_by_id(post_id).await? {
+            Some(row) if row.post_type != "revision" => row,
+            Some(_) => return Err(RepoError::NotFound("未找到文章".to_string())),
+            None => return Err(RepoError::NotFound("未找到文章".to_string())),
+        };
+        let revision = match self.get_post_by_id(rev_id).await? {
+            Some(row) if row.post_type == "revision" && row.parent_id == post_id => row,
+            Some(_) => {
+                return Err(RepoError::InvalidInput(
+                    "该修订记录不属于当前文章".to_string(),
+                ));
+            }
+            None => return Err(RepoError::NotFound("未找到修订记录".to_string())),
+        };
+        let now = chrono_now_string();
+        let mut tx = self.pool.begin().await?;
+
+        // 还原前把当前版本存为修订快照（保留回退点，与 update_post 留档口径一致）。
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            INSERT INTO {posts} (
+                post_author, post_date, post_date_gmt, post_content, post_title,
+                post_excerpt, post_status, comment_status, post_name,
+                post_modified, post_modified_gmt, post_type,
+                to_ping, pinged, post_content_filtered,
+                comment_count, post_parent, menu_order, post_mime_type
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'revision', '', '', '', ?, ?, ?, '')
+            "#,
+            posts = self.posts,
+        )))
+        .bind(existing.author_id)
+        .bind(&existing.date)
+        .bind(&existing.date)
+        .bind(&existing.content)
+        .bind(&existing.title)
+        .bind(&existing.excerpt)
+        .bind(&existing.status)
+        .bind(&existing.comment_status)
+        .bind(&existing.slug)
+        .bind(&existing.modified)
+        .bind(&existing.modified)
+        .bind(existing.comment_count)
+        .bind(post_id)
+        .bind(existing.menu_order)
+        .execute(&mut *tx)
+        .await?;
+
+        // 全量复制快照内容回主文章；类型/父级/评论计数/术语关联/特色封面保持当前版本。
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            UPDATE {posts}
+            SET post_title = ?, post_content = ?, post_excerpt = ?, post_name = ?,
+                post_status = ?, comment_status = ?, post_author = ?, menu_order = ?,
+                post_modified = ?, post_modified_gmt = ?
+            WHERE ID = ?
+            "#,
+            posts = self.posts,
+        )))
+        .bind(&revision.title)
+        .bind(&revision.content)
+        .bind(&revision.excerpt)
+        .bind(&revision.slug)
+        .bind(&revision.status)
+        .bind(&revision.comment_status)
+        .bind(revision.author_id)
+        .bind(revision.menu_order)
+        .bind(&now)
+        .bind(&now)
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        self.recompute_term_counts().await?;
+        Ok(())
     }
 
     async fn trash_post(&self, post_id: i64) -> RepoResult<()> {
@@ -4177,6 +4259,84 @@ impl Repo for SqliteRepo {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    async fn restore_revision(&self, post_id: i64, rev_id: i64) -> RepoResult<()> {
+        let existing = match self.get_post_by_id(post_id).await? {
+            Some(row) if row.post_type != "revision" => row,
+            Some(_) => return Err(RepoError::NotFound("未找到文章".to_string())),
+            None => return Err(RepoError::NotFound("未找到文章".to_string())),
+        };
+        let revision = match self.get_post_by_id(rev_id).await? {
+            Some(row) if row.post_type == "revision" && row.parent_id == post_id => row,
+            Some(_) => {
+                return Err(RepoError::InvalidInput(
+                    "该修订记录不属于当前文章".to_string(),
+                ));
+            }
+            None => return Err(RepoError::NotFound("未找到修订记录".to_string())),
+        };
+        let now = chrono_now_string();
+        let mut tx = self.pool.begin().await?;
+
+        // 还原前把当前版本存为修订快照（保留回退点，与 update_post 留档口径一致）。
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            INSERT INTO {posts} (
+                post_author, post_date, post_date_gmt, post_content, post_title,
+                post_excerpt, post_status, comment_status, post_name,
+                post_modified, post_modified_gmt, post_type,
+                to_ping, pinged, post_content_filtered,
+                comment_count, post_parent, menu_order, post_mime_type
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'revision', '', '', '', ?, ?, ?, '')
+            "#,
+            posts = self.posts,
+        )))
+        .bind(existing.author_id)
+        .bind(&existing.date)
+        .bind(&existing.date)
+        .bind(&existing.content)
+        .bind(&existing.title)
+        .bind(&existing.excerpt)
+        .bind(&existing.status)
+        .bind(&existing.comment_status)
+        .bind(&existing.slug)
+        .bind(&existing.modified)
+        .bind(&existing.modified)
+        .bind(existing.comment_count)
+        .bind(post_id)
+        .bind(existing.menu_order)
+        .execute(&mut *tx)
+        .await?;
+
+        // 全量复制快照内容回主文章；类型/父级/评论计数/术语关联/特色封面保持当前版本。
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            UPDATE {posts}
+            SET post_title = ?, post_content = ?, post_excerpt = ?, post_name = ?,
+                post_status = ?, comment_status = ?, post_author = ?, menu_order = ?,
+                post_modified = ?, post_modified_gmt = ?
+            WHERE ID = ?
+            "#,
+            posts = self.posts,
+        )))
+        .bind(&revision.title)
+        .bind(&revision.content)
+        .bind(&revision.excerpt)
+        .bind(&revision.slug)
+        .bind(&revision.status)
+        .bind(&revision.comment_status)
+        .bind(revision.author_id)
+        .bind(revision.menu_order)
+        .bind(&now)
+        .bind(&now)
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        self.recompute_term_counts().await?;
+        Ok(())
     }
 
     async fn trash_post(&self, post_id: i64) -> RepoResult<()> {

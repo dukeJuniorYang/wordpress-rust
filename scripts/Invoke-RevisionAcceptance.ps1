@@ -8,8 +8,9 @@
     2. 新建临时文章并连续更新两次，覆盖前的内容各存为一条修订快照；
     3. 编辑页「修订历史」列出两条修订，可打开修订对比页查看快照与当前版本；
     4. 库内核验：修订行 post_type='revision'、post_parent 指向主文章；修订不进前台 / 后台文章列表；
-    5. 永久删除主文章后，修订快照随主文章级联清理；
-    6. 清理残留，回退基线文章 / 修订数量，user_pass 回退占位符。
+    5. 回滚到初版快照：还原前当前版本先入历史，主文章标题/正文/摘要全量回到快照；
+    6. 永久删除主文章后，修订快照随主文章级联清理；
+    7. 清理残留，回退基线文章 / 修订数量，user_pass 回退占位符。
 
   前置：服务已按真实库环境变量启动（默认 http://127.0.0.1:8080），MySQL 容器在运行。
   脚本不编译、不启动服务、不重建数据库；只做 HTTP 验收与临时数据清理回退。
@@ -180,6 +181,26 @@ try {
     Assert-True ($compare.Content -match "diff-added") "对比页含新增行高亮标记"
     Assert-True ($compare.Content -match '<del class="diff-removed">') "对比页词内删除片段 del 标记"
     Assert-True ($compare.Content -match '<ins class="diff-added">') "对比页词内新增片段 ins 标记"
+    Assert-True ($compare.Content -match "还原此版本") "对比页快照侧含还原按钮"
+
+    # 9.5 回滚到初版快照：还原前当前第三版先入历史，主文章全量回到初版内容。
+    $firstRevId = Get-Scalar "SELECT ID FROM ${TablePrefix}posts WHERE post_type='revision' AND post_parent=$createdPostId AND post_title='修订初版标题' ORDER BY ID ASC LIMIT 1;"
+    Assert-True ($firstRevId -gt 0) "查到初版快照 ID（id=$firstRevId）"
+    try {
+        $restore = Invoke-WebRequest -UseBasicParsing -Method Post "$BaseUrl/admin/api/posts/$createdPostId/revisions/$firstRevId/restore" -Headers @{ Cookie = $sessionCookie } -MaximumRedirection 0
+        Assert-True $false "回滚应 303 跳转，实际 $($restore.StatusCode)"
+    } catch {
+        $restoreCode = $_.Exception.Response.StatusCode.value__
+        Assert-True ($restoreCode -eq 303) "回滚快照 303 跳转（实际 $restoreCode）"
+    }
+    $restoredTitle = (Invoke-MysqlSql "SELECT post_title FROM ${TablePrefix}posts WHERE ID=$createdPostId;" | Select-Object -Last 1).Trim()
+    $restoredContent = (Invoke-MysqlSql "SELECT post_content FROM ${TablePrefix}posts WHERE ID=$createdPostId;" | Select-Object -Last 1).Trim()
+    $restoredExcerpt = (Invoke-MysqlSql "SELECT post_excerpt FROM ${TablePrefix}posts WHERE ID=$createdPostId;" | Select-Object -Last 1).Trim()
+    Assert-True ($restoredTitle -eq "修订初版标题") "回滚后标题回到初版（$restoredTitle）"
+    Assert-True ($restoredContent -eq "修订初版正文") "回滚后正文回到初版（$restoredContent）"
+    Assert-True ($restoredExcerpt -eq "初版摘要") "回滚后摘要回到初版（$restoredExcerpt）"
+    $revisionCountAfter = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}posts WHERE post_type='revision' AND post_parent=$createdPostId;"
+    Assert-True ($revisionCountAfter -eq 3) "回滚前当前版本已入历史，快照累计 3 条（实际 $revisionCountAfter）"
 
     # 10. 修订不进后台文章列表
     $adminPosts = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts" -Headers @{ Cookie = $sessionCookie }

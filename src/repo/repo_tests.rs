@@ -1895,6 +1895,80 @@ async fn revision_snapshots_persist_list_and_cascade_delete() {
 }
 
 #[tokio::test]
+async fn restore_revision_copies_snapshot_back_and_keeps_pre_restore_snapshot() {
+    let repo = sqlite_repo().await;
+    let mk = |title: &str, content: &str, slug: &str| PostWriteRequest {
+        title: title.to_string(),
+        content: content.to_string(),
+        excerpt: String::new(),
+        slug: slug.to_string(),
+        status: "publish".to_string(),
+        post_type: "post".to_string(),
+        author_id: Some(1),
+        comment_status: "open".to_string(),
+        terms: vec![],
+        parent_id: None,
+        menu_order: None,
+        thumbnail_id: None,
+    };
+    let id = repo
+        .upsert_post(&mk("初版标题", "初版正文", "rev-r"))
+        .await
+        .expect("新建临时文章");
+    repo.update_post(id, &mk("第二版标题", "第二版正文", "rev-r"))
+        .await
+        .expect("第一次更新失败");
+    repo.update_post(id, &mk("第三版标题", "第三版正文", "rev-r"))
+        .await
+        .expect("第二次更新失败");
+
+    let revs = repo.list_revisions(id).await.expect("读取修订列表失败");
+    assert_eq!(revs.len(), 2);
+    let first_id = revs
+        .iter()
+        .find(|r| r.title == "初版标题")
+        .expect("初版快照")
+        .id;
+
+    // 还原初版：主文章标题 / 正文 / 摘要 / slug 回到快照。
+    repo.restore_revision(id, first_id).await.expect("回滚失败");
+    let restored = repo
+        .get_post_by_id(id)
+        .await
+        .expect("读取主文章失败")
+        .expect("主文章存在");
+    assert_eq!(restored.title, "初版标题");
+    assert_eq!(restored.content, "初版正文");
+    assert_eq!(restored.slug, "rev-r");
+
+    // 还原前当前第三版已入历史快照，累计三条。
+    let after = repo
+        .list_revisions(id)
+        .await
+        .expect("回滚后读取修订列表失败");
+    assert_eq!(after.len(), 3);
+
+    // 跨文章快照归属校验：返回 InvalidInput。
+    let other = repo
+        .upsert_post(&mk("另一篇", "另一篇正文", "rev-r-2"))
+        .await
+        .expect("新建第二篇失败");
+    let cross = repo.restore_revision(other, first_id).await;
+    assert!(matches!(cross, Err(RepoError::InvalidInput(_))));
+
+    // 不存在的快照：返回 NotFound。
+    let missing = repo.restore_revision(id, 999_999).await;
+    assert!(matches!(missing, Err(RepoError::NotFound(_))));
+
+    repo.delete_post_permanently(id)
+        .await
+        .expect("删除主文章失败");
+    repo.delete_post_permanently(other)
+        .await
+        .expect("删除第二篇失败");
+}
+
+#[tokio::test]
 async fn settings_save_and_read_back_persists_minimal_config() {
     let repo = sqlite_repo().await;
     let original = repo.site_options().await.expect("原始设置读取失败");

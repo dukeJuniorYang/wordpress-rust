@@ -68,6 +68,10 @@ async fn main() -> anyhow::Result<()> {
                 "/admin/posts/{id}/revisions/{rev_id}",
                 get(admin_post_revision_page),
             )
+            .route(
+                "/admin/api/posts/{id}/revisions/{rev_id}/restore",
+                post(api_admin_post_revision_restore),
+            )
             .route("/admin/api/posts", get(api_admin_post_list))
             .route("/admin/api/posts/new", post(api_admin_post_create))
             .route("/admin/api/posts/{id}/edit", post(api_admin_post_update))
@@ -849,6 +853,17 @@ async fn api_admin_post_trash(State(state): State<AppState>, Path(id): Path<i64>
 async fn api_admin_post_restore(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     match state.repo.restore_post(id).await {
         Ok(()) => Json(serde_json::json!({ "id": id, "status": "restored" })).into_response(),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+/// 回滚修订快照：还原前先留当前版本快照，再把快照全量内容复制回主文章，303 回编辑页。
+async fn api_admin_post_revision_restore(
+    State(state): State<AppState>,
+    Path((id, rev_id)): Path<(i64, i64)>,
+) -> Response {
+    match state.repo.restore_revision(id, rev_id).await {
+        Ok(()) => Redirect::to(&format!("/admin/posts/{id}/edit")).into_response(),
         Err(err) => repo_error_response(err),
     }
 }
@@ -3000,6 +3015,9 @@ fn render_admin_revision_compare(
     <h3>{rev_title_diff}</h3>
     <p><strong>摘要：</strong>{rev_excerpt_diff}</p>
     <pre>{rev_content_diff}</pre>
+    <form method="post" action="/admin/api/posts/{main_id}/revisions/{rev_id}/restore" style="margin-top:12px">
+      <button type="submit" onclick="return confirm('确定还原到此版本？当前版本会先存入历史快照。')">还原此版本</button>
+    </form>
   </div>
 </div>
 </body></html>"#,
@@ -3015,6 +3033,7 @@ fn render_admin_revision_compare(
         rev_status = html_escape(&revision.status),
         rev_date = html_escape(&revision.modified),
         rev_seq = rev_seq,
+        rev_id = revision.id,
         rev_title_diff = rev_title_diff,
         rev_excerpt_diff = rev_excerpt_diff,
         rev_content_diff = rev_content_diff,
