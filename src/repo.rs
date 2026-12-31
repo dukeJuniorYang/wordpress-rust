@@ -185,6 +185,8 @@ fn options_from_map(map: &HashMap<String, String>) -> SiteOptions {
     // WP 两个通知开关缺省开启；仅显式 "0" 视为关闭。
     let comments_notify = get("comments_notify") != "0";
     let moderation_notify = get("moderation_notify") != "0";
+    // WP `show_avatars` 缺省开启；仅显式 "0" 视为关闭。
+    let show_avatars = get("show_avatars") != "0";
     let admin_email = get("admin_email");
     let default_category = get("default_category").parse::<i64>().unwrap_or(1).max(0);
     let page_for_privacy_policy = get("wp_page_for_privacy_policy")
@@ -244,6 +246,7 @@ fn options_from_map(map: &HashMap<String, String>) -> SiteOptions {
         disallowed_keys,
         comments_notify,
         moderation_notify,
+        show_avatars,
         admin_email,
         default_category,
         page_for_privacy_policy,
@@ -1113,6 +1116,14 @@ impl Repo for MysqlRepo {
             (
                 "moderation_notify",
                 if request.moderation_notify {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                },
+            ),
+            (
+                "show_avatars",
+                if request.show_avatars {
                     "1".to_string()
                 } else {
                     "0".to_string()
@@ -3346,6 +3357,14 @@ impl Repo for SqliteRepo {
             (
                 "moderation_notify",
                 if request.moderation_notify {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                },
+            ),
+            (
+                "show_avatars",
+                if request.show_avatars {
                     "1".to_string()
                 } else {
                     "0".to_string()

@@ -1998,6 +1998,7 @@ fn render_settings_page(options: &SiteOptions) -> String {
     <label>不允许评论关键词（换行 / 空白分隔，命中标记为垃圾）<textarea name="disallowed_keys" rows="3">{disallowed_keys}</textarea></label>
     <label><input type="checkbox" name="comments_notify" value="1" {comments_notify_checked}> 新评论发布后通知管理员</label>
     <label><input type="checkbox" name="moderation_notify" value="1" {moderation_notify_checked}> 评论进入待审时通知管理员</label>
+    <label><input type="checkbox" name="show_avatars" value="1" {show_avatars_checked}> 展示评论头像</label>
   </section>
   <section><h2>隐私</h2>
     <label>隐私政策页页面 ID<input name="page_for_privacy_policy" type="number" min="0" value="{privacy_page}"></label>
@@ -2068,6 +2069,7 @@ fn render_settings_page(options: &SiteOptions) -> String {
         } else {
             ""
         },
+        show_avatars_checked = if options.show_avatars { "checked" } else { "" },
         privacy_page = options.page_for_privacy_policy,
         posts_per_page = options.posts_per_page,
         show_posts = selected(options.show_on_front == "posts"),
@@ -2429,17 +2431,23 @@ fn render_comment_node(
     } else {
         String::new()
     };
-    let avatar = html_escape(&util::gravatar_url(
-        &comment.email,
-        util::GRAVATAR_DEFAULT_SIZE,
-    ));
+    let author_label = html_escape(&comment.author);
+    let avatar_html = if options.show_avatars {
+        let avatar = html_escape(&util::gravatar_url(
+            &comment.email,
+            util::GRAVATAR_DEFAULT_SIZE,
+        ));
+        format!("<img class=\"avatar\" src=\"{avatar}\" alt=\"{author_label}\"> ")
+    } else {
+        String::new()
+    };
     format!(
-        r#"<li><img class="avatar" src="{avatar}" alt="{author}"> <strong>{author}</strong> · {} <a href="?replyto={cid}">回复</a><p>{}</p>{}</li>"#,
+        r#"<li>{avatar_html}<strong>{author}</strong> · {} <a href="?replyto={cid}">回复</a><p>{}</p>{}</li>"#,
         html_escape(&formatted),
         html_escape(&comment.content),
         children_html,
-        avatar = avatar,
-        author = html_escape(&comment.author),
+        avatar_html = avatar_html,
+        author = author_label,
         cid = comment.id,
     )
 }
@@ -3619,5 +3627,40 @@ mod tests {
             ..Default::default()
         };
         assert!(!is_posts_page(&unset, 5), "未配置文章页时不拦截");
+    }
+
+    #[test]
+    fn comment_node_renders_avatar_only_when_show_avatars_enabled() {
+        let comment = models::CommentRow {
+            id: 1,
+            post_id: 1,
+            author: "读者甲".to_string(),
+            date: "2026-01-01 10:00:00".to_string(),
+            content: "留言".to_string(),
+            approved: "1".to_string(),
+            comment_type: "comment".to_string(),
+            parent_id: 0,
+            email: "reader@example.test".to_string(),
+        };
+        let node = models::CommentNode {
+            comment,
+            children: vec![],
+        };
+
+        let enabled = SiteOptions {
+            show_avatars: true,
+            ..Default::default()
+        };
+        let html_on = render_comment_node(&node, &enabled, 1, 10);
+        assert!(html_on.contains("<img class=\"avatar\""));
+        assert!(html_on.contains("gravatar.com/avatar/"));
+
+        let disabled = SiteOptions {
+            show_avatars: false,
+            ..Default::default()
+        };
+        let html_off = render_comment_node(&node, &disabled, 1, 10);
+        assert!(!html_off.contains("<img class=\"avatar\""));
+        assert!(!html_off.contains("gravatar.com"));
     }
 }

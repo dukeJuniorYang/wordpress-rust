@@ -96,6 +96,7 @@ function New-Patch($baseline, [hashtable]$overrides) {
         disallowed_keys             = $baseline.disallowed_keys
         comments_notify             = $baseline.comments_notify
         moderation_notify           = $baseline.moderation_notify
+        show_avatars                = $baseline.show_avatars
         admin_email                 = $baseline.admin_email
         default_category            = $baseline.default_category
         page_for_privacy_policy     = $baseline.page_for_privacy_policy
@@ -159,6 +160,7 @@ try {
         disallowed_keys         = "casino"
         comments_notify         = $false
         moderation_notify       = $true
+        show_avatars            = $false
     }
     $save = Post-Json "/admin/api/settings" $patch
     Assert-True ($save.status -eq "saved") "保存新选项返回 saved（实际 $($save.status)）"
@@ -179,6 +181,7 @@ try {
     Assert-True ($updated.disallowed_keys -eq "casino") "不允许关键词回读一致（实际 $($updated.disallowed_keys)）"
     Assert-True (-not $updated.comments_notify) "新评论通知开关关闭已落库（实际 $($updated.comments_notify)）"
     Assert-True ($updated.moderation_notify) "待审通知开关开启已落库（实际 $($updated.moderation_notify)）"
+    Assert-True (-not $updated.show_avatars) "头像展示开关关闭已落库（实际 $($updated.show_avatars)）"
 
     # 4. 非法枚举与负值归一化。
     $badPatch = New-Patch $updated @{
@@ -234,6 +237,7 @@ Assert-True ($restored.comment_max_links -eq $baseline.comment_max_links) "结�
 Assert-True ($restored.disallowed_keys -eq $baseline.disallowed_keys) "结束后不允许关键词回退基线"
 Assert-True ($restored.comments_notify -eq $baseline.comments_notify) "结束后新评论通知开关回退基线"
 Assert-True ($restored.moderation_notify -eq $baseline.moderation_notify) "结束后待审通知开关回退基线"
+Assert-True ($restored.show_avatars -eq $baseline.show_avatars) "结束后头像展示开关回退基线"
 
 Write-Host ""
 if ($failures.Count -eq 0) {

@@ -43,6 +43,8 @@ pub struct SiteOptions {
     pub comments_notify: bool,
     /// 评论进入待审时通知管理员（对齐 WP `moderation_notify`，缺省开启）。
     pub moderation_notify: bool,
+    /// 是否在前台评论列表展示头像（对齐 WP `show_avatars`，缺省开启）。
+    pub show_avatars: bool,
     /// 站点管理员邮箱（对齐 WP `admin_email`）。
     pub admin_email: String,
     /// 新文章默认分类 ID（对齐 WP `default_category`；缺省 1，即未分类）。
@@ -592,6 +594,9 @@ pub struct SettingsWriteRequest {
     /// 评论进入待审时通知管理员（`moderation_notify`，缺省开启；库内无记录时读取侧视为开）。
     #[serde(default)]
     pub moderation_notify: bool,
+    /// 是否在前台评论列表展示头像（`show_avatars`，缺省开启；库内无记录时读取侧视为开）。
+    #[serde(default = "default_true")]
+    pub show_avatars: bool,
     /// 站点管理员邮箱（`admin_email`）。
     #[serde(default)]
     pub admin_email: String,

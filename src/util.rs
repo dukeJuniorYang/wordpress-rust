@@ -28,7 +28,7 @@ pub fn url_encode(input: &str) -> String {
 pub const GRAVATAR_DEFAULT_SIZE: u16 = 96;
 
 /// 派生 Gravatar 头像 URL：邮箱 trim + 小写后取 MD5 小写十六进制；空邮箱回退 mystery-person
-/// 占位图（`d=mp`）。一期固定默认头像与尺寸，不读 `avatar_default` / `show_avatars` 选项。
+/// 占位图（`d=mp`）。固定尺寸；是否展示头像由 `show_avatars` 开关控制，默认头像选择 `avatar_default` 尚未接线。
 pub fn gravatar_url(email: &str, size: u16) -> String {
     let trimmed = email.trim().to_lowercase();
     let size = size.max(1);
