@@ -1590,10 +1590,15 @@ async fn api_admin_settings_get(State(state): State<AppState>) -> Response {
 }
 
 async fn admin_settings_page(State(state): State<AppState>) -> Response {
-    match state.repo.site_options().await {
-        Ok(options) => Html(render_settings_page(&options)).into_response(),
-        Err(err) => repo_error_response(err),
-    }
+    let options = match state.repo.site_options().await {
+        Ok(options) => options,
+        Err(err) => return repo_error_response(err),
+    };
+    let pages = match state.repo.list_pages().await {
+        Ok(pages) => pages,
+        Err(err) => return repo_error_response(err),
+    };
+    Html(render_settings_page(&options, &pages)).into_response()
 }
 
 async fn api_admin_settings_save(
@@ -2582,10 +2587,23 @@ fn render_detail(
     )
 }
 
-fn render_settings_page(options: &SiteOptions) -> String {
+fn render_settings_page(options: &SiteOptions, pages: &[PostRow]) -> String {
     let blog_public_checked = if options.blog_public { "checked" } else { "" };
     let comment_status_open = selected(options.default_comment_status == "open");
     let comment_status_closed = selected(options.default_comment_status == "closed");
+    let privacy_none_selected = selected(options.page_for_privacy_policy == 0);
+    let privacy_page_options: String = pages
+        .iter()
+        .map(|page| {
+            let selected = selected(page.id == options.page_for_privacy_policy);
+            format!(
+                r#"<option value="{id}" {selected}>{title}（ID {id}）</option>"#,
+                id = page.id,
+                selected = selected,
+                title = html_escape(&page.title)
+            )
+        })
+        .collect();
     format!(
         r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>站点设置</title>
 <style>body{{max-width:760px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input,select,textarea{{width:100%}}button{{margin-top:16px}}.note{{color:#666}}section{{margin-top:24px;border-top:1px solid #eee;padding-top:12px}}h2{{font-size:16px}}</style>
@@ -2637,7 +2655,10 @@ fn render_settings_page(options: &SiteOptions) -> String {
     </select></label>
   </section>
   <section><h2>隐私</h2>
-    <label>隐私政策页页面 ID<input name="page_for_privacy_policy" type="number" min="0" value="{privacy_page}"></label>
+    <label>隐私政策页<select name="page_for_privacy_policy">
+      <option value="0" {privacy_none_selected}>未设置</option>
+      {privacy_page_options}
+    </select></label>
   </section>
   <section><h2>展示与链接</h2>
     <label>每页文章数<input name="posts_per_page" type="number" min="1" value="{posts_per_page}"></label>
@@ -2712,7 +2733,8 @@ fn render_settings_page(options: &SiteOptions) -> String {
         avatar_sel_wavatar = selected(options.avatar_default == "wavatar"),
         avatar_sel_retro = selected(options.avatar_default == "retro"),
         avatar_sel_robohash = selected(options.avatar_default == "robohash"),
-        privacy_page = options.page_for_privacy_policy,
+        privacy_none_selected = privacy_none_selected,
+        privacy_page_options = privacy_page_options,
         posts_per_page = options.posts_per_page,
         show_posts = selected(options.show_on_front == "posts"),
         show_page = selected(options.show_on_front == "page"),
@@ -4579,5 +4601,31 @@ mod tests {
         assert!(html.contains("/admin/users/3/edit"));
         assert!(html.contains("author@example.test"));
         assert!(html.contains("作者"));
+    }
+
+    #[test]
+    fn settings_privacy_page_is_select_with_pages_and_current_selection() {
+        let pages = vec![
+            post_row(1, "隐私政策页", "2026-01-01"),
+            post_row(2, "关于本站", "2026-01-01"),
+        ];
+
+        let unset = SiteOptions {
+            page_for_privacy_policy: 0,
+            ..Default::default()
+        };
+        let html_unset = render_settings_page(&unset, &pages);
+        assert!(html_unset.contains(r#"<select name="page_for_privacy_policy">"#));
+        assert!(html_unset.contains(r#"<option value="0" selected>未设置</option>"#));
+        assert!(html_unset.contains("隐私政策页（ID 1）"));
+        assert!(html_unset.contains("关于本站（ID 2）"));
+
+        let selected = SiteOptions {
+            page_for_privacy_policy: 2,
+            ..Default::default()
+        };
+        let html_selected = render_settings_page(&selected, &pages);
+        assert!(html_selected.contains(r#"<option value="2" selected>关于本站（ID 2）</option>"#));
+        assert!(!html_selected.contains(r#"<option value="1" selected>"#));
     }
 }

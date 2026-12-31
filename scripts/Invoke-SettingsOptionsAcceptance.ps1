@@ -144,6 +144,10 @@ try {
     $baseline = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers @{ Cookie = $sessionCookie }
     Assert-True ($null -ne $baseline.title) "读取设置基线成功"
 
+    $settingsHtml = Invoke-WebRequest -UseBasicParsing -Method Get "$BaseUrl/admin/settings" -Headers @{ Cookie = $sessionCookie }
+    Assert-True ($settingsHtml.Content -match '<select name="page_for_privacy_policy">') "隐私政策页为下拉选择而非手填 ID"
+    Assert-True ($settingsHtml.Content -match 'value="0"') "下拉含「未设置」选项"
+
     # 3. 写入新选项值并回读断言。
     $patch = New-Patch $baseline @{
         admin_email             = "site-admin@example.test"
