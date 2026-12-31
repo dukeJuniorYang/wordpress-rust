@@ -35,6 +35,8 @@
 - 远程 CI 扩为三阶段（`docs/16` §2）：S1 静态门禁、S2 真实库回归（`mysql:8.4` 服务容器 + 导入 `docker/ci-baseline.sql` + 后台起应用 + 40 条回归脚本 + 日志归档）、S3 release 打包（标签或手动触发，产出 tar.gz + SHA256SUMS，标签时建 Release）。三阶段共用 `.github/actions/prepare` 复合动作（Rust/gcc/pwsh/cargo-deny/cargo 缓存），门禁判断仍只落在 `Invoke-Gate.ps1` 与 `*Acceptance.ps1`。
 - 新增受控基线 `docker/ci-baseline.sql`（不含真实哈希，本地导出仍由 `.gitignore` 排除），使 runner 能每轮重建同一套 schema 与样例数据。
 - 回归脚本跨平台化：`RegressionCommon.ps1` 补 `TEMP/TMP` 回填、`FixturePassword`/`AdminPassword` ← `WP_TEST_PASSWORD` 映射，新增纯托管 `New-TestPngBytes`/`Save-TestPng`（8bit 真彩 + zlib 存储块 + CRC32）替换 GDI+ 绘图片段，路径拼接改用 `[System.IO.Path]::DirectorySeparatorChar`；`Invoke-PerfBaseline.ps1` 补 dot-source 共享模块。
+- master 保护规则升级：必过检查由单一 `static` 扩为 `static` + `S2 regression`（`strict` 保留），并开启 `require_code_owner_reviews`（`.github/CODEOWNERS` 生效）；签名提交因签名密钥未注册（PAT 缺 `admin:ssh_signing_key`）仍暂缓。
+- S3 release 首轮实跑验证：以 `workflow_dispatch` 触发 master `8e60e23`（run #63），S1/S2/S3 三 job 全绿，产出 `release-master` artifact（6.74 MB，含 tar.gz 与 `SHA256SUMS.txt`，保留 30 天）与 `regression-backend-logs`；非标签触发不创建 Release，符合设计。
 
 ### 破坏性变更
 
