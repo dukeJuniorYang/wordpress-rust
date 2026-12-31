@@ -343,6 +343,8 @@ pub trait Repo: Send + Sync {
     /// 读取用户昵称 / 名 / 姓元数据；usermeta 缺表时返回空映射，供显示名回退链使用。
     async fn author_display_meta(&self, user_id: i64) -> RepoResult<HashMap<String, String>>;
     async fn update_user_password_hash(&self, user_id: i64, password_hash: &str) -> RepoResult<()>;
+    /// 写入单条用户元数据：存在则更新，缺失则插入（昵称 / 名 / 姓 / 简介等）。
+    async fn upsert_user_meta(&self, user_id: i64, key: &str, value: &str) -> RepoResult<()>;
     /// 后台用户列表（只读视图，不含密码哈希）；角色取自 `wp_capabilities` 元键。
     async fn list_admin_users(&self) -> RepoResult<Vec<AdminUserView>>;
     /// 判定登录名是否已被占用（新建时查重）。
@@ -1502,6 +1504,7 @@ impl Repo for MysqlRepo {
                 Some(meta) => wp_capability_roles(&meta),
                 None => Vec::new(),
             };
+            let meta = self.author_display_meta(id).await?;
             users.push(AdminUserView {
                 id,
                 user_login: row.try_get("user_login")?,
@@ -1509,6 +1512,10 @@ impl Repo for MysqlRepo {
                 display_name: row.try_get("display_name")?,
                 user_nicename: row.try_get("user_nicename")?,
                 roles,
+                nickname: meta.get("nickname").cloned().unwrap_or_default(),
+                first_name: meta.get("first_name").cloned().unwrap_or_default(),
+                last_name: meta.get("last_name").cloned().unwrap_or_default(),
+                description: meta.get("description").cloned().unwrap_or_default(),
             });
         }
         Ok(users)
@@ -1625,10 +1632,44 @@ impl Repo for MysqlRepo {
             }
         }
 
+        self.upsert_user_meta(id, "nickname", &input.nickname)
+            .await?;
+        self.upsert_user_meta(id, "first_name", &input.first_name)
+            .await?;
+        self.upsert_user_meta(id, "last_name", &input.last_name)
+            .await?;
+        self.upsert_user_meta(id, "description", &input.description)
+            .await?;
+
         if let Some(hash) = &input.password_hash {
             self.update_user_password_hash(id, hash).await?;
         }
         Ok(true)
+    }
+
+    /// 写入单条用户元数据：存在则更新，缺失则插入（昵称 / 名 / 姓 / 简介等）。
+    async fn upsert_user_meta(&self, user_id: i64, key: &str, value: &str) -> RepoResult<()> {
+        let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {usermeta} SET meta_value = ? WHERE user_id = ? AND meta_key = ?",
+            usermeta = self.usermeta,
+        )))
+        .bind(value)
+        .bind(user_id)
+        .bind(key)
+        .execute(&self.pool)
+        .await?;
+        if updated.rows_affected() == 0 {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO {usermeta} (user_id, meta_key, meta_value) VALUES (?, ?, ?)",
+                usermeta = self.usermeta,
+            )))
+            .bind(user_id)
+            .bind(key)
+            .bind(value)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
     }
 
     async fn list_posts_by_author(
@@ -3825,6 +3866,7 @@ impl Repo for SqliteRepo {
                 Some(meta) => wp_capability_roles(&meta),
                 None => Vec::new(),
             };
+            let meta = self.author_display_meta(id).await?;
             users.push(AdminUserView {
                 id,
                 user_login: row.try_get("user_login")?,
@@ -3832,6 +3874,10 @@ impl Repo for SqliteRepo {
                 display_name: row.try_get("display_name")?,
                 user_nicename: row.try_get("user_nicename")?,
                 roles,
+                nickname: meta.get("nickname").cloned().unwrap_or_default(),
+                first_name: meta.get("first_name").cloned().unwrap_or_default(),
+                last_name: meta.get("last_name").cloned().unwrap_or_default(),
+                description: meta.get("description").cloned().unwrap_or_default(),
             });
         }
         Ok(users)
@@ -3948,10 +3994,44 @@ impl Repo for SqliteRepo {
             }
         }
 
+        self.upsert_user_meta(id, "nickname", &input.nickname)
+            .await?;
+        self.upsert_user_meta(id, "first_name", &input.first_name)
+            .await?;
+        self.upsert_user_meta(id, "last_name", &input.last_name)
+            .await?;
+        self.upsert_user_meta(id, "description", &input.description)
+            .await?;
+
         if let Some(hash) = &input.password_hash {
             self.update_user_password_hash(id, hash).await?;
         }
         Ok(true)
+    }
+
+    /// 写入单条用户元数据：存在则更新，缺失则插入（昵称 / 名 / 姓 / 简介等）。
+    async fn upsert_user_meta(&self, user_id: i64, key: &str, value: &str) -> RepoResult<()> {
+        let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {usermeta} SET meta_value = ? WHERE user_id = ? AND meta_key = ?",
+            usermeta = self.usermeta,
+        )))
+        .bind(value)
+        .bind(user_id)
+        .bind(key)
+        .execute(&self.pool)
+        .await?;
+        if updated.rows_affected() == 0 {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO {usermeta} (user_id, meta_key, meta_value) VALUES (?, ?, ?)",
+                usermeta = self.usermeta,
+            )))
+            .bind(user_id)
+            .bind(key)
+            .bind(value)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
     }
 
     async fn list_posts_by_author(

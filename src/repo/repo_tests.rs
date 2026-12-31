@@ -2619,6 +2619,10 @@ async fn admin_user_list_create_update_round_trips() {
                 user_email: "editor2@example.test".into(),
                 roles: Some(vec!["author".to_string()]),
                 password_hash: None,
+                nickname: "昵称改".into(),
+                first_name: "名".into(),
+                last_name: "姓".into(),
+                description: "简介改".into(),
             },
         )
         .await
@@ -2632,6 +2636,10 @@ async fn admin_user_list_create_update_round_trips() {
         .expect("更新后仍存在");
     assert_eq!(changed.display_name, "编辑一号改");
     assert_eq!(changed.roles, vec!["author".to_string()]);
+    assert_eq!(changed.nickname, "昵称改");
+    assert_eq!(changed.first_name, "名");
+    assert_eq!(changed.last_name, "姓");
+    assert_eq!(changed.description, "简介改");
 
     let missing = repo
         .update_admin_user(
@@ -2641,6 +2649,10 @@ async fn admin_user_list_create_update_round_trips() {
                 user_email: "x@x.test".into(),
                 roles: None,
                 password_hash: None,
+                nickname: String::new(),
+                first_name: String::new(),
+                last_name: String::new(),
+                description: String::new(),
             },
         )
         .await

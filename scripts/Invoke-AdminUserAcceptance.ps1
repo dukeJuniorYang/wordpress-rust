@@ -172,13 +172,18 @@ try {
     Assert-True ($dbPass -ne $FixturePassword) "密码未落明文"
     Assert-True ($dbPass.Length -gt 20) "密码为哈希串（长度 $($dbPass.Length)）"
 
-    # 6. 编辑用户：改显示名 / 邮箱 / 角色为 editor，密码留空不修改。
+    # 6. 编辑用户：改显示名 / 邮箱 / 角色为 editor，密码留空不修改；
+    #    同时写入昵称 / 名 / 姓 / 简介（usermeta），DB 核验落库并回显。
     $editedEmail = "$FixtureLogin-edit@example.test"
     $edit = Submit-Form "/admin/api/users/$fixtureUserId/edit" @{
         display_name = "回归用户改"
         user_email   = $editedEmail
         role         = "editor"
         password     = ""
+        nickname     = "回归昵称"
+        first_name   = "名一"
+        last_name    = "姓二"
+        description  = "回归简介"
     } $adminCookie
     Assert-True ($edit.Status -eq 303) "编辑用户 303 回列表（实际 $($edit.Status)）"
 
@@ -190,6 +195,22 @@ try {
     Assert-True ($dbEmail2 -eq $editedEmail) "编辑后邮箱更新（实际 $dbEmail2）"
     Assert-True ($dbRoles2 -match "editor") "编辑后角色含 editor（实际 $dbRoles2）"
     Assert-True ($dbPass2 -eq $dbPass) "密码留空时哈希未变"
+
+    $dbNick = Get-Single "SELECT meta_value FROM ${TablePrefix}usermeta WHERE user_id=$fixtureUserId AND meta_key='nickname';"
+    $dbFirst = Get-Single "SELECT meta_value FROM ${TablePrefix}usermeta WHERE user_id=$fixtureUserId AND meta_key='first_name';"
+    $dbLast = Get-Single "SELECT meta_value FROM ${TablePrefix}usermeta WHERE user_id=$fixtureUserId AND meta_key='last_name';"
+    $dbDesc = Get-Single "SELECT meta_value FROM ${TablePrefix}usermeta WHERE user_id=$fixtureUserId AND meta_key='description';"
+    Assert-True ($dbNick -eq "回归昵称") "昵称落库（实际 $dbNick）"
+    Assert-True ($dbFirst -eq "名一") "名落库（实际 $dbFirst）"
+    Assert-True ($dbLast -eq "姓二") "姓落库（实际 $dbLast）"
+    Assert-True ($dbDesc -eq "回归简介") "简介落库（实际 $dbDesc）"
+
+    $editPage = Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/admin/users/$fixtureUserId/edit" -Headers @{ Cookie = $adminCookie } -ErrorAction Stop
+    Assert-True ($editPage.StatusCode -eq 200) "编辑用户表单页返回 200（实际 $($editPage.StatusCode)）"
+    Assert-True ($editPage.Content -match 'name="nickname" value="回归昵称"') "编辑页回显昵称"
+    Assert-True ($editPage.Content -match 'name="first_name" value="名一"') "编辑页回显名"
+    Assert-True ($editPage.Content -match 'name="last_name" value="姓二"') "编辑页回显姓"
+    Assert-True ($editPage.Content -match 'name="description">回归简介<') "编辑页回显简介"
 
     # 7. 校验：重复登录名 409；非法邮箱 400。
     $dup = Submit-Form "/admin/api/users/new" @{

@@ -282,6 +282,10 @@ pub struct AdminUserView {
     pub display_name: String,
     pub user_nicename: String,
     pub roles: Vec<String>,
+    pub nickname: String,
+    pub first_name: String,
+    pub last_name: String,
+    pub description: String,
 }
 
 /// 新建后台用户的写请求；密码以已算好的 WP 哈希传入，不落明文。
@@ -294,13 +298,17 @@ pub struct NewAdminUser {
     pub roles: Vec<String>,
 }
 
-/// 更新后台用户；角色与密码为可选项，缺省保持原值。
+/// 更新后台用户；角色与密码为可选项，缺省保持原值。昵称 / 名 / 姓 / 简介按全字段回写。
 #[derive(Clone, Debug, Default)]
 pub struct AdminUserUpdate {
     pub display_name: String,
     pub user_email: String,
     pub roles: Option<Vec<String>>,
     pub password_hash: Option<String>,
+    pub nickname: String,
+    pub first_name: String,
+    pub last_name: String,
+    pub description: String,
 }
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]

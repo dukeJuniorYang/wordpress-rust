@@ -1141,6 +1141,22 @@ async fn api_admin_user_update(
         .unwrap_or_default();
     let role = normalize_form_role(form.get("role").map(|v| v.as_str()));
     let password = form.get("password").cloned().unwrap_or_default();
+    let nickname = form
+        .get("nickname")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    let first_name = form
+        .get("first_name")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    let last_name = form
+        .get("last_name")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    let description = form
+        .get("description")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
 
     if display_name.is_empty() {
         return (
@@ -1174,6 +1190,10 @@ async fn api_admin_user_update(
         user_email: email,
         roles: Some(vec![role]),
         password_hash,
+        nickname,
+        first_name,
+        last_name,
+        description,
     };
     match state.repo.update_admin_user(id, &input).await {
         Ok(true) => Redirect::to("/admin/users").into_response(),
@@ -2514,6 +2534,10 @@ fn render_admin_user_form(user: Option<&AdminUserView>) -> String {
     let login = user.map(|u| u.user_login.as_str()).unwrap_or_default();
     let email = user.map(|u| u.user_email.as_str()).unwrap_or_default();
     let display_name = user.map(|u| u.display_name.as_str()).unwrap_or_default();
+    let nickname = user.map(|u| u.nickname.as_str()).unwrap_or_default();
+    let first_name = user.map(|u| u.first_name.as_str()).unwrap_or_default();
+    let last_name = user.map(|u| u.last_name.as_str()).unwrap_or_default();
+    let description = user.map(|u| u.description.as_str()).unwrap_or_default();
     let current_role = user
         .and_then(|u| u.roles.first())
         .map(|r| r.as_str())
@@ -2551,16 +2575,32 @@ fn render_admin_user_form(user: Option<&AdminUserView>) -> String {
     } else {
         r#"<label>新密码（留空则不修改）<input name="password" type="password" autocomplete="new-password"></label>"#
     };
+    // 昵称 / 名 / 姓 / 简介仅编辑资料页收集；新建用户由仓库回退登录名作昵称。
+    let profile_fields = if is_new {
+        String::new()
+    } else {
+        format!(
+            r#"  <label>昵称<input name="nickname" value="{nickname}"></label>
+  <label>名<input name="first_name" value="{first_name}"></label>
+  <label>姓<input name="last_name" value="{last_name}"></label>
+  <label>简介<textarea name="description">{description}</textarea></label>"#,
+            nickname = html_escape(nickname),
+            first_name = html_escape(first_name),
+            last_name = html_escape(last_name),
+            description = html_escape(description),
+        )
+    };
 
     format!(
         r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>{title}</title>
-<style>body{{max-width:760px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input,select{{width:100%}}button{{margin-top:16px}}</style>
+<style>body{{max-width:760px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input,select,textarea{{width:100%}}button{{margin-top:16px}}</style>
 <body>
 <h1>{title}</h1>
 <form method="post" action="{action}">
   {login_field}
   <label>邮箱<input name="user_email" type="email" value="{email}"></label>
   <label>显示名<input name="display_name" value="{display_name}"></label>
+{profile_fields}
   <label>角色<select name="role">{role_options}</select></label>
   {password_hint}
   <button type="submit">保存</button>
@@ -2576,6 +2616,7 @@ fn render_admin_user_form(user: Option<&AdminUserView>) -> String {
         action = action,
         email = html_escape(email),
         display_name = html_escape(display_name),
+        profile_fields = profile_fields,
         role_options = role_options,
         login_field = login_field,
         password_hint = password_hint,
@@ -4073,6 +4114,10 @@ mod tests {
             display_name: "编辑一号".to_string(),
             user_nicename: "editor-one".to_string(),
             roles: vec!["editor".to_string()],
+            nickname: "编辑昵称".to_string(),
+            first_name: "编辑".to_string(),
+            last_name: "一号".to_string(),
+            description: "简介".to_string(),
         };
         let html = render_admin_user_form(Some(&user));
         assert!(html.contains("/admin/api/users/9/edit"));
@@ -4091,6 +4136,10 @@ mod tests {
             display_name: "作者二".to_string(),
             user_nicename: "author-two".to_string(),
             roles: vec!["author".to_string()],
+            nickname: String::new(),
+            first_name: String::new(),
+            last_name: String::new(),
+            description: String::new(),
         }];
         let html = render_admin_user_list(&users);
         assert!(html.contains("/admin/users/3/edit"));
