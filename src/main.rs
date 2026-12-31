@@ -19,10 +19,10 @@ use mail::{
     build_comment_moderation_notify, comment_notification_kind,
 };
 use models::{
-    AttachmentRecord, AttachmentSummary, Author, Capability, CommentSummary, CommentVerdict,
-    CommentWriteRequest, PostDetail, PostListItem, PostRow, PostWriteRequest, SettingsWriteRequest,
-    SiteOptions, TermSummary, TermWriteRequest, count_comment_links, decide_comment_verdict,
-    disallowed_key_hit, moderation_key_hit,
+    AdminUserUpdate, AdminUserView, AttachmentRecord, AttachmentSummary, Author, Capability,
+    CommentSummary, CommentVerdict, CommentWriteRequest, NewAdminUser, PostDetail, PostListItem,
+    PostRow, PostWriteRequest, SettingsWriteRequest, SiteOptions, TermSummary, TermWriteRequest,
+    count_comment_links, decide_comment_verdict, disallowed_key_hit, moderation_key_hit,
 };
 use repo::{MysqlRepo, Repo, SqliteRepo};
 use std::collections::HashMap;
@@ -31,6 +31,7 @@ use std::sync::Arc;
 use state::AppState;
 use tracing::{error, info};
 use util::html_escape;
+use wordpress_rust::password_hash::hash_wp_password;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -189,12 +190,25 @@ async fn main() -> anyhow::Result<()> {
         Capability::ManageMedia,
     );
 
+    let admin_users = gated(
+        Router::new()
+            .route("/admin/users", get(admin_user_list_page))
+            .route("/admin/users/new", get(admin_user_new_page))
+            .route("/admin/users/{id}/edit", get(admin_user_edit_page))
+            .route("/admin/api/users", get(api_admin_user_list))
+            .route("/admin/api/users/new", post(api_admin_user_create))
+            .route("/admin/api/users/{id}/edit", post(api_admin_user_update)),
+        &state,
+        Capability::ManageUsers,
+    );
+
     let admin_protected = admin_home
         .merge(admin_posts)
         .merge(admin_terms)
         .merge(admin_settings)
         .merge(admin_comments)
-        .merge(admin_media);
+        .merge(admin_media)
+        .merge(admin_users);
 
     let app = Router::new()
         .route("/", get(front_page))
@@ -976,6 +990,194 @@ async fn api_admin_term_delete(State(state): State<AppState>, Path(id): Path<i64
             Err(err) => repo_error_response(err),
         },
         Ok(None) => not_found_json("未找到分类或标签"),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+/// 后台用户角色选项（单站点单角色，对齐 WP 角色名；显示名仅用于后台渲染）。
+const USER_ROLES: [(&str, &str); 5] = [
+    ("administrator", "管理员"),
+    ("editor", "编辑"),
+    ("author", "作者"),
+    ("contributor", "投稿者"),
+    ("subscriber", "订阅者"),
+];
+
+/// 角色名 → 后台显示名；未知角色原样回显。
+fn role_label(role: &str) -> &str {
+    USER_ROLES
+        .iter()
+        .find(|(r, _)| *r == role)
+        .map(|(_, label)| *label)
+        .unwrap_or(role)
+}
+
+/// 归一化表单提交的角色；空 / 非法回退 `subscriber`（无后台能力）。
+fn normalize_form_role(raw: Option<&str>) -> String {
+    let raw = raw.unwrap_or_default().trim();
+    if USER_ROLES.iter().any(|(r, _)| *r == raw) {
+        raw.to_string()
+    } else {
+        "subscriber".to_string()
+    }
+}
+
+/// 轻量邮箱校验：含 `@`、本地与域名段非空、域名含点且不含空白。
+fn valid_user_email(email: &str) -> bool {
+    let email = email.trim();
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    !local.is_empty() && !domain.is_empty() && !domain.contains(' ') && domain.contains('.')
+}
+
+async fn api_admin_user_list(State(state): State<AppState>) -> Response {
+    match state.repo.list_admin_users().await {
+        Ok(users) => {
+            Json(serde_json::json!({ "count": users.len(), "users": users })).into_response()
+        }
+        Err(err) => repo_error_response(err),
+    }
+}
+
+async fn admin_user_list_page(State(state): State<AppState>) -> Response {
+    match state.repo.list_admin_users().await {
+        Ok(users) => Html(render_admin_user_list(&users)).into_response(),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+async fn admin_user_new_page() -> Response {
+    Html(render_admin_user_form(None)).into_response()
+}
+
+async fn admin_user_edit_page(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.repo.list_admin_users().await {
+        Ok(users) => match users.into_iter().find(|u| u.id == id) {
+            Some(user) => Html(render_admin_user_form(Some(&user))).into_response(),
+            None => not_found_html("未找到用户"),
+        },
+        Err(err) => repo_error_response(err),
+    }
+}
+
+async fn api_admin_user_create(
+    State(state): State<AppState>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let login = form
+        .get("user_login")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    let email = form
+        .get("user_email")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    let display_name = form
+        .get("display_name")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    let role = normalize_form_role(form.get("role").map(|v| v.as_str()));
+    let password = form.get("password").cloned().unwrap_or_default();
+
+    if login.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "登录名不能为空" })),
+        )
+            .into_response();
+    }
+    if !valid_user_email(&email) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "邮箱格式不正确" })),
+        )
+            .into_response();
+    }
+    if password.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "密码不能为空" })),
+        )
+            .into_response();
+    }
+    let Some(password_hash) = hash_wp_password(&password) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "密码哈希生成失败" })),
+        )
+            .into_response();
+    };
+    let display_name = if display_name.is_empty() {
+        login.clone()
+    } else {
+        display_name
+    };
+    let input = NewAdminUser {
+        user_login: login,
+        user_email: email,
+        display_name,
+        password_hash,
+        roles: vec![role],
+    };
+    match state.repo.create_admin_user(&input).await {
+        Ok(_) => Redirect::to("/admin/users").into_response(),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+async fn api_admin_user_update(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let display_name = form
+        .get("display_name")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    let email = form
+        .get("user_email")
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    let role = normalize_form_role(form.get("role").map(|v| v.as_str()));
+    let password = form.get("password").cloned().unwrap_or_default();
+
+    if display_name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "显示名不能为空" })),
+        )
+            .into_response();
+    }
+    if !valid_user_email(&email) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "邮箱格式不正确" })),
+        )
+            .into_response();
+    }
+    let password_hash = match password.is_empty() {
+        true => None,
+        false => match hash_wp_password(&password) {
+            Some(hash) => Some(hash),
+            None => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": "密码哈希生成失败" })),
+                )
+                    .into_response();
+            }
+        },
+    };
+    let input = AdminUserUpdate {
+        display_name,
+        user_email: email,
+        roles: Some(vec![role]),
+        password_hash,
+    };
+    match state.repo.update_admin_user(id, &input).await {
+        Ok(true) => Redirect::to("/admin/users").into_response(),
+        Ok(false) => not_found_json("未找到用户"),
         Err(err) => repo_error_response(err),
     }
 }
@@ -2263,6 +2465,123 @@ fn render_admin_term_form(term: Option<&TermSummary>, parent: Option<&TermSummar
     )
 }
 
+fn render_admin_user_list(users: &[AdminUserView]) -> String {
+    let mut rows = String::new();
+    for user in users {
+        let roles = user
+            .roles
+            .iter()
+            .map(|role| role_label(role))
+            .collect::<Vec<_>>()
+            .join("、");
+        rows.push_str(&format!(
+            r#"<tr>
+  <td><a href="/admin/users/{id}/edit">{login}</a></td>
+  <td>{email}</td>
+  <td>{display_name}</td>
+  <td>{nicename}</td>
+  <td>{roles}</td>
+  <td><a href="/admin/users/{id}/edit">编辑</a></td>
+</tr>"#,
+            id = user.id,
+            login = html_escape(&user.user_login),
+            email = html_escape(&user.user_email),
+            display_name = html_escape(&user.display_name),
+            nicename = html_escape(&user.user_nicename),
+            roles = html_escape(&roles),
+        ));
+    }
+    if rows.is_empty() {
+        rows = "<tr><td colspan=\"6\">没有匹配记录。</td></tr>".to_string();
+    }
+
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>用户后台</title>
+<style>body{{max-width:900px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #eee;padding:10px;text-align:left}}.actions{{margin-bottom:16px}}</style>
+<body>
+<h1>用户后台</h1>
+<p class="actions"><a href="/admin/users/new">新建用户</a></p>
+<table><thead><tr><th>登录名</th><th>邮箱</th><th>显示名</th><th>昵称</th><th>角色</th><th>操作</th></tr></thead><tbody>{rows}</tbody></table>
+<p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/comments">评论</a> · <a href="/admin/media">媒体</a> · <a href="/admin/users">用户</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
+</body></html>"#,
+        rows = rows
+    )
+}
+
+fn render_admin_user_form(user: Option<&AdminUserView>) -> String {
+    let is_new = user.is_none();
+    let id = user.map(|u| u.id).unwrap_or_default();
+    let login = user.map(|u| u.user_login.as_str()).unwrap_or_default();
+    let email = user.map(|u| u.user_email.as_str()).unwrap_or_default();
+    let display_name = user.map(|u| u.display_name.as_str()).unwrap_or_default();
+    let current_role = user
+        .and_then(|u| u.roles.first())
+        .map(|r| r.as_str())
+        .unwrap_or("subscriber");
+    let action = if is_new {
+        "/admin/api/users/new".to_string()
+    } else {
+        format!("/admin/api/users/{id}/edit", id = id)
+    };
+
+    let role_options = USER_ROLES
+        .iter()
+        .map(|(role, label)| {
+            format!(
+                r#"<option value="{role}" {selected}>{label}</option>"#,
+                role = role,
+                label = html_escape(label),
+                selected = selected(current_role == *role),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let login_field = if is_new {
+        r#"<label>登录名<input name="user_login" value="{login}" required></label>"#
+            .replace("{login}", &html_escape(login))
+    } else {
+        format!(
+            r#"<label>登录名<input value="{login}" disabled></label>"#,
+            login = html_escape(login)
+        )
+    };
+    let password_hint = if is_new {
+        r#"<label>密码<input name="password" type="password" autocomplete="new-password" required></label>"#
+    } else {
+        r#"<label>新密码（留空则不修改）<input name="password" type="password" autocomplete="new-password"></label>"#
+    };
+
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>{title}</title>
+<style>body{{max-width:760px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input,select{{width:100%}}button{{margin-top:16px}}</style>
+<body>
+<h1>{title}</h1>
+<form method="post" action="{action}">
+  {login_field}
+  <label>邮箱<input name="user_email" type="email" value="{email}"></label>
+  <label>显示名<input name="display_name" value="{display_name}"></label>
+  <label>角色<select name="role">{role_options}</select></label>
+  {password_hint}
+  <button type="submit">保存</button>
+</form>
+<p><a href="/admin/users">返回用户列表</a></p>
+<p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/media">媒体</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
+</body></html>"#,
+        title = if is_new {
+            "新建用户"
+        } else {
+            "编辑用户"
+        },
+        action = action,
+        email = html_escape(email),
+        display_name = html_escape(display_name),
+        role_options = role_options,
+        login_field = login_field,
+        password_hint = password_hint,
+    )
+}
+
 fn truncate_chars(input: &str, limit: usize) -> String {
     let mut chars = input.chars();
     let collected: String = chars.by_ref().take(limit).collect();
@@ -2344,7 +2663,7 @@ fn render_admin_dashboard(summary: &DashboardSummary) -> String {
 <h2>最近文章</h2><ul>{recent_posts}</ul>
 <h2>最近评论</h2><ul>{recent_comments}</ul>
 <h2>最近媒体</h2><ul>{recent_attachments}</ul>
-<p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/media">媒体</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
+<p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/comments">评论</a> · <a href="/admin/media">媒体</a> · <a href="/admin/users">用户</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
 </body></html>"#,
         post_count = summary.post_count,
         page_count = summary.page_count,
@@ -3707,5 +4026,75 @@ mod tests {
         let html_off = render_comment_node(&node, &disabled, 1, 10);
         assert!(!html_off.contains("<img class=\"avatar\""));
         assert!(!html_off.contains("gravatar.com"));
+    }
+
+    #[test]
+    fn role_label_maps_known_roles_and_passes_unknown_through() {
+        assert_eq!(role_label("administrator"), "管理员");
+        assert_eq!(role_label("editor"), "编辑");
+        assert_eq!(role_label("subscriber"), "订阅者");
+        assert_eq!(role_label("unknown-role"), "unknown-role");
+    }
+
+    #[test]
+    fn normalize_form_role_falls_back_to_subscriber() {
+        assert_eq!(normalize_form_role(Some("author")), "author");
+        assert_eq!(normalize_form_role(Some("  editor ")), "editor");
+        assert_eq!(normalize_form_role(None), "subscriber");
+        assert_eq!(normalize_form_role(Some("nope")), "subscriber");
+    }
+
+    #[test]
+    fn valid_user_email_accepts_well_formed_and_rejects_bad() {
+        assert!(valid_user_email("admin@example.test"));
+        assert!(valid_user_email("  a.b@example.co  "));
+        assert!(!valid_user_email("admin@localhost"));
+        assert!(!valid_user_email("admin@"));
+        assert!(!valid_user_email("@example.test"));
+        assert!(!valid_user_email("admin example.test"));
+        assert!(!valid_user_email(""));
+    }
+
+    #[test]
+    fn user_form_new_renders_login_and_password_fields() {
+        let html = render_admin_user_form(None);
+        assert!(html.contains("name=\"user_login\""));
+        assert!(html.contains("name=\"password\""));
+        assert!(html.contains("/admin/api/users/new"));
+        assert!(!html.contains("disabled"));
+    }
+
+    #[test]
+    fn user_form_edit_disables_login_and_keeps_password_optional() {
+        let user = AdminUserView {
+            id: 9,
+            user_login: "editor_one".to_string(),
+            user_email: "editor@example.test".to_string(),
+            display_name: "编辑一号".to_string(),
+            user_nicename: "editor-one".to_string(),
+            roles: vec!["editor".to_string()],
+        };
+        let html = render_admin_user_form(Some(&user));
+        assert!(html.contains("/admin/api/users/9/edit"));
+        assert!(html.contains("disabled"));
+        assert!(html.contains("留空则不修改"));
+        assert!(html.contains("editor@example.test"));
+        assert!(html.contains("编辑一号"));
+    }
+
+    #[test]
+    fn user_list_renders_rows_and_role_labels() {
+        let users = vec![AdminUserView {
+            id: 3,
+            user_login: "author_two".to_string(),
+            user_email: "author@example.test".to_string(),
+            display_name: "作者二".to_string(),
+            user_nicename: "author-two".to_string(),
+            roles: vec!["author".to_string()],
+        }];
+        let html = render_admin_user_list(&users);
+        assert!(html.contains("/admin/users/3/edit"));
+        assert!(html.contains("author@example.test"));
+        assert!(html.contains("作者"));
     }
 }

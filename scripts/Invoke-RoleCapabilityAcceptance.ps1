@@ -154,11 +154,12 @@ try {
             Assert-Allowed $path $fixtureCookie
         }
 
-        # author 拒绝：分类标签 / 设置 / 评论。
+        # author 拒绝：分类标签 / 设置 / 评论 / 用户。
         foreach ($path in @(
             "/admin/terms", "/admin/api/terms",
             "/admin/settings", "/admin/api/settings",
-            "/admin/comments", "/admin/api/comments"
+            "/admin/comments", "/admin/api/comments",
+            "/admin/users", "/admin/api/users"
         )) {
             Assert-Denied $path $fixtureCookie
         }
@@ -170,7 +171,7 @@ try {
     $adminCookie = Invoke-Login "admin" $FixturePassword
     Assert-True ($null -ne $adminCookie) "管理员基线登录成功"
     if ($adminCookie) {
-        foreach ($path in @("/admin/terms", "/admin/api/terms", "/admin/settings", "/admin/api/settings", "/admin/comments", "/admin/api/comments")) {
+        foreach ($path in @("/admin/terms", "/admin/api/terms", "/admin/settings", "/admin/api/settings", "/admin/comments", "/admin/api/comments", "/admin/users", "/admin/api/users")) {
             Assert-Allowed $path $adminCookie
         }
     }
