@@ -37,6 +37,7 @@
 - 回归脚本跨平台化：`RegressionCommon.ps1` 补 `TEMP/TMP` 回填、`FixturePassword`/`AdminPassword` ← `WP_TEST_PASSWORD` 映射，新增纯托管 `New-TestPngBytes`/`Save-TestPng`（8bit 真彩 + zlib 存储块 + CRC32）替换 GDI+ 绘图片段，路径拼接改用 `[System.IO.Path]::DirectorySeparatorChar`；`Invoke-PerfBaseline.ps1` 补 dot-source 共享模块。
 - master 保护规则升级：必过检查由单一 `static` 扩为 `static` + `S2 regression`（`strict` 保留），并开启 `require_code_owner_reviews`（`.github/CODEOWNERS` 生效）；签名提交因签名密钥未注册（PAT 缺 `admin:ssh_signing_key`）仍暂缓。
 - S3 release 首轮实跑验证：以 `workflow_dispatch` 触发 master `8e60e23`（run #63），S1/S2/S3 三 job 全绿，产出 `release-master` artifact（6.74 MB，含 tar.gz 与 `SHA256SUMS.txt`，保留 30 天）与 `regression-backend-logs`；非标签触发不创建 Release，符合设计。
+- 提交签名（SSH 方案）：新增专用无口令签名密钥 `~/.ssh/id_ed25519_signing`（与推送用 `id_ed25519` 分离），仓库级配置 `gpg.format=ssh`、`user.signingkey`、`commit/tag.gpgsign=true`、`gpg.ssh.allowedSignersFile`，提交者身份改为账号 noreply 邮箱以避免 Unverified；本地已用空提交验证签名通过（`Good "git" signature`）。GitHub 端密钥注册与 `required_signatures` 开启待补 `admin:ssh_signing_key` scope 后进行（口径见 `docs/16` §4.3）。
 
 ### 破坏性变更
 
