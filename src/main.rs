@@ -26,7 +26,7 @@ use models::{
     PostRow, PostWriteRequest, SettingsWriteRequest, SiteOptions, TermSummary, TermWriteRequest,
     count_comment_links, decide_comment_verdict, disallowed_key_hit, moderation_key_hit,
 };
-use repo::{MysqlRepo, Repo, SqliteRepo};
+use repo::{AdminPostFilter, MysqlRepo, Repo, SqliteRepo};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -34,7 +34,7 @@ use state::AppState;
 use tracing::{error, info};
 use util::html_escape;
 use util::{RESET_TOKEN_TTL_SECS, new_reset_token};
-use wordpress_rust::password_hash::hash_wp_password;
+use wordpress_rust::password_hash::{hash_wp_password, verify_wp_password};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -79,6 +79,10 @@ async fn main() -> anyhow::Result<()> {
     // 前台与登录/退出无需鉴权；后台按路由组能力分组放行（见 T-08-3 / Q8）。
     let admin_home = Router::new()
         .route("/admin", get(admin_home))
+        .route(
+            "/admin/profile",
+            get(admin_profile_page).post(admin_profile_submit),
+        )
         .layer(from_fn_with_state(state.clone(), auth::require_admin));
 
     let admin_posts = gated(
@@ -95,6 +99,7 @@ async fn main() -> anyhow::Result<()> {
                 post(api_admin_post_revision_restore),
             )
             .route("/admin/api/posts", get(api_admin_post_list))
+            .route("/admin/api/posts/bulk", post(api_admin_posts_bulk))
             .route("/admin/api/posts/new", post(api_admin_post_create))
             .route("/admin/api/posts/{id}/edit", post(api_admin_post_update))
             .route("/admin/api/posts/{id}/trash", post(api_admin_post_trash))
@@ -207,7 +212,8 @@ async fn main() -> anyhow::Result<()> {
             .route("/admin/users/{id}/edit", get(admin_user_edit_page))
             .route("/admin/api/users", get(api_admin_user_list))
             .route("/admin/api/users/new", post(api_admin_user_create))
-            .route("/admin/api/users/{id}/edit", post(api_admin_user_update)),
+            .route("/admin/api/users/{id}/edit", post(api_admin_user_update))
+            .route("/admin/api/users/{id}/delete", post(api_admin_user_delete)),
         &state,
         Capability::ManageUsers,
     );
@@ -731,7 +737,111 @@ struct AdminPostQuery {
     post_type: Option<String>,
     status: Option<String>,
     page: Option<i64>,
+    /// 关键词（标题 / 正文 LIKE），对齐 WP `edit.php?s=`。
+    q: Option<String>,
+    /// 作者用户 ID，对齐 WP `edit.php?author=`。
+    author: Option<i64>,
+    /// 分类 term_id，对齐 WP `edit.php?cat=`。
+    category: Option<i64>,
+    /// `post_date` 下界 / 上界（含），日期输入框给 `YYYY-MM-DD`。
+    after: Option<String>,
+    before: Option<String>,
 }
+
+impl AdminPostQuery {
+    /// 把查询参数归一成 repo 侧筛选条件：空值与 `all` 都按不过滤处理。
+    fn to_filter(&self) -> repo::AdminPostFilter {
+        repo::AdminPostFilter {
+            post_type: self.post_type.clone().unwrap_or_else(|| "post".to_string()),
+            status: self.status.clone(),
+            keyword: self.q.clone(),
+            author_id: self.author,
+            term_id: self.category,
+            after_date: self.after.clone(),
+            before_date: self.before.clone(),
+        }
+        .normalized()
+    }
+
+    /// 分页链接要保留的查询串（不含 `page`），已 URL 编码并带前导 `&`；无附加条件时为空串。
+    fn pagination_suffix(&self) -> String {
+        let filter = self.to_filter();
+        let mut parts = Vec::new();
+        if filter.post_type != "post" {
+            parts.push(format!("post_type={}", util::url_encode(&filter.post_type)));
+        }
+        if let Some(status) = filter.status.as_deref() {
+            parts.push(format!("status={}", util::url_encode(status)));
+        }
+        if let Some(keyword) = filter.keyword.as_deref() {
+            parts.push(format!("q={}", util::url_encode(keyword)));
+        }
+        if let Some(author) = filter.author_id {
+            parts.push(format!("author={author}"));
+        }
+        if let Some(term) = filter.term_id {
+            parts.push(format!("category={term}"));
+        }
+        if let Some(after) = filter.after_date.as_deref() {
+            parts.push(format!("after={}", util::url_encode(after)));
+        }
+        if let Some(before) = filter.before_date.as_deref() {
+            parts.push(format!("before={}", util::url_encode(before)));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("&{}", parts.join("&"))
+        }
+    }
+}
+
+/// 后台用户列表每页条数（G-11）。
+const USER_PER_PAGE: i64 = 20;
+
+/// 后台用户列表筛选与分页参数：`q` 关键词、`role` 角色名，口径对齐 WP `users.php`。
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+struct AdminUserQuery {
+    q: Option<String>,
+    role: Option<String>,
+    page: Option<i64>,
+}
+
+impl AdminUserQuery {
+    fn to_filter(&self) -> repo::AdminUserFilter {
+        repo::AdminUserFilter {
+            keyword: self.q.clone(),
+            role: self.role.clone(),
+        }
+        .normalized()
+    }
+
+    /// 分页链接要保留的查询串（不含 `page`），已编码并带前导 `&`。
+    fn pagination_suffix(&self) -> String {
+        let filter = self.to_filter();
+        let mut parts = Vec::new();
+        if let Some(keyword) = filter.keyword.as_deref() {
+            parts.push(format!("q={}", util::url_encode(keyword)));
+        }
+        if let Some(role) = filter.role.as_deref() {
+            parts.push(format!("role={}", util::url_encode(role)));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("&{}", parts.join("&"))
+        }
+    }
+}
+
+/// 后台可选角色列表（显示文案, 角色名），与 `Capabilities::from_role_names` 支持的角色一致。
+const ADMIN_ROLE_CHOICES: [(&str, &str); 5] = [
+    ("administrator", "管理员"),
+    ("editor", "编辑"),
+    ("author", "作者"),
+    ("contributor", "投稿者"),
+    ("subscriber", "订阅者"),
+];
 
 /// 封面候选网格的内嵌搜索与分页参数（复用媒体列表的关键词过滤与计数通路）。
 #[derive(Clone, Debug, Default, serde::Deserialize)]
@@ -789,17 +899,16 @@ async fn api_admin_post_list(
     State(state): State<AppState>,
     Query(query): Query<AdminPostQuery>,
 ) -> Response {
-    let post_type = query.post_type.unwrap_or_else(|| "post".to_string());
-    let status = query.status.as_deref();
+    let filter = query.to_filter();
     let page = query.page.unwrap_or(1).max(1);
     let offset = (page - 1) * POST_PER_PAGE;
-    let total = match state.repo.count_admin_posts(&post_type, status).await {
+    let total = match state.repo.count_admin_posts_filtered(&filter).await {
         Ok(total) => total,
         Err(err) => return repo_error_response(err),
     };
     match state
         .repo
-        .list_admin_posts(&post_type, status, POST_PER_PAGE, offset)
+        .list_admin_posts_filtered(&filter, POST_PER_PAGE, offset)
         .await
     {
         Ok(posts) => {
@@ -931,47 +1040,122 @@ async fn admin_post_list_page(
     State(state): State<AppState>,
     Query(query): Query<AdminPostQuery>,
 ) -> Response {
-    let post_type = query
-        .post_type
-        .clone()
-        .unwrap_or_else(|| "post".to_string());
-    let status = query.status.clone();
+    let filter = query.to_filter();
+    let suffix = query.pagination_suffix();
     let page = query.page.unwrap_or(1).max(1);
     let offset = (page - 1) * POST_PER_PAGE;
     let sticky = match state.repo.sticky_post_ids().await {
         Ok(sticky) => sticky,
         Err(err) => return repo_error_response(err),
     };
-    let total = match state
-        .repo
-        .count_admin_posts(&post_type, status.as_deref())
-        .await
-    {
+    let total = match state.repo.count_admin_posts_filtered(&filter).await {
         Ok(total) => total,
         Err(err) => return repo_error_response(err),
     };
     match state
         .repo
-        .list_admin_posts(&post_type, status.as_deref(), POST_PER_PAGE, offset)
+        .list_admin_posts_filtered(&filter, POST_PER_PAGE, offset)
         .await
     {
         Ok(posts) => {
             let total_pages = (total + POST_PER_PAGE - 1) / POST_PER_PAGE.max(1);
             let offset_minutes = site_offset_minutes(&state).await;
+            // 筛选下拉数据取不到时降级为空表，不让筛选面板坏掉整个列表。
+            let authors = state.repo.list_admin_users().await.unwrap_or_default();
+            let terms = state
+                .repo
+                .list_admin_terms(Some("category"))
+                .await
+                .unwrap_or_default();
             Html(render_admin_post_list(
-                &post_type,
-                status.as_deref(),
+                &filter,
                 &posts,
                 &sticky,
+                &authors,
+                &terms,
                 page,
                 total,
                 total_pages,
+                &suffix,
                 offset_minutes,
             ))
             .into_response()
         }
         Err(err) => repo_error_response(err),
     }
+}
+
+/// 后台文章批量操作（G-10）：表单提交 `action` + 逗号分隔的 `ids`，逐条调用单条写入通路。
+///
+/// 表单提交返回 303 回列表（带 `return_to`），请求头 `Accept: application/json` 时返回
+/// `{ action, requested, processed, failed }`，便于验收脚本断言每条结果互不影响。
+async fn api_admin_posts_bulk(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let action = form
+        .get("action")
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default();
+    let ids: Vec<i64> = form
+        .get("ids")
+        .map(|value| {
+            value
+                .split(',')
+                .filter_map(|part| part.trim().parse::<i64>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let wants_json = headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.contains("application/json"))
+        .unwrap_or(false);
+    // 只允许回到后台文章列表，避免 `return_to` 变成开放重定向。
+    let return_to = form
+        .get("return_to")
+        .map(|value| value.trim().to_string())
+        .filter(|value| value.starts_with("/admin/posts"))
+        .unwrap_or_else(|| "/admin/posts".to_string());
+
+    let mut processed = 0usize;
+    let mut failed: Vec<i64> = Vec::new();
+    for id in &ids {
+        let outcome = match action.as_str() {
+            "trash" => state.repo.trash_post(*id).await,
+            "restore" => state.repo.restore_post(*id).await,
+            "delete" => state.repo.delete_post_permanently(*id).await,
+            "sticky" => state.repo.set_sticky(*id, true).await,
+            "unsticky" => state.repo.set_sticky(*id, false).await,
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "未知的批量操作" })),
+                )
+                    .into_response();
+            }
+        };
+        match outcome {
+            Ok(()) => processed += 1,
+            Err(err) => {
+                // 单条失败不影响其余条目；逐条记录失败原因便于排查。
+                error!(post_id = *id, action = %action, error = %err, "批量操作单条失败");
+                failed.push(*id);
+            }
+        }
+    }
+
+    if wants_json {
+        return Json(serde_json::json!({
+            "action": action,
+            "requested": ids.len(),
+            "processed": processed,
+            "failed": failed,
+        }))
+        .into_response();
+    }
+    Redirect::to(&return_to).into_response()
 }
 
 async fn admin_comment_list_page(
@@ -1554,18 +1738,223 @@ fn valid_user_email(email: &str) -> bool {
     !local.is_empty() && !domain.is_empty() && !domain.contains(' ') && domain.contains('.')
 }
 
-async fn api_admin_user_list(State(state): State<AppState>) -> Response {
-    match state.repo.list_admin_users().await {
+async fn api_admin_user_list(
+    State(state): State<AppState>,
+    Query(query): Query<AdminUserQuery>,
+) -> Response {
+    let filter = query.to_filter();
+    let page = query.page.unwrap_or(1).max(1);
+    let offset = (page - 1) * USER_PER_PAGE;
+    let total = match state.repo.count_users_filtered(&filter).await {
+        Ok(total) => total,
+        Err(err) => return repo_error_response(err),
+    };
+    match state
+        .repo
+        .list_users_filtered(&filter, USER_PER_PAGE, offset)
+        .await
+    {
         Ok(users) => {
-            Json(serde_json::json!({ "count": users.len(), "users": users })).into_response()
+            let total_pages = (total + USER_PER_PAGE - 1) / USER_PER_PAGE.max(1);
+            Json(serde_json::json!({
+                "count": users.len(),
+                "total": total,
+                "page": page,
+                "per_page": USER_PER_PAGE,
+                "total_pages": total_pages,
+                "users": users,
+            }))
+            .into_response()
         }
         Err(err) => repo_error_response(err),
     }
 }
 
-async fn admin_user_list_page(State(state): State<AppState>) -> Response {
+async fn admin_user_list_page(
+    State(state): State<AppState>,
+    Query(query): Query<AdminUserQuery>,
+) -> Response {
+    let filter = query.to_filter();
+    let suffix = query.pagination_suffix();
+    let page = query.page.unwrap_or(1).max(1);
+    let offset = (page - 1) * USER_PER_PAGE;
+    let total = match state.repo.count_users_filtered(&filter).await {
+        Ok(total) => total,
+        Err(err) => return repo_error_response(err),
+    };
+    match state
+        .repo
+        .list_users_filtered(&filter, USER_PER_PAGE, offset)
+        .await
+    {
+        Ok(users) => {
+            let total_pages = (total + USER_PER_PAGE - 1) / USER_PER_PAGE.max(1);
+            // 内容接收者候选：全部用户（含当前页之外的），供删除表单选择归属。
+            let all_users = state.repo.list_admin_users().await.unwrap_or_default();
+            Html(render_admin_user_list(
+                &users,
+                &filter,
+                &all_users,
+                page,
+                total,
+                total_pages,
+                &suffix,
+            ))
+            .into_response()
+        }
+        Err(err) => repo_error_response(err),
+    }
+}
+
+/// 删除后台用户（G-11）：支持把其内容转移给另一用户，`reassign_to` 缺省时内容保留为无主。
+///
+/// 保护口径：不能删除当前登录账号，不能删除主管理员（ID=1）。
+async fn api_admin_user_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    if let Some(current) = state.auth.session_user(&headers)
+        && current.id == id
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "不能删除当前登录账号" })),
+        )
+            .into_response();
+    }
+    if id == 1 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "主管理员账号不可删除" })),
+        )
+            .into_response();
+    }
+    let reassign_to = form
+        .get("reassign_to")
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|value| *value > 0);
+    match state.repo.delete_user(id, reassign_to).await {
+        Ok(()) => Redirect::to("/admin/users").into_response(),
+        Err(RepoError::NotFound(message)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response(),
+        Err(RepoError::InvalidInput(message)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response(),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+/// 个人资料自助页（G-12）：任何已登录后台账号都能维护自己的显示名 / 邮箱 / 元数据 / 口令，
+/// 不走 `ManageUsers` 能力门禁。
+async fn admin_profile_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let Some(current) = state.auth.session_user(&headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
     match state.repo.list_admin_users().await {
-        Ok(users) => Html(render_admin_user_list(&users)).into_response(),
+        Ok(users) => match users.into_iter().find(|user| user.id == current.id) {
+            Some(user) => {
+                let saved = query
+                    .get("saved")
+                    .map(|value| value == "1")
+                    .unwrap_or(false);
+                Html(render_admin_profile(&user, saved)).into_response()
+            }
+            None => not_found_html("未找到当前用户"),
+        },
+        Err(err) => repo_error_response(err),
+    }
+}
+
+/// 个人资料提交：邮箱查重排除自己，改口令必须校验当前密码（对齐 WP 个人资料页）。
+async fn admin_profile_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(current) = state.auth.session_user(&headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    let field = |name: &str| {
+        form.get(name)
+            .map(|value| value.trim().to_string())
+            .unwrap_or_default()
+    };
+    let display_name = field("display_name");
+    let email = field("user_email");
+    let nickname = field("nickname");
+    let first_name = field("first_name");
+    let last_name = field("last_name");
+    let description = field("description");
+    let new_password = form.get("new_password").cloned().unwrap_or_default();
+    let current_password = form.get("current_password").cloned().unwrap_or_default();
+    let confirm_password = form.get("confirm_password").cloned().unwrap_or_default();
+
+    if display_name.is_empty() {
+        return profile_error_page("显示名不能为空");
+    }
+    if !valid_user_email(&email) {
+        return profile_error_page("邮箱格式不正确");
+    }
+
+    let users = match state.repo.list_admin_users().await {
+        Ok(users) => users,
+        Err(err) => return repo_error_response(err),
+    };
+    let email_owner = users
+        .iter()
+        .find(|user| user.id != current.id && user.user_email.eq_ignore_ascii_case(&email));
+    if email_owner.is_some() {
+        return profile_error_page("该邮箱已被其他账号占用");
+    }
+
+    let mut password_hash = None;
+    if !new_password.is_empty() {
+        if new_password != confirm_password {
+            return profile_error_page("两次输入的新密码不一致");
+        }
+        let credential = match state
+            .repo
+            .admin_credentials_by_login(&current.user_login)
+            .await
+        {
+            Ok(Some(credential)) => credential,
+            Ok(None) => return profile_error_page("当前账号不存在"),
+            Err(err) => return repo_error_response(err),
+        };
+        if !verify_wp_password(&current_password, &credential.user_pass) {
+            return profile_error_page("当前密码不正确");
+        }
+        match hash_wp_password(&new_password) {
+            Some(hash) => password_hash = Some(hash),
+            None => return profile_error_page("新密码过长，无法保存"),
+        }
+    }
+
+    let update = AdminUserUpdate {
+        display_name,
+        user_email: email,
+        // 个人资料页不改角色；`None` 表示沿用现有能力集。
+        roles: None,
+        password_hash,
+        nickname,
+        first_name,
+        last_name,
+        description,
+    };
+    match state.repo.update_admin_user(current.id, &update).await {
+        Ok(true) => Redirect::to("/admin/profile?saved=1").into_response(),
+        Ok(false) => not_found_html("未找到当前用户"),
         Err(err) => repo_error_response(err),
     }
 }
@@ -3868,7 +4257,15 @@ fn render_admin_term_form(term: Option<&TermSummary>, parent: Option<&TermSummar
     )
 }
 
-fn render_admin_user_list(users: &[AdminUserView]) -> String {
+fn render_admin_user_list(
+    users: &[AdminUserView],
+    filter: &repo::AdminUserFilter,
+    all_users: &[AdminUserView],
+    page: i64,
+    total: i64,
+    total_pages: i64,
+    suffix: &str,
+) -> String {
     let mut rows = String::new();
     for user in users {
         let roles = user
@@ -3877,6 +4274,32 @@ fn render_admin_user_list(users: &[AdminUserView]) -> String {
             .map(|role| role_label(role))
             .collect::<Vec<_>>()
             .join("、");
+        // 内容接收者候选排除被删用户自己；ID=1 主管理员也不提供删除入口。
+        let mut reassign_options = String::from(r#"<option value="0">内容保留（无主）</option>"#);
+        for candidate in all_users {
+            if candidate.id == user.id {
+                continue;
+            }
+            reassign_options.push_str(&format!(
+                r#"<option value="{id}">{name}</option>"#,
+                id = candidate.id,
+                name = html_escape(&candidate.user_login),
+            ));
+        }
+        let delete_form = if user.id == 1 {
+            String::from("<span>主管理员</span>")
+        } else {
+            format!(
+                r#"<form method="post" action="/admin/api/users/{id}/delete" style="display:inline"
+    onsubmit="return confirm('确认删除用户 {login}？')">
+    <select name="reassign_to">{options}</select>
+    <button type="submit">删除</button>
+  </form>"#,
+                id = user.id,
+                login = html_escape(&user.user_login),
+                options = reassign_options,
+            )
+        };
         rows.push_str(&format!(
             r#"<tr>
   <td><a href="/admin/users/{id}/edit">{login}</a></td>
@@ -3884,7 +4307,7 @@ fn render_admin_user_list(users: &[AdminUserView]) -> String {
   <td>{display_name}</td>
   <td>{nicename}</td>
   <td>{roles}</td>
-  <td><a href="/admin/users/{id}/edit">编辑</a></td>
+  <td><a href="/admin/users/{id}/edit">编辑</a> {delete_form}</td>
 </tr>"#,
             id = user.id,
             login = html_escape(&user.user_login),
@@ -3892,23 +4315,109 @@ fn render_admin_user_list(users: &[AdminUserView]) -> String {
             display_name = html_escape(&user.display_name),
             nicename = html_escape(&user.user_nicename),
             roles = html_escape(&roles),
+            delete_form = delete_form,
         ));
     }
     if rows.is_empty() {
         rows = "<tr><td colspan=\"6\">没有匹配记录。</td></tr>".to_string();
     }
 
+    let mut role_options = String::from(r#"<option value="">全部角色</option>"#);
+    for (value, label) in ADMIN_ROLE_CHOICES {
+        let selected = if filter.role.as_deref() == Some(value) {
+            " selected"
+        } else {
+            ""
+        };
+        role_options.push_str(&format!(
+            r#"<option value="{value}"{selected}>{label}（{value}）</option>"#
+        ));
+    }
+    let pagination = post_pagination_links("/admin/users", page, total_pages, suffix);
+
     format!(
         r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>用户后台</title>
-<style>body{{max-width:900px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #eee;padding:10px;text-align:left}}.actions{{margin-bottom:16px}}</style>
+<style>body{{max-width:960px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #eee;padding:10px;text-align:left}}.actions{{margin-bottom:16px}}.filters{{margin-bottom:16px;padding:12px;background:#fafafa;border:1px solid #eee;border-radius:6px}}</style>
 <body>
 <h1>用户后台</h1>
-<p class="actions"><a href="/admin/users/new">新建用户</a></p>
+<p class="actions"><a href="/admin/users/new">新建用户</a> · <a href="/admin/profile">我的资料</a> · 共 {total} 个用户</p>
+<form method="get" action="/admin/users" class="filters">
+  <label>关键词 <input name="q" value="{keyword}" placeholder="登录名 / 邮箱 / 显示名"></label>
+  <label>角色 <select name="role">{role_options}</select></label>
+  <button type="submit">筛选</button> <a href="/admin/users">清除筛选</a>
+</form>
 <table><thead><tr><th>登录名</th><th>邮箱</th><th>显示名</th><th>昵称</th><th>角色</th><th>操作</th></tr></thead><tbody>{rows}</tbody></table>
+{pagination}
 <p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/comments">评论</a> · <a href="/admin/media">媒体</a> · <a href="/admin/users">用户</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
 </body></html>"#,
-        rows = rows
+        total = total,
+        keyword = html_escape(filter.keyword.as_deref().unwrap_or("")),
+        role_options = role_options,
+        rows = rows,
+        pagination = pagination,
     )
+}
+
+/// 个人资料表单：登录名只读展示，其余字段可改；改口令需填当前密码。
+fn render_admin_profile(user: &AdminUserView, saved: bool) -> String {
+    let notice = if saved {
+        r#"<p class="ok">资料已保存。</p>"#
+    } else {
+        ""
+    };
+    let roles = user
+        .roles
+        .iter()
+        .map(|role| role_label(role))
+        .collect::<Vec<_>>()
+        .join("、");
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>我的资料</title>
+<style>body{{max-width:640px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:10px 0 4px}}input[type=text],input[type=email],input[type=password],textarea{{width:100%;padding:6px;box-sizing:border-box}}.ok{{color:#1a7f37}}fieldset{{margin:16px 0;padding:12px;border:1px solid #eee;border-radius:6px}}</style>
+<body>
+<h1>我的资料</h1>
+{notice}
+<form method="post" action="/admin/profile">
+  <label>登录名（不可修改）</label><input type="text" value="{login}" disabled>
+  <label>角色（由管理员分配）</label><input type="text" value="{roles}" disabled>
+  <label>显示名</label><input type="text" name="display_name" value="{display_name}" required>
+  <label>邮箱</label><input type="email" name="user_email" value="{email}" required>
+  <label>昵称</label><input type="text" name="nickname" value="{nickname}">
+  <label>名</label><input type="text" name="first_name" value="{first_name}">
+  <label>姓</label><input type="text" name="last_name" value="{last_name}">
+  <label>简介</label><textarea name="description" rows="4">{description}</textarea>
+  <fieldset>
+    <legend>修改密码（不需要改就留空）</legend>
+    <label>当前密码</label><input type="password" name="current_password" autocomplete="current-password">
+    <label>新密码</label><input type="password" name="new_password" autocomplete="new-password">
+    <label>确认新密码</label><input type="password" name="confirm_password" autocomplete="new-password">
+  </fieldset>
+  <p><button type="submit">保存资料</button> · <a href="/admin">返回仪表盘</a></p>
+</form>
+</body></html>"#,
+        notice = notice,
+        login = html_escape(&user.user_login),
+        roles = html_escape(&roles),
+        display_name = html_escape(&user.display_name),
+        email = html_escape(&user.user_email),
+        nickname = html_escape(&user.nickname),
+        first_name = html_escape(&user.first_name),
+        last_name = html_escape(&user.last_name),
+        description = html_escape(&user.description),
+    )
+}
+
+/// 资料提交失败的统一返回：400 + 原因 + 返回链接（保留已填内容不在本期范围）。
+fn profile_error_page(message: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Html(format!(
+            r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>资料未保存</title>
+<body><p>资料未保存：{message}</p><p><a href="/admin/profile">返回我的资料</a></p></body></html>"#,
+            message = html_escape(message),
+        )),
+    )
+        .into_response()
 }
 
 fn render_admin_user_form(user: Option<&AdminUserView>) -> String {
@@ -4101,16 +4610,19 @@ fn render_admin_dashboard(summary: &DashboardSummary, offset_minutes: i32) -> St
 
 #[allow(clippy::too_many_arguments)]
 fn render_admin_post_list(
-    post_type: &str,
-    status: Option<&str>,
+    filter: &AdminPostFilter,
     posts: &[PostRow],
     sticky: &[i64],
+    authors: &[AdminUserView],
+    terms: &[TermSummary],
     page: i64,
     total: i64,
     total_pages: i64,
+    suffix: &str,
     offset_minutes: i32,
 ) -> String {
-    let status_label = status.unwrap_or("all");
+    let post_type = filter.post_type.as_str();
+    let status_label = filter.status.as_deref().unwrap_or("all");
     let mut rows = String::new();
     for post in posts {
         let is_sticky = sticky.contains(&post.id);
@@ -4154,6 +4666,7 @@ fn render_admin_post_list(
         let sticky_badge = if is_sticky { " · 置顶" } else { "" };
         rows.push_str(&format!(
             r#"<tr>
+  <td><input type="checkbox" class="bulk-id" value="{id}"></td>
   <td><a href="/admin/posts/{id}/edit">{title}</a>{badge}</td>
   <td>{status}</td>
   <td>{type_}</td>
@@ -4174,25 +4687,168 @@ fn render_admin_post_list(
         ));
     }
     if rows.is_empty() {
-        rows = "<tr><td colspan=\"5\">没有匹配记录。</td></tr>".to_string();
+        rows = "<tr><td colspan=\"6\">没有匹配记录。</td></tr>".to_string();
     }
-    let pagination = post_pagination_links("/admin/posts", page, total_pages, post_type, status);
+    let pagination = post_pagination_links("/admin/posts", page, total_pages, suffix);
+    let filters = render_admin_post_filters(filter, authors, terms);
+    let bulk = render_admin_post_bulk_actions(filter, suffix);
 
     format!(
         r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>后台文章列表</title>
-<style>body{{max-width:900px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #eee;padding:10px;text-align:left}}.actions{{margin-bottom:16px}}</style>
+<style>body{{max-width:900px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}table{{border-collapse:collapse;width:100%}}td,th{{border-bottom:1px solid #eee;padding:10px;text-align:left}}.actions{{margin-bottom:16px}}.filters{{margin-bottom:16px;padding:12px;background:#fafafa;border:1px solid #eee;border-radius:6px}}.filters label{{margin-right:12px}}.bulk{{margin:12px 0;padding:10px;background:#fafafa;border:1px solid #eee;border-radius:6px}}</style>
 <body>
 <h1>后台文章列表</h1>
 <p class="actions"><a href="/admin/posts/new">新建文章</a> · 类型：{post_type} · 状态：{status_label} · 共 {total} 条</p>
-<table><thead><tr><th>标题</th><th>状态</th><th>类型</th><th>修改时间</th><th>操作</th></tr></thead><tbody>{rows}</tbody></table>
+{filters}
+{bulk}
+<table><thead><tr><th><input type="checkbox" onclick="document.querySelectorAll('.bulk-id').forEach(function(b){{b.checked=this.checked}},this)"></th><th>标题</th><th>状态</th><th>类型</th><th>修改时间</th><th>操作</th></tr></thead><tbody>{rows}</tbody></table>
 {pagination}
 <p><a href="/admin/posts">文章</a> · <a href="/admin/terms">分类标签</a> · <a href="/admin/media">媒体</a> · <a href="/admin/settings">站点设置</a> · <a href="/">返回前台</a> · <a href="/admin/logout">退出登录</a></p>
 </body></html>"#,
         post_type = html_escape(post_type),
         status_label = html_escape(status_label),
         total = total,
+        filters = filters,
+        bulk = bulk,
         rows = rows,
         pagination = pagination,
+    )
+}
+
+/// 后台文章列表的筛选面板（G-09）：关键词 / 作者 / 分类 / 状态 / 日期区间，全部走 GET 参数。
+fn render_admin_post_filters(
+    filter: &AdminPostFilter,
+    authors: &[AdminUserView],
+    terms: &[TermSummary],
+) -> String {
+    let status_options = [
+        ("all", "全部"),
+        ("publish", "已发布"),
+        ("draft", "草稿"),
+        ("pending", "待审"),
+        ("future", "定时"),
+        ("private", "私密"),
+        ("trash", "回收站"),
+    ];
+    let current_status = filter.status.as_deref().unwrap_or("all");
+    let mut status_select = String::new();
+    for (value, label) in status_options {
+        let selected = if current_status == value {
+            " selected"
+        } else {
+            ""
+        };
+        status_select.push_str(&format!(
+            r#"<option value="{value}"{selected}>{label}</option>"#
+        ));
+    }
+
+    let mut author_select = String::from(r#"<option value="">全部作者</option>"#);
+    for author in authors {
+        let selected = if filter.author_id == Some(author.id) {
+            " selected"
+        } else {
+            ""
+        };
+        let label = if author.display_name.trim().is_empty() {
+            author.user_login.clone()
+        } else {
+            author.display_name.clone()
+        };
+        author_select.push_str(&format!(
+            r#"<option value="{id}"{selected}>{label}</option>"#,
+            id = author.id,
+            selected = selected,
+            label = html_escape(&label),
+        ));
+    }
+
+    let mut term_select = String::from(r#"<option value="">全部分类</option>"#);
+    for term in terms {
+        let selected = if filter.term_id == Some(term.id) {
+            " selected"
+        } else {
+            ""
+        };
+        term_select.push_str(&format!(
+            r#"<option value="{id}"{selected}>{name}</option>"#,
+            id = term.id,
+            selected = selected,
+            name = html_escape(&term.name),
+        ));
+    }
+
+    let type_input = if filter.post_type == "post" {
+        String::new()
+    } else {
+        format!(
+            r#"<input type="hidden" name="post_type" value="{value}">"#,
+            value = html_escape(&filter.post_type)
+        )
+    };
+    let clear_href = if filter.post_type == "post" {
+        "/admin/posts".to_string()
+    } else {
+        format!(
+            "/admin/posts?post_type={}",
+            util::url_encode(&filter.post_type)
+        )
+    };
+    // 日期输入框只认 `YYYY-MM-DD`，带时间的既有值截前 10 字符回填。
+    let date_part = |value: &Option<String>| -> String {
+        value
+            .as_deref()
+            .map(|v| v.chars().take(10).collect::<String>())
+            .unwrap_or_default()
+    };
+
+    format!(
+        r#"<form method="get" action="/admin/posts" class="filters">
+  {type_input}
+  <label>关键词 <input name="q" value="{keyword}" placeholder="标题或正文"></label>
+  <label>作者 <select name="author">{author_select}</select></label>
+  <label>分类 <select name="category">{term_select}</select></label>
+  <label>状态 <select name="status">{status_select}</select></label>
+  <label>从 <input type="date" name="after" value="{after}"></label>
+  <label>到 <input type="date" name="before" value="{before}"></label>
+  <button type="submit">筛选</button> <a href="{clear_href}">清除筛选</a>
+</form>"#,
+        type_input = type_input,
+        keyword = html_escape(filter.keyword.as_deref().unwrap_or("")),
+        author_select = author_select,
+        term_select = term_select,
+        status_select = status_select,
+        after = date_part(&filter.after_date),
+        before = date_part(&filter.before_date),
+        clear_href = html_escape(&clear_href),
+    )
+}
+
+/// 后台文章列表的批量操作条（G-10）：勾选行后按 `action` 一次性提交到 `/admin/api/posts/bulk`。
+fn render_admin_post_bulk_actions(filter: &AdminPostFilter, suffix: &str) -> String {
+    let _ = filter;
+    let submit_script = "var v=[];document.querySelectorAll('.bulk-id').forEach(function(b){if(b.checked){v.push(b.value)}});\
+if(v.length===0){alert('请先勾选要处理的文章');return false;}\
+document.getElementById('bulk-ids').value=v.join(',');\
+return confirm('确认对勾选的 '+v.length+' 篇文章执行批量操作？');";
+    format!(
+        r#"<form id="bulk-form" method="post" action="/admin/api/posts/bulk" class="bulk"
+  onsubmit="{submit_script}">
+  批量操作：
+  <select name="action">
+    <option value="trash">移入回收站</option>
+    <option value="restore">从回收站恢复</option>
+    <option value="delete">永久删除</option>
+    <option value="sticky">置顶</option>
+    <option value="unsticky">取消置顶</option>
+  </select>
+  <input type="hidden" name="ids" id="bulk-ids" value="">
+  <input type="hidden" name="return_to" value="/admin/posts?page=1{suffix}">
+  <button type="submit">执行</button>
+  <small>先在上表勾选目标文章</small>
+</form>"#,
+        submit_script = submit_script,
+        suffix = html_escape(suffix),
     )
 }
 
@@ -4312,42 +4968,27 @@ fn comment_pagination_links(
 }
 
 /// 后台文章列表分页导航；保留类型与状态筛选。
-fn post_pagination_links(
-    base: &str,
-    page: i64,
-    total_pages: i64,
-    post_type: &str,
-    status: Option<&str>,
-) -> String {
+/// 后台列表分页链接：`suffix` 是已 URL 编码的附加筛选串（带前导 `&`，不含 `page`），
+/// 保证翻页时筛选条件不丢。
+fn post_pagination_links(base: &str, page: i64, total_pages: i64, suffix: &str) -> String {
     if total_pages <= 1 {
         return String::new();
     }
-    let type_part = if post_type == "post" {
-        String::new()
-    } else {
-        format!("&post_type={}", util::url_encode(post_type))
-    };
-    let status_part = match status.map(str::trim) {
-        Some(s) if !s.is_empty() => format!("&status={}", util::url_encode(s)),
-        _ => String::new(),
-    };
     let mut links = Vec::new();
     if page > 1 {
         links.push(format!(
-            r#"<a href="{base}?page={prev}{type}{status}">上一页</a>"#,
+            r#"<a href="{base}?page={prev}{suffix}">上一页</a>"#,
             base = html_escape(base),
             prev = page - 1,
-            type = type_part,
-            status = status_part,
+            suffix = suffix,
         ));
     }
     if page < total_pages {
         links.push(format!(
-            r#"<a href="{base}?page={next}{type}{status}">下一页</a>"#,
+            r#"<a href="{base}?page={next}{suffix}">下一页</a>"#,
             base = html_escape(base),
             next = page + 1,
-            type = type_part,
-            status = status_part,
+            suffix = suffix,
         ));
     }
     if links.is_empty() {
@@ -5118,6 +5759,7 @@ fn repo_error_response(err: RepoError) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repo::AdminUserFilter;
 
     /// 单分类术语样本，供 `post_url` 的 `%category%` 段断言使用。
     fn category_terms() -> Vec<TermSummary> {
@@ -5432,14 +6074,38 @@ mod tests {
             mime_type: String::new(),
         };
         // 入库 UTC 20:00，站点 +8 应展示次日 04:00。
-        let admin =
-            render_admin_post_list("post", None, std::slice::from_ref(&post), &[], 1, 1, 1, 480);
+        let filter = AdminPostFilter {
+            post_type: "post".to_string(),
+            ..Default::default()
+        };
+        let admin = render_admin_post_list(
+            &filter,
+            std::slice::from_ref(&post),
+            &[],
+            &[],
+            &[],
+            1,
+            1,
+            1,
+            "",
+            480,
+        );
         assert!(
             admin.contains("2027-01-02 04:00:00"),
             "后台列表应展示站点本地时间"
         );
-        let admin_utc =
-            render_admin_post_list("post", None, std::slice::from_ref(&post), &[], 1, 1, 1, 0);
+        let admin_utc = render_admin_post_list(
+            &filter,
+            std::slice::from_ref(&post),
+            &[],
+            &[],
+            &[],
+            1,
+            1,
+            1,
+            "",
+            0,
+        );
         assert!(
             admin_utc.contains("2027-01-01 20:00:00"),
             "偏移为 0 时应展示入库原值"
@@ -5921,10 +6587,16 @@ mod tests {
             last_name: String::new(),
             description: String::new(),
         }];
-        let html = render_admin_user_list(&users);
+        let filter = AdminUserFilter::default();
+        let html = render_admin_user_list(&users, &filter, &users, 1, 1, 1, "");
         assert!(html.contains("/admin/users/3/edit"));
         assert!(html.contains("author@example.test"));
         assert!(html.contains("作者"));
+        assert!(html.contains(r#"name="q""#), "用户列表需带关键词搜索框");
+        assert!(
+            html.contains(r#"value="administrator""#),
+            "需带角色筛选下拉"
+        );
     }
 
     #[test]
@@ -6067,5 +6739,96 @@ mod tests {
         assert!(script.contains("_wpnonce"));
         assert!(script.contains("X-WP-Nonce"));
         assert!(script.contains("window.fetch"));
+    }
+
+    #[test]
+    fn admin_post_query_normalizes_filters_and_keeps_them_in_pagination() {
+        let query = AdminPostQuery {
+            post_type: None,
+            status: Some("all".to_string()),
+            page: Some(3),
+            q: Some(" 关键词 ".to_string()),
+            author: Some(2),
+            category: Some(7),
+            after: Some("2027-01-01".to_string()),
+            before: Some(String::new()),
+        };
+        let filter = query.to_filter();
+        assert_eq!(filter.post_type, "post");
+        assert_eq!(filter.status, None, "all 视为不过滤");
+        assert_eq!(filter.keyword.as_deref(), Some("关键词"));
+        assert_eq!(filter.before_date, None, "空日期视为不过滤");
+
+        let suffix = query.pagination_suffix();
+        assert!(suffix.contains("q=%E5%85%B3%E9%94%AE%E8%AF%8D"));
+        assert!(suffix.contains("author=2"));
+        assert!(suffix.contains("category=7"));
+        assert!(suffix.contains("after=2027-01-01"));
+        assert!(!suffix.contains("page="), "附加串不含 page");
+        assert!(suffix.starts_with('&'));
+
+        let plain = AdminPostQuery::default();
+        assert_eq!(plain.pagination_suffix(), "");
+        assert_eq!(plain.to_filter().post_type, "post");
+    }
+
+    #[test]
+    fn admin_user_query_builds_filter_and_pagination_suffix() {
+        let query = AdminUserQuery {
+            q: Some(" admin ".to_string()),
+            role: Some("editor".to_string()),
+            page: Some(2),
+        };
+        let filter = query.to_filter();
+        assert_eq!(filter.keyword.as_deref(), Some("admin"));
+        assert_eq!(filter.role.as_deref(), Some("editor"));
+
+        let suffix = query.pagination_suffix();
+        assert_eq!(suffix, "&q=admin&role=editor");
+
+        assert_eq!(AdminUserQuery::default().pagination_suffix(), "");
+        assert!(!AdminUserQuery::default().to_filter().has_extra_conditions());
+    }
+
+    #[test]
+    fn admin_post_bulk_form_renders_action_select_and_id_sink() {
+        let filter = AdminPostFilter {
+            post_type: "post".to_string(),
+            ..Default::default()
+        };
+        let bulk = render_admin_post_bulk_actions(&filter, "&status=draft");
+        assert!(bulk.contains(r#"action="/admin/api/posts/bulk""#));
+        assert!(bulk.contains(r#"name="action""#));
+        assert!(bulk.contains(r#"value="trash""#));
+        assert!(bulk.contains(r#"value="restore""#));
+        assert!(bulk.contains(r#"value="delete""#));
+        assert!(bulk.contains(r#"id="bulk-ids""#));
+        assert!(bulk.contains("status=draft"), "批量操作需带回列表筛选");
+    }
+
+    #[test]
+    fn admin_profile_form_shows_editable_fields_and_password_block() {
+        let user = AdminUserView {
+            id: 3,
+            user_login: "editor01".to_string(),
+            user_email: "editor01@example.test".to_string(),
+            display_name: "编辑一号".to_string(),
+            user_nicename: "editor01".to_string(),
+            roles: vec!["editor".to_string()],
+            nickname: "小编".to_string(),
+            first_name: "编".to_string(),
+            last_name: "辑".to_string(),
+            description: "负责稿件".to_string(),
+        };
+        let html = render_admin_profile(&user, true);
+        assert!(html.contains("资料已保存"));
+        assert!(html.contains(r#"name="display_name""#));
+        assert!(html.contains(r#"name="user_email""#));
+        assert!(html.contains(r#"name="current_password""#));
+        assert!(html.contains("编辑"), "应展示角色中文名");
+        assert!(!html.contains(r#"name="role""#), "个人资料页不改角色");
+
+        let quiet = render_admin_profile(&user, false);
+        assert!(!quiet.contains("资料已保存"));
     }
 }
