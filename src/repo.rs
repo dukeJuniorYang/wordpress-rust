@@ -292,6 +292,21 @@ fn chrono_now_string() -> String {
     naive.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
+/// `days` 天前的 UTC 时刻字符串：回收站与垃圾评论清理的截止时间。
+///
+/// 与 `*_gmt` 列比较（库里 `*_gmt` 存 UTC），避免站点时区参与判定。
+pub fn utc_datetime_days_ago(days: i64) -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_secs() as i64)
+        .unwrap_or_default()
+        .saturating_sub(days.max(0) * 86_400);
+    chrono::DateTime::from_timestamp(seconds, 0)
+        .unwrap_or_default()
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
 fn normalize_comment_order(value: &str) -> String {
     match value {
         "asc" | "desc" => value.to_string(),
@@ -631,6 +646,10 @@ pub trait Repo: Send + Sync {
     /// 置顶 / 取消置顶文章；不存在返回 NotFound。
     async fn set_sticky(&self, post_id: i64, sticky: bool) -> RepoResult<()>;
     async fn delete_post_permanently(&self, post_id: i64) -> RepoResult<()>;
+    /// 回收站里超过 `days` 天仍未恢复的文章 ID（按 `post_modified_gmt` 判定，G-17）。
+    async fn list_expired_trash_ids(&self, days: i64) -> RepoResult<Vec<i64>>;
+    /// 删除超过 `days` 天的垃圾评论，返回删除条数（G-17）。
+    async fn delete_expired_spam_comments(&self, days: i64) -> RepoResult<i64>;
     /// 到点自动发布：把 `post_type='post'`、`post_status='future'` 且 `post_date <= now` 的文章
     /// 转成 `publish`，返回本次转换条数。
     ///
@@ -761,6 +780,13 @@ pub trait Repo: Send + Sync {
         &self,
         attachment_id: i64,
         request: &AttachmentUpdateRequest,
+    ) -> RepoResult<()>;
+    /// 回写 `_wp_attachment_metadata`（图片旋转后宽高、文件大小与派生档会变化）。
+    /// 只动元数据与该附件的修改时间，不改标题、归属与 slug。
+    async fn update_attachment_metadata(
+        &self,
+        attachment_id: i64,
+        metadata_json: &str,
     ) -> RepoResult<()>;
     /// 删除附件记录及其 postmeta；不存在返回 NotFound。不级联清理物理文件与文章封面引用。
     async fn delete_attachment(&self, attachment_id: i64) -> RepoResult<()>;
@@ -4027,6 +4053,96 @@ impl Repo for MysqlRepo {
         tx.commit().await?;
         Ok(())
     }
+
+    /// 回写 `_wp_attachment_metadata`（G-18 图片旋转后宽高、文件大小与派生档会变化）。
+    async fn update_attachment_metadata(
+        &self,
+        attachment_id: i64,
+        metadata_json: &str,
+    ) -> RepoResult<()> {
+        if self.attachment_by_id(attachment_id).await?.is_none() {
+            return Err(RepoError::NotFound("未找到附件".to_string()));
+        }
+        let now = chrono_now_string();
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            UPDATE {posts}
+            SET post_modified = ?, post_modified_gmt = ?
+            WHERE ID = ? AND post_type = 'attachment'
+            "#,
+            posts = self.posts,
+        )))
+        .bind(&now)
+        .bind(&now)
+        .bind(attachment_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let existing = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT meta_id FROM {postmeta} WHERE post_id = ? AND meta_key = '_wp_attachment_metadata' LIMIT 1",
+            postmeta = self.postmeta,
+        )))
+        .bind(attachment_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match existing {
+            Some(_) => {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE {postmeta} SET meta_value = ? WHERE post_id = ? AND meta_key = '_wp_attachment_metadata'",
+                    postmeta = self.postmeta,
+                )))
+                .bind(metadata_json)
+                .bind(attachment_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "INSERT INTO {postmeta} (post_id, meta_key, meta_value) VALUES (?, '_wp_attachment_metadata', ?)",
+                    postmeta = self.postmeta,
+                )))
+                .bind(attachment_id)
+                .bind(metadata_json)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn list_expired_trash_ids(&self, days: i64) -> RepoResult<Vec<i64>> {
+        let cutoff = utc_datetime_days_ago(days);
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT CAST(ID AS SIGNED) AS ID FROM {posts} WHERE post_status = 'trash' AND post_modified_gmt < ? \
+             AND post_modified_gmt > '1971-01-01 00:00:00' ORDER BY ID",
+            posts = self.posts,
+        )))
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: i64 = row.try_get("ID")?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    async fn delete_expired_spam_comments(&self, days: i64) -> RepoResult<i64> {
+        let cutoff = utc_datetime_days_ago(days);
+        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {comments} WHERE comment_approved = 'spam' AND comment_date_gmt < ? \
+             AND comment_date_gmt > '1971-01-01 00:00:00'",
+            comments = self.comments,
+        )))
+        .bind(cutoff)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() as i64)
+    }
 }
 
 #[async_trait]
@@ -6788,5 +6904,97 @@ impl Repo for SqliteRepo {
 
         tx.commit().await?;
         Ok(())
+    }
+
+    /// 回写 `_wp_attachment_metadata`（G-18 图片旋转后宽高、文件大小与派生档会变化）。
+    /// 只动元数据与该附件的修改时间，不改标题、归属与 slug。
+    async fn update_attachment_metadata(
+        &self,
+        attachment_id: i64,
+        metadata_json: &str,
+    ) -> RepoResult<()> {
+        if self.attachment_by_id(attachment_id).await?.is_none() {
+            return Err(RepoError::NotFound("未找到附件".to_string()));
+        }
+        let now = chrono_now_string();
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            UPDATE {posts}
+            SET post_modified = ?, post_modified_gmt = ?
+            WHERE ID = ? AND post_type = 'attachment'
+            "#,
+            posts = self.posts,
+        )))
+        .bind(&now)
+        .bind(&now)
+        .bind(attachment_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let existing = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT meta_id FROM {postmeta} WHERE post_id = ? AND meta_key = '_wp_attachment_metadata' LIMIT 1",
+            postmeta = self.postmeta,
+        )))
+        .bind(attachment_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match existing {
+            Some(_) => {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE {postmeta} SET meta_value = ? WHERE post_id = ? AND meta_key = '_wp_attachment_metadata'",
+                    postmeta = self.postmeta,
+                )))
+                .bind(metadata_json)
+                .bind(attachment_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "INSERT INTO {postmeta} (post_id, meta_key, meta_value) VALUES (?, '_wp_attachment_metadata', ?)",
+                    postmeta = self.postmeta,
+                )))
+                .bind(attachment_id)
+                .bind(metadata_json)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn list_expired_trash_ids(&self, days: i64) -> RepoResult<Vec<i64>> {
+        let cutoff = utc_datetime_days_ago(days);
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT CAST(ID AS SIGNED) AS ID FROM {posts} WHERE post_status = 'trash' AND post_modified_gmt < ? \
+             AND post_modified_gmt > '1971-01-01 00:00:00' ORDER BY ID",
+            posts = self.posts,
+        )))
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: i64 = row.try_get("ID")?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    async fn delete_expired_spam_comments(&self, days: i64) -> RepoResult<i64> {
+        let cutoff = utc_datetime_days_ago(days);
+        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {comments} WHERE comment_approved = 'spam' AND comment_date_gmt < ? \
+             AND comment_date_gmt > '1971-01-01 00:00:00'",
+            comments = self.comments,
+        )))
+        .bind(cutoff)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() as i64)
     }
 }

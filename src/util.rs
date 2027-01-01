@@ -404,6 +404,16 @@ impl DateArchive {
         }
     }
 
+    /// 零填充的规范路径（`/2027/01/02`）：301 规范化与 `sitemap.xml` 使用同一形态，
+    /// 避免 `/2027/1` 与 `/2027/01` 被搜索引擎当成两个页面。
+    pub fn canonical_path(&self) -> String {
+        match (self.month, self.day) {
+            (Some(month), Some(day)) => format!("/{}/{:02}/{:02}", self.year, month, day),
+            (Some(month), None) => format!("/{}/{:02}", self.year, month),
+            _ => format!("/{}", self.year),
+        }
+    }
+
     /// 左闭右闭的本地时间区间（`post_date` 存的就是站点本地时间，直接按字符串比较）。
     pub fn bounds(&self) -> (String, String) {
         let month = self.month.unwrap_or(1);

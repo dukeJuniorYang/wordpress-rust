@@ -19,4 +19,5 @@ pub mod request_trace;
 pub mod seed;
 pub mod site_time;
 pub mod state;
+pub mod trash_sweep;
 pub mod util;

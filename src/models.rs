@@ -713,6 +713,12 @@ pub struct PostDetail {
     pub comment_page: i64,
     pub comment_total_pages: i64,
     pub thumbnail: Option<AttachmentSummary>,
+    /// 封面图的 `srcset` 候选串（G-18）；无派生档或元数据缺失时为 `None`，前台只输出单张 `src`。
+    #[serde(default)]
+    pub thumbnail_srcset: Option<String>,
+    /// 与 `thumbnail_srcset` 配套的 `sizes` 提示；两者同生同灭。
+    #[serde(default)]
+    pub thumbnail_sizes: Option<String>,
     pub url: String,
 }
 
