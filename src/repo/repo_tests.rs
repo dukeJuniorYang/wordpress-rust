@@ -2837,3 +2837,89 @@ async fn batch_author_terms_thumbnail_match_single_row_methods() {
     let missing = fallback.get(&999_999).expect("应包含缺失作者回退");
     assert_eq!(missing.display_name, "未命名作者");
 }
+
+#[tokio::test]
+async fn publish_due_future_posts_converts_only_due_posts() {
+    let repo = sqlite_repo().await;
+
+    let make = |slug: &str, status: &str, post_type: &str| PostWriteRequest {
+        title: format!("定时 {slug}"),
+        content: "正文".to_string(),
+        excerpt: String::new(),
+        slug: slug.to_string(),
+        status: status.to_string(),
+        post_type: post_type.to_string(),
+        author_id: Some(1),
+        comment_status: "open".to_string(),
+        terms: Vec::new(),
+        parent_id: None,
+        menu_order: None,
+        thumbnail_id: None,
+    };
+
+    let due_id = repo
+        .upsert_post(&make("due-later", "future", "post"))
+        .await
+        .expect("写入到期文章失败");
+    let later_id = repo
+        .upsert_post(&make("later-on", "future", "post"))
+        .await
+        .expect("写入未到期文章失败");
+    let page_id = repo
+        .upsert_post(&make("due-page", "future", "page"))
+        .await
+        .expect("写入定时页面失败");
+
+    // 写入时 post_date 自动取当前时刻，这里直接改库造「已到期 / 未到期 / 页面」三种样本。
+    let samples = [
+        (due_id, "2020-01-01 00:00:00"),
+        (later_id, "2999-12-31 23:59:59"),
+        (page_id, "2020-01-01 00:00:00"),
+    ];
+    for (id, date) in samples {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {posts} SET post_date = ?, post_date_gmt = ? WHERE ID = ?",
+            posts = repo.posts,
+        )))
+        .bind(date)
+        .bind(date)
+        .bind(id)
+        .execute(&repo.pool)
+        .await
+        .expect("改定时时刻失败");
+    }
+
+    let converted = repo
+        .publish_due_future_posts("2027-01-01 00:00:00")
+        .await
+        .expect("到点发布失败");
+    assert_eq!(converted, 1, "只应转换到期的文章");
+
+    let due = repo
+        .get_post_by_id(due_id)
+        .await
+        .expect("到期文章回读失败")
+        .expect("到期文章应存在");
+    assert_eq!(due.status, "publish", "到点后应转为已发布");
+    assert_eq!(due.date, "2020-01-01 00:00:00", "定时时刻应保留原值");
+
+    let later = repo
+        .get_post_by_id(later_id)
+        .await
+        .expect("未到期文章回读失败")
+        .expect("未到期文章应存在");
+    assert_eq!(later.status, "future", "未到点应保持定时状态");
+
+    let page = repo
+        .get_post_by_id(page_id)
+        .await
+        .expect("定时页面回读失败")
+        .expect("定时页面应存在");
+    assert_eq!(page.status, "future", "页面不参与自动发布");
+
+    let again = repo
+        .publish_due_future_posts("2027-01-01 00:00:00")
+        .await
+        .expect("二次到点发布失败");
+    assert_eq!(again, 0, "同一时刻重复触发不应再转换");
+}

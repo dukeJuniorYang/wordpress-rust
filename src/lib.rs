@@ -12,6 +12,7 @@ pub mod media;
 pub mod migrations;
 pub mod models;
 pub mod password_hash;
+pub mod publish_tick;
 pub mod repo;
 pub mod request_trace;
 pub mod seed;

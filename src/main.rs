@@ -1,7 +1,7 @@
 use wordpress_rust::{
     auth, config, date_fmt,
     error::{RepoError, RepoResult},
-    logging, mail, media, models, repo, request_trace, state, util,
+    logging, mail, media, models, publish_tick, repo, request_trace, state, util,
 };
 
 use auth::AdminAuth;
@@ -238,6 +238,11 @@ async fn main() -> anyhow::Result<()> {
         .route("/wp-content/uploads/{*path}", get(media::serve_upload))
         .merge(auth::admin_public_routes())
         .merge(admin_protected)
+        // 到点发布 tick（WP 请求触发口径）：先于 trace 之外，节流通过时才查库转换。
+        .layer(from_fn_with_state(
+            state.clone(),
+            publish_tick::publish_future_tick,
+        ))
         .with_state(state)
         .layer(from_fn(request_trace::request_context));
 

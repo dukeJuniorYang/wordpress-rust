@@ -98,6 +98,11 @@ fn normalize_post_type(post_type: &str) -> String {
     }
 }
 
+/// 当前时刻字符串，供到点发布 tick 与文章写入共用同一时钟基线。
+pub fn now_datetime_string() -> String {
+    chrono_now_string()
+}
+
 fn chrono_now_string() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -408,6 +413,13 @@ pub trait Repo: Send + Sync {
     /// 置顶 / 取消置顶文章；不存在返回 NotFound。
     async fn set_sticky(&self, post_id: i64, sticky: bool) -> RepoResult<()>;
     async fn delete_post_permanently(&self, post_id: i64) -> RepoResult<()>;
+    /// 到点自动发布：把 `post_type='post'`、`post_status='future'` 且 `post_date <= now` 的文章
+    /// 转成 `publish`，返回本次转换条数。
+    ///
+    /// 口径对齐 WP `publish_future_post` / `wp_publish_post`：只改状态、保留 `post_date` 原定时时刻，
+    /// 不动 `post_modified`（定时发布不是人工编辑）。`now` 取自 [`now_datetime_string`]，与文章写入
+    /// 共用同一时钟基线；页面（`post_type='page'`）不参与自动发布。
+    async fn publish_due_future_posts(&self, now: &str) -> RepoResult<u64>;
     async fn slug_exists(&self, post_type: &str, slug: &str, exclude_id: i64) -> RepoResult<bool>;
 
     /// 挂接/解绑文章特色封面（`_thumbnail_id` postmeta）。
@@ -2431,6 +2443,17 @@ impl Repo for MysqlRepo {
         Ok(())
     }
 
+    async fn publish_due_future_posts(&self, now: &str) -> RepoResult<u64> {
+        // DATETIME 列统一 CAST(... AS CHAR) 后再与字符串比较，避免驱动侧做隐式时区换算。
+        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {posts} SET post_status = 'publish' WHERE post_type = 'post' AND post_status = 'future' AND CAST(post_date AS CHAR) <= ?",
+            posts = self.posts,
+        )))
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
     async fn sticky_post_ids(&self) -> RepoResult<Vec<i64>> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT option_value FROM {options} WHERE option_name = 'sticky_posts'",
@@ -4660,6 +4683,17 @@ impl Repo for SqliteRepo {
         Ok(())
     }
 
+    async fn publish_due_future_posts(&self, now: &str) -> RepoResult<u64> {
+        // post_date 为 TEXT，YYYY-MM-DD HH:MM:SS 字典序即时间序，可直接比较。
+        let result = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {posts} SET post_status = 'publish' WHERE post_type = 'post' AND post_status = 'future' AND post_date <= ?",
+            posts = self.posts,
+        )))
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
     async fn sticky_post_ids(&self) -> RepoResult<Vec<i64>> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT option_value FROM {options} WHERE option_name = 'sticky_posts'",
