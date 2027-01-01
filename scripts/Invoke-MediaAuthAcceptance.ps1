@@ -116,7 +116,7 @@ try {
 }
 
 # 5. 带会话读取媒体列表（基线）
-$list = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/media" -Headers @{ Cookie = $sessionCookie }
+$list = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/media" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 Assert-True ($list.count -ge 0) "带会话读取媒体列表返回 200（count=$($list.count)）"
 $baselineCount = [int]$list.count
 
@@ -125,7 +125,7 @@ $pngPath = Join-Path $env:TEMP "wp-acceptance-upload.png"
 Save-TestPng -Path $pngPath -Width 200 -Height 120 -Red 40 -Green 90 -Blue 160 | Out-Null
 
 # 7. 上传媒体
-$upload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers @{ Cookie = $sessionCookie } -Form @{
+$upload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) -Form @{
     file = Get-Item $pngPath
     title = "回归临时附件"
     alt = "回归测试替代文本"
@@ -137,7 +137,7 @@ Assert-True ($upload.item.mime_type -eq "image/png") "上传返回 MIME 为 imag
 Assert-True ($upload.item.width -eq 200 -and $upload.item.height -eq 120) "返回尺寸 200x120（实际 $($upload.item.width)x$($upload.item.height)）"
 
 # 8. 回读列表确认新附件存在
-$listAfter = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/media" -Headers @{ Cookie = $sessionCookie }
+$listAfter = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/media" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 $newItem = $listAfter.items | Where-Object { $_.id -eq $createdAttachmentId }
 Assert-True ($null -ne $newItem) "上传后列表中可查到新附件"
 Assert-True ($listAfter.count -eq $baselineCount + 1) "列表计数 +1（基线 $baselineCount，当前 $($listAfter.count)）"
@@ -179,7 +179,7 @@ try {
 }
 
 # 10. 清理后列表计数回到基线
-$listClean = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/media" -Headers @{ Cookie = $sessionCookie }
+$listClean = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/media" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 Assert-True ($listClean.count -eq $baselineCount) "清理后列表计数回到基线（$baselineCount）"
 
 Write-Host ""

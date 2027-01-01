@@ -75,7 +75,7 @@ function Post-Json([string]$path, $body) {
     Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl$path" `
         -ContentType "application/json" `
         -Body ($body | ConvertTo-Json -Depth 8) `
-        -Headers @{ Cookie = $sessionCookie }
+        -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 }
 
 # 1. 健康检查
@@ -150,7 +150,7 @@ try {
     $expectedTotal = $baselineAll + $TempPostCount
 
     # 7. 第一页：分页元字段与 SQL 基线一致
-    $page1 = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts" -Headers @{ Cookie = $sessionCookie }
+    $page1 = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($page1.total -eq $expectedTotal) "第一页 total 与预期一致（$($page1.total) / $expectedTotal）"
     Assert-True ($page1.page -eq 1) "第一页 page=1（实际 $($page1.page)）"
     Assert-True ($page1.per_page -eq 10) "第一页 per_page=10（实际 $($page1.per_page)）"
@@ -159,7 +159,7 @@ try {
 
     # 8. 第二页：剩余条目，且与第一页 ID 不重叠
     $page2Url = "$BaseUrl/admin/api/posts?page=2"
-    $page2 = Invoke-RestMethod -UseBasicParsing $page2Url -Headers @{ Cookie = $sessionCookie }
+    $page2 = Invoke-RestMethod -UseBasicParsing $page2Url -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($page2.total -eq $expectedTotal) "第二页 total 与第一页一致（$($page2.total) / $expectedTotal）"
     Assert-True ($page2.page -eq 2) "第二页 page=2（实际 $($page2.page)）"
     $expectedPage2 = $expectedTotal - 10
@@ -169,21 +169,21 @@ try {
     Assert-True ($overlap.Count -eq 0) "两页文章 ID 不重叠（重叠 $($overlap.Count) 条）"
 
     # 9. 状态过滤计数与 SQL 基线一致
-    $draftList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts?status=draft" -Headers @{ Cookie = $sessionCookie }
+    $draftList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts?status=draft" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($draftList.total -eq $baselineDraft) "草稿过滤 total 与 SQL 基线一致（$($draftList.total) / $baselineDraft）"
     $draftBad = @($draftList.posts | Where-Object { $_.status -ne "draft" })
     Assert-True ($draftBad.Count -eq 0) "草稿过滤结果均为 draft 状态"
 
-    $trashList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts?status=trash" -Headers @{ Cookie = $sessionCookie }
+    $trashList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts?status=trash" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($trashList.total -eq $baselineTrash) "回收站过滤 total 与 SQL 基线一致（$($trashList.total) / $baselineTrash）"
 
     # 10. 后台页面渲染：总数与分页导航
-    $htmlPage = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/posts" -Headers @{ Cookie = $sessionCookie }
+    $htmlPage = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/posts" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($htmlPage.StatusCode -eq 200) "后台文章页面 200"
     Assert-True ($htmlPage.Content -match "共 $expectedTotal 条") "后台页面展示总数（共 $expectedTotal 条）"
     Assert-True ($htmlPage.Content -match '/admin/posts\?page=2') "第一页页面含第二页翻页链接"
 
-    $htmlPage2 = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/posts?page=2" -Headers @{ Cookie = $sessionCookie }
+    $htmlPage2 = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/posts?page=2" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($htmlPage2.StatusCode -eq 200) "后台文章第二页 200"
     Assert-True ($htmlPage2.Content -match '/admin/posts\?page=1') "第二页页面含上一页链接"
 } finally {

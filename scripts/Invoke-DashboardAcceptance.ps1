@@ -105,7 +105,7 @@ try {
     }
 
     # 5. 打开仪表盘
-    $dashboard = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin" -Headers @{ Cookie = $sessionCookie }
+    $dashboard = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($dashboard.StatusCode -eq 200) "GET /admin 返回 200 仪表盘页面"
     $html = $dashboard.Content
 

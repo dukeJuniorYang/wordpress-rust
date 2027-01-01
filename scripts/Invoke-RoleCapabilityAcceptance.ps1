@@ -86,7 +86,7 @@ function Invoke-Login([string]$login, [string]$password) {
 # 已登录能力不足：API 403 JSON，页面 403 提示页（不跳登录）。
 function Assert-Denied([string]$path, [string]$cookie) {
     try {
-        Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl$path" -Headers @{ Cookie = $cookie } `
+        Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl$path" -Headers (Get-AdminHeaders $BaseUrl $cookie) `
             -MaximumRedirection 0 -ErrorAction Stop | Out-Null
         Assert-True $false "越权访问 $path 应被拦截，实际 200"
     } catch {
@@ -102,7 +102,7 @@ function Assert-Denied([string]$path, [string]$cookie) {
 function Assert-Allowed([string]$path, [string]$cookie) {
     try {
         $resp = Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl$path" `
-            -Headers @{ Cookie = $cookie } -MaximumRedirection 0 -ErrorAction Stop
+            -Headers (Get-AdminHeaders $BaseUrl $cookie) -MaximumRedirection 0 -ErrorAction Stop
         Assert-True ($resp.StatusCode -eq 200) "允许访问 $path 返回 200（实际 $($resp.StatusCode)）"
     } catch {
         $code = [int]$_.Exception.Response.StatusCode
@@ -145,7 +145,7 @@ try {
 
     if ($fixtureCookie) {
         # 后台首页（仪表盘）对登录后台用户开放，返回 200；仅校验未被能力中间件拦截。
-        $homeResp = Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/admin" -Headers @{ Cookie = $fixtureCookie } -ErrorAction Stop
+        $homeResp = Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/admin" -Headers (Get-AdminHeaders $BaseUrl $fixtureCookie) -ErrorAction Stop
         Assert-True ($homeResp.StatusCode -eq 200) "后台仪表盘 /admin 返回 200（实际 $($homeResp.StatusCode)）"
         Assert-True ($homeResp.Content -match "后台仪表盘") "仪表盘页面已渲染（含标题「后台仪表盘」）"
 

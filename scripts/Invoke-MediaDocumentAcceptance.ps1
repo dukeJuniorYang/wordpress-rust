@@ -109,7 +109,7 @@ try {
     }
 
     # 4. 上传受控 TXT 文档
-    $upload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers @{ Cookie = $sessionCookie } -Form @{
+    $upload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) -Form @{
         title = "文档回归占位说明"
         alt   = ""
         file  = Get-Item $docPath
@@ -144,7 +144,7 @@ try {
 
     # 7. 不受控扩展名应被拒绝（400）
     try {
-        Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers @{ Cookie = $sessionCookie } -Form @{
+        Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) -Form @{
             title = "不受控类型"
             file  = Get-Item $exePath
         } | Out-Null

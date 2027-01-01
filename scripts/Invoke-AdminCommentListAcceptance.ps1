@@ -125,7 +125,7 @@ try {
     }
 
     # 6. 全部列表：分页字段与计数一致，items 带文章标题
-    $all = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments" -Headers @{ Cookie = $sessionCookie }
+    $all = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($all.total -eq $baselineAll) "全部列表 total 与 SQL 基线一致（$($all.total) / $baselineAll）"
     Assert-True ($all.count -eq $baselineAll) "全部列表 count 与 total 一致（$($all.count)）"
     Assert-True ($all.page -eq 1) "全部列表 page=1（实际 $($all.page)）"
@@ -135,24 +135,24 @@ try {
     Assert-True ($missingTitle.Count -eq 0) "全部列表每条均带出所属文章标题"
 
     # 7. 已审过滤
-    $approved = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=approved" -Headers @{ Cookie = $sessionCookie }
+    $approved = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=approved" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($approved.total -eq $baselineApproved) "已审过滤 total 与 SQL 基线一致（$($approved.total) / $baselineApproved）"
     $approvedBad = @($approved.items | Where-Object { $_.approved -ne "1" })
     Assert-True ($approvedBad.Count -eq 0) "已审过滤结果均为已审状态"
 
     # 8. 待审过滤
-    $pending = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=pending" -Headers @{ Cookie = $sessionCookie }
+    $pending = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=pending" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($pending.total -eq $baselinePending) "待审过滤 total 与 SQL 基线一致（$($pending.total) / $baselinePending）"
     $pendingBad = @($pending.items | Where-Object { $_.approved -ne "0" })
     Assert-True ($pendingBad.Count -eq 0) "待审过滤结果均为待审状态"
 
     # 9. 后台页面渲染
-    $page = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/comments" -Headers @{ Cookie = $sessionCookie }
+    $page = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/comments" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($page.StatusCode -eq 200) "后台评论页面 200"
     Assert-True ($page.Content -match 'name="status"') "后台评论页面含状态筛选下拉"
 
     if ($baselinePending -gt 0) {
-        $pendingPage = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/comments?status=pending" -Headers @{ Cookie = $sessionCookie }
+        $pendingPage = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/comments?status=pending" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
         Assert-True ($pendingPage.StatusCode -eq 200) "待审过滤页面 200"
         if (-not [string]::IsNullOrEmpty($approvedAuthor)) {
             Assert-True (-not ($pendingPage.Content -match [regex]::Escape($approvedAuthor))) "待审页面不混入已审评论作者（$approvedAuthor）"

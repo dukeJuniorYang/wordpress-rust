@@ -77,7 +77,7 @@ function Get-ResponseHeader($response, [string]$name) {
 function Get-MediaList([string]$query) {
     $url = "$BaseUrl/admin/api/media"
     if ($query) { $url = "$url`?q=" + [uri]::EscapeDataString($query) }
-    Invoke-RestMethod -UseBasicParsing $url -Headers @{ Cookie = $sessionCookie }
+    Invoke-RestMethod -UseBasicParsing $url -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 }
 
 function New-TestPng([string]$name) {
@@ -126,7 +126,7 @@ try {
 
     # 5. 上传 target 附件（标题含 `_` 与 `%` 字面量）
     $targetPng = New-TestPng "wp-like-escape-target.png"
-    $targetUpload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers @{ Cookie = $sessionCookie } -Form @{
+    $targetUpload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) -Form @{
         title = "转义回归 alpha_beta 50% 文档"
         alt   = "转义回归目标附件"
         file  = Get-Item $targetPng
@@ -139,7 +139,7 @@ try {
 
     # 6. 上传 decoy 附件（通配陷阱标题）
     $decoyPng = New-TestPng "wp-like-escape-decoy.png"
-    $decoyUpload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers @{ Cookie = $sessionCookie } -Form @{
+    $decoyUpload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) -Form @{
         title = "转义回归 alphaxbeta 50 无关对照"
         alt   = "转义回归诱饵附件"
         file  = Get-Item $decoyPng
@@ -166,7 +166,7 @@ try {
 
     # 9. 清理：删除两张临时附件
     foreach ($id in $createdAttachmentIds) {
-        Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/$id/delete" -Headers @{ Cookie = $sessionCookie } | Out-Null
+        Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/$id/delete" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) | Out-Null
     }
 } finally {
     # 10. 清理物理文件与缩略图，回退 user_pass。

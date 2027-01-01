@@ -105,7 +105,7 @@ try {
     Save-TestPng -Path $pngPath -Width 1600 -Height 1000 -Red 60 -Green 80 -Blue 120 | Out-Null
 
     # 5. 上传大图
-    $upload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers @{ Cookie = $sessionCookie } -Form @{
+    $upload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) -Form @{
         title = "多尺寸回归大图"
         alt   = "多尺寸替代文本"
         file  = Get-Item $pngPath

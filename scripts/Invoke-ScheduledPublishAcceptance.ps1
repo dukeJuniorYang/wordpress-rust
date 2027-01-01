@@ -86,7 +86,7 @@ function Post-Json([string]$path, $body) {
     Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl$path" `
         -ContentType "application/json" `
         -Body ($body | ConvertTo-Json -Depth 8) `
-        -Headers @{ Cookie = $sessionCookie }
+        -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 }
 
 # 站点本地时间字符串（UTC + 偏移）与对应的 UTC 入库字符串。
@@ -190,7 +190,7 @@ try {
     Assert-True ($bareCode -eq 400) "定时状态缺发布日期返回 400（实际 $bareCode）"
 
     # 8. 编辑页：定时选项 + 本地时间回显
-    $edit = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/posts/$futureId/edit" -Headers @{ Cookie = $sessionCookie }
+    $edit = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/posts/$futureId/edit" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($edit.StatusCode -eq 200) "编辑页返回 200"
     Assert-True ($edit.Content.Contains('<option value="future" selected>')) "编辑页状态选中「定时」"
     Assert-True ($edit.Content.Contains('value="' + $futureLocalInput + '"')) "编辑页按站点本地时间回显定时时刻（$futureLocalInput）"

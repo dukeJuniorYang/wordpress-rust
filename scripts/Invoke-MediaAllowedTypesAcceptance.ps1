@@ -106,7 +106,7 @@ function Save-Settings($patch) {
     Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/settings" `
         -ContentType "application/json" `
         -Body ($patch | ConvertTo-Json -Depth 8) `
-        -Headers @{ Cookie = $sessionCookie } | Out-Null
+        -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) | Out-Null
 }
 
 # 1. 健康检查
@@ -142,18 +142,18 @@ try {
     }
 
     # 4. 读取设置基线
-    $settingsBaseline = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers @{ Cookie = $sessionCookie }
+    $settingsBaseline = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($null -ne $settingsBaseline.title) "读取站点设置基线成功"
     Write-Host "基线允许类型：$($settingsBaseline.allowed_upload_mimes)"
 
     # 5. 收窄清单为仅图片
     Save-Settings (New-SettingsPatch $settingsBaseline "png,jpg,jpeg,gif,webp")
-    $afterNarrow = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers @{ Cookie = $sessionCookie }
+    $afterNarrow = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($afterNarrow.allowed_upload_mimes -eq "png,jpg,jpeg,gif,webp") "清单收窄为仅图片（实际 $($afterNarrow.allowed_upload_mimes)）"
 
     # 6. 收窄后上传 txt 文档应 400
     try {
-        Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers @{ Cookie = $sessionCookie } -Form @{
+        Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) -Form @{
             title = "收窄后文档"
             file  = Get-Item $txtPath
         } | Out-Null
@@ -166,7 +166,7 @@ try {
     # 7. 收窄清单内上传 PNG 图片仍成功
     Save-TestPng -Path $pngPath -Width 200 -Height 120 -Red 70 -Green 90 -Blue 130 | Out-Null
 
-    $imageUpload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers @{ Cookie = $sessionCookie } -Form @{
+    $imageUpload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) -Form @{
         title = "收窄后图片"
         file  = Get-Item $pngPath
     }
@@ -179,7 +179,7 @@ try {
 
     # 8. 恢复基线清单后上传 txt 成功
     Save-Settings (New-SettingsPatch $settingsBaseline $settingsBaseline.allowed_upload_mimes)
-    $docUpload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers @{ Cookie = $sessionCookie } -Form @{
+    $docUpload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) -Form @{
         title = "恢复后文档"
         file  = Get-Item $txtPath
     }
@@ -217,7 +217,7 @@ foreach ($id in $createdAttachmentIds) {
     $residual = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}posts WHERE post_type='attachment' AND ID=$id;"
     Assert-True ($residual -eq 0) "临时附件 $id 无残留"
 }
-$settingsRestored = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers @{ Cookie = $sessionCookie }
+$settingsRestored = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 Assert-True ($settingsRestored.allowed_upload_mimes -eq $settingsBaseline.allowed_upload_mimes) "允许类型清单回退基线（$($settingsRestored.allowed_upload_mimes)）"
 
 Write-Host ""

@@ -122,7 +122,7 @@ try {
     # 5. 编辑页封面选择器渲染
     if ($editPostId -gt 0) {
         $editPage = Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 "$BaseUrl/admin/posts/$editPostId/edit" `
-            -Headers @{ Cookie = $sessionCookie }
+            -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
         $editHtml = $editPage.Content
         Assert-True ($editPage.StatusCode -eq 200) "编辑页 /admin/posts/$editPostId/edit 返回 200"
         Assert-True ($editHtml -match 'id="thumbnail-id"') "编辑页含 thumbnail_id 隐藏域"
@@ -144,7 +144,7 @@ try {
 
     # 5b. 封面候选搜索：匹配关键词命中并回填，不匹配关键词清空网格并回填
     $searchHitUrl = "$BaseUrl/admin/posts/$editPostId/edit?q=" + [uri]::EscapeDataString("封面")
-    $searchHitPage = Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 $searchHitUrl -Headers @{ Cookie = $sessionCookie }
+    $searchHitPage = Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 $searchHitUrl -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     $searchHitHtml = $searchHitPage.Content
     Assert-True ($searchHitPage.StatusCode -eq 200) "带关键词访问编辑页返回 200"
     Assert-True ($searchHitHtml -match 'name="q"') "编辑页含封面搜索框"
@@ -153,7 +153,7 @@ try {
     Assert-True ($hitCount -ge 1) "匹配关键词时候选网格保留命中附件（实际 $hitCount）"
 
     $missUrl = "$BaseUrl/admin/posts/$editPostId/edit?q=" + [uri]::EscapeDataString("__no_such_keyword__")
-    $missPage = Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 $missUrl -Headers @{ Cookie = $sessionCookie }
+    $missPage = Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 $missUrl -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     $missHtml = $missPage.Content
     $missCount = ([regex]::Matches($missHtml, 'class="cover-candidate( active)?"')).Count
     Assert-True ($missCount -eq 0) "不匹配关键词时候选网格为空（实际 $missCount）"
@@ -161,7 +161,7 @@ try {
 
     # 6. 新建页：候选网格 + 暂无封面占位
     $newPage = Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 "$BaseUrl/admin/posts/new" `
-        -Headers @{ Cookie = $sessionCookie }
+        -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     $newHtml = $newPage.Content
     Assert-True ($newPage.StatusCode -eq 200) "新建页 /admin/posts/new 返回 200"
     Assert-True ($newHtml -match 'id="cover-candidates"') "新建页含候选附件网格"

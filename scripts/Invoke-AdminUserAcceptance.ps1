@@ -97,7 +97,7 @@ function Submit-Form([string]$path, [hashtable]$fields, [string]$cookie) {
     try {
         $resp = Invoke-WebRequest -UseBasicParsing -Method Post "$BaseUrl$path" `
             -ContentType "application/x-www-form-urlencoded" -Body $body `
-            -Headers @{ Cookie = $cookie } -MaximumRedirection 0 -ErrorAction Stop
+            -Headers (Get-AdminHeaders $BaseUrl $cookie) -MaximumRedirection 0 -ErrorAction Stop
         return @{ Status = [int]$resp.StatusCode; Location = $null }
     } catch {
         $code = [int]$_.Exception.Response.StatusCode
@@ -136,14 +136,14 @@ try {
     if (-not $adminCookie) { throw "未取得管理员会话，中止后续用例" }
 
     # 4. 列表页 / 列表 API / 新建表单可达。
-    $listPage = Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/admin/users" -Headers @{ Cookie = $adminCookie } -ErrorAction Stop
+    $listPage = Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/admin/users" -Headers (Get-AdminHeaders $BaseUrl $adminCookie) -ErrorAction Stop
     Assert-True ($listPage.StatusCode -eq 200) "用户列表页 /admin/users 返回 200（实际 $($listPage.StatusCode)）"
     Assert-True ($listPage.Content -match "用户后台") "用户列表页已渲染（含标题「用户后台」）"
 
-    $listApi = Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/admin/api/users" -Headers @{ Cookie = $adminCookie } -ErrorAction Stop
+    $listApi = Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/admin/api/users" -Headers (Get-AdminHeaders $BaseUrl $adminCookie) -ErrorAction Stop
     Assert-True ($listApi.StatusCode -eq 200) "用户列表 API /admin/api/users 返回 200（实际 $($listApi.StatusCode)）"
 
-    $newPage = Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/admin/users/new" -Headers @{ Cookie = $adminCookie } -ErrorAction Stop
+    $newPage = Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/admin/users/new" -Headers (Get-AdminHeaders $BaseUrl $adminCookie) -ErrorAction Stop
     Assert-True ($newPage.StatusCode -eq 200) "新建用户表单页返回 200（实际 $($newPage.StatusCode)）"
     Assert-True ($newPage.Content -match "name=`"user_login`"") "新建表单含登录名字段"
 
@@ -205,7 +205,7 @@ try {
     Assert-True ($dbLast -eq "姓二") "姓落库（实际 $dbLast）"
     Assert-True ($dbDesc -eq "回归简介") "简介落库（实际 $dbDesc）"
 
-    $editPage = Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/admin/users/$fixtureUserId/edit" -Headers @{ Cookie = $adminCookie } -ErrorAction Stop
+    $editPage = Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/admin/users/$fixtureUserId/edit" -Headers (Get-AdminHeaders $BaseUrl $adminCookie) -ErrorAction Stop
     Assert-True ($editPage.StatusCode -eq 200) "编辑用户表单页返回 200（实际 $($editPage.StatusCode)）"
     Assert-True ($editPage.Content -match 'name="nickname" value="回归昵称"') "编辑页回显昵称"
     Assert-True ($editPage.Content -match 'name="first_name" value="名一"') "编辑页回显名"

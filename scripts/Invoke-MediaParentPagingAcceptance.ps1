@@ -101,7 +101,7 @@ try {
     }
 
     # 5. 基线列表分页字段
-    $baselineList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/media" -Headers @{ Cookie = $sessionCookie }
+    $baselineList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/media" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     $baselineTotal = [int64]$baselineList.total
     Assert-True ($baselineList.page -eq 1) "基线列表 page=1（实际 $($baselineList.page)）"
     Assert-True ($baselineList.per_page -eq 10) "基线列表 per_page=10（实际 $($baselineList.per_page)）"
@@ -112,7 +112,7 @@ try {
     Save-TestPng -Path $pngPath -Width 200 -Height 120 -Red 80 -Green 120 -Blue 70 | Out-Null
 
     # 7. 上传归属到基线文章的附件
-    $upload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers @{ Cookie = $sessionCookie } -Form @{
+    $upload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) -Form @{
         title     = "归属分页回归附件"
         alt       = "归属回归替代文本"
         parent_id = "$parentPostId"
@@ -126,19 +126,19 @@ try {
 
     # 8. 列表筛选回读归属一致，总数 +1
     $filterUrl = "$BaseUrl/admin/api/media?q=" + [uri]::EscapeDataString("归属分页回归附件")
-    $afterList = Invoke-RestMethod -UseBasicParsing $filterUrl -Headers @{ Cookie = $sessionCookie }
+    $afterList = Invoke-RestMethod -UseBasicParsing $filterUrl -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     $parentHit = $afterList.items | Where-Object { $_.id -eq $createdAttachmentId }
     Assert-True ($null -ne $parentHit) "筛选列表可查到归属附件"
     if ($parentHit) {
         Assert-True ($parentHit.parent_id -eq $parentPostId) "列表中归属文章 ID 一致"
     }
-    $allAfter = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/media" -Headers @{ Cookie = $sessionCookie }
+    $allAfter = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/media" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($allAfter.total -eq $baselineTotal + 1) "上传后总数 = 基线 +1（基线 $baselineTotal，当前 $($allAfter.total)）"
 
     # 9. 挂到不存在文章应返回 400，不落库
     $badOk = $false
     try {
-        Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers @{ Cookie = $sessionCookie } -Form @{
+        Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) -Form @{
             title     = "非法归属附件"
             parent_id = "999999"
             file      = Get-Item $pngPath
