@@ -1,7 +1,8 @@
 use wordpress_rust::{
     auth, config, date_fmt,
     error::{RepoError, RepoResult},
-    logging, mail, media, models, publish_tick, repo, request_trace, site_time, state, util,
+    logging, mail, media, models, publish_tick, ratelimit, repo, request_trace, site_time, state,
+    util,
 };
 
 use auth::AdminAuth;
@@ -60,12 +61,19 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Arc::new(NullMailer)
     };
+    // 前台表单限流（Q20 方案①）：评论按 WP comment_flood_interval，注册与找回按 IP 配额。
+    let limiter = Arc::new(ratelimit::RateLimiter::new(
+        ratelimit::Quota::new(config.comment_flood_interval_secs, 1),
+        config.register_rate_limit,
+        config.forgot_rate_limit,
+    ));
     let state = AppState {
         repo,
         auth: auth.clone(),
         upload_dir: config.upload_dir.clone(),
         trusted_proxies: config.trusted_proxies.clone(),
         mailer,
+        limiter,
     };
 
     // 前台与登录/退出无需鉴权；后台按路由组能力分组放行（见 T-08-3 / Q8）。
@@ -250,6 +258,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/reset-password", post(api_reset_submit))
         .route("/wp-content/uploads/{*path}", get(media::serve_upload))
         .route("/robots.txt", get(robots_txt))
+        .route("/feed", get(article_feed))
+        .route("/feed/", get(article_feed))
         .merge(auth::admin_public_routes())
         .merge(admin_protected)
         // 显式 404 兜底：否则没匹配到任何路由的请求会落进后台路由组带出来的兜底，
@@ -286,6 +296,181 @@ async fn health() -> impl IntoResponse {
 /// 不再落进后台路由组带来的登录跳转。
 async fn fallback_not_found() -> Response {
     not_found_html("未找到页面")
+}
+
+/// 解析客户端 IP：直连地址 +（可信代理清单命中时的）`X-Forwarded-For`。
+fn client_ip_of(
+    addr: &std::net::SocketAddr,
+    headers: &HeaderMap,
+    trusted_proxies: &[String],
+) -> String {
+    let xff = headers.get("X-Forwarded-For").and_then(|v| v.to_str().ok());
+    util::resolve_client_ip(&addr.ip().to_string(), xff, trusted_proxies)
+}
+
+/// 429 JSON 响应（接口类），带 `Retry-After` 头。
+fn too_many_requests_json(retry_after_secs: u64, message: &str) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(
+            header::RETRY_AFTER,
+            HeaderValue::from_str(&retry_after_secs.to_string())
+                .unwrap_or(HeaderValue::from_static("60")),
+        )],
+        Json(serde_json::json!({
+            "error": "rate_limited",
+            "message": message,
+            "retry_after": retry_after_secs,
+        })),
+    )
+        .into_response()
+}
+
+/// 429 HTML 响应（表单页），带 `Retry-After` 头。
+fn too_many_requests_html(retry_after_secs: u64, message: &str) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(
+            header::RETRY_AFTER,
+            HeaderValue::from_str(&retry_after_secs.to_string())
+                .unwrap_or(HeaderValue::from_static("60")),
+        )],
+        Html(format!(
+            "<p>{}</p><p><a href=\"/\">返回首页</a></p>",
+            html_escape(message)
+        )),
+    )
+        .into_response()
+}
+
+/// RSS 源最多输出的条目数，对齐 WP 缺省 `posts_per_rss`。
+const FEED_MAX_ITEMS: usize = 10;
+
+/// 文章 RSS 2.0 源（G-15 最小实现）：复用列表装配，保证条目链接与固定链接结构一致。
+async fn article_feed(State(state): State<AppState>) -> Response {
+    let query = ListQuery {
+        page: Some(1),
+        search: None,
+    };
+    let payload = match build_list(&state, query).await {
+        Ok(payload) => payload,
+        Err(err) => return repo_error_response(err),
+    };
+    let options = match state.repo.site_options().await {
+        Ok(options) => options,
+        Err(err) => return repo_error_response(err),
+    };
+    let body = render_article_feed(&options, &payload, FEED_MAX_ITEMS);
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/rss+xml; charset=utf-8"),
+        )],
+        body,
+    )
+        .into_response()
+}
+
+/// 站点根地址：优先 `site_url`，回落 `home`，去掉尾部斜杠。
+fn feed_home(options: &SiteOptions) -> &str {
+    let site = options.site_url.trim().trim_end_matches('/');
+    if site.is_empty() {
+        options.home.trim().trim_end_matches('/')
+    } else {
+        site
+    }
+}
+
+/// 组装 RSS 2.0 文档。纯函数便于单测：条目取列表 payload 的 `posts`，标题与链接原样透传。
+fn render_article_feed(
+    options: &SiteOptions,
+    payload: &serde_json::Value,
+    max_items: usize,
+) -> String {
+    let home = feed_home(options);
+    let mut items = String::new();
+    let mut last_build = String::new();
+    if let Some(posts) = payload.get("posts").and_then(|value| value.as_array()) {
+        for post in posts.iter().take(max_items) {
+            let title = post
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let link = post.get("url").and_then(|v| v.as_str()).unwrap_or(home);
+            let date_gmt = post
+                .get("date_gmt")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let excerpt = post
+                .get("excerpt")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if last_build.is_empty() {
+                last_build = rfc822_date(date_gmt);
+            }
+            items.push_str(&format!(
+                "<item><title>{}</title><link>{link}</link><guid isPermaLink=\"true\">{link}</guid><pubDate>{}</pubDate><description>{}</description></item>",
+                html_escape(title),
+                html_escape(&rfc822_date(date_gmt)),
+                html_escape(excerpt),
+                link = html_escape(link),
+            ));
+        }
+    }
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><rss version=\"2.0\"><channel><title>{}</title><link>{}</link><description>{}</description><language>zh-CN</language><lastBuildDate>{last_build}</lastBuildDate>{items}</channel></rss>",
+        html_escape(&options.title),
+        html_escape(home),
+        html_escape(&options.tagline),
+    )
+}
+
+/// 把库内 UTC 时间戳（`YYYY-MM-DD HH:MM:SS`）转 RSS 要求的 RFC 822 形态。
+/// 解析失败时原样返回，避免单条脏数据让整份 feed 失效。
+fn rfc822_date(stamp: &str) -> String {
+    let stamp = stamp.trim();
+    let Some((date, time)) = stamp.split_once(' ') else {
+        return stamp.to_string();
+    };
+    let mut parts = date.split('-');
+    let (Some(year), Some(month), Some(day)) = (parts.next(), parts.next(), parts.next()) else {
+        return stamp.to_string();
+    };
+    let (Ok(year), Ok(month), Ok(day)) = (
+        year.parse::<i32>(),
+        month.parse::<u32>(),
+        day.parse::<u32>(),
+    ) else {
+        return stamp.to_string();
+    };
+    let Some(weekday) = weekday_name(year, month, day) else {
+        return stamp.to_string();
+    };
+    let Some(month_name) = MONTH_NAMES.get(month as usize - 1) else {
+        return stamp.to_string();
+    };
+    format!("{weekday}, {day:02} {month_name} {year} {time} +0000")
+}
+
+const MONTH_NAMES: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// 公历星期（Sakamoto 算法，0 = 周日），越界月份返回 `None`。
+fn weekday_name(year: i32, month: u32, day: u32) -> Option<&'static str> {
+    const NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const OFFSETS: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let adjusted = if month < 3 { year - 1 } else { year };
+    let index = (adjusted + adjusted / 4 - adjusted / 100
+        + adjusted / 400
+        + OFFSETS[month as usize - 1]
+        + day as i32)
+        % 7;
+    NAMES.get((index + 7) as usize % 7).copied()
 }
 
 /// `/robots.txt`：对齐 WP `do_robots()` 的两种形态——站点允许收录时只挡后台，
@@ -1299,8 +1484,19 @@ async fn public_register_page() -> Response {
 /// 公开注册提交：最小字段集，角色固定 subscriber，不自动登录、不发激活邮件。
 async fn api_public_register(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
+    // G-08（Q20 方案①）：同一 IP 在配额窗口内限制注册次数，超限 429 并给出 Retry-After。
+    let client_ip = client_ip_of(&addr, &headers, &state.trusted_proxies);
+    if let Some(retry) = state
+        .limiter
+        .check(ratelimit::BUCKET_REGISTER, &client_ip)
+        .retry_after_secs()
+    {
+        return too_many_requests_json(retry, "注册请求过于频繁，请稍后再试");
+    }
     let login = form
         .get("user_login")
         .map(|v| v.trim().to_string())
@@ -1421,8 +1617,19 @@ async fn public_forgot_page() -> Response {
 /// 账号不存在时返回与命中时一致的提示，避免按响应枚举账号。
 async fn api_forgot_request(
     State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
+    // G-08（Q20 方案①）：找回密码会触发外发邮件，按 IP 限制请求频次防邮件轰炸。
+    let client_ip = client_ip_of(&addr, &headers, &state.trusted_proxies);
+    if let Some(retry) = state
+        .limiter
+        .check(ratelimit::BUCKET_FORGOT, &client_ip)
+        .retry_after_secs()
+    {
+        return too_many_requests_html(retry, "找回密码请求过于频繁，请稍后再试");
+    }
     let login_or_email = form
         .get("login_or_email")
         .map(|v| v.trim().to_string())
@@ -1996,6 +2203,14 @@ async fn comment_submit(
         .filter(|v| !v.is_empty());
     let xff = headers.get("X-Forwarded-For").and_then(|v| v.to_str().ok());
     let client_ip = util::resolve_client_ip(&addr.ip().to_string(), xff, &state.trusted_proxies);
+    // G-08（Q20 方案①）：同一 IP 在 comment_flood_interval 窗口内只允许一条评论。
+    if let Some(retry) = state
+        .limiter
+        .check(ratelimit::BUCKET_COMMENT, &client_ip)
+        .retry_after_secs()
+    {
+        return too_many_requests_html(retry, &format!("评论提交过于频繁，请 {retry} 秒后再试。"));
+    }
     let request = CommentWriteRequest {
         post_id: post.id,
         author,
@@ -2611,6 +2826,7 @@ async fn page_page(
     State(state): State<AppState>,
     Path(slug): Path<String>,
     Query(query): Query<ListQuery>,
+    headers: HeaderMap,
 ) -> Response {
     match build_page(&state, &slug).await {
         Ok(Some(page)) => {
@@ -2623,7 +2839,35 @@ async fn page_page(
             }
             Html(render_page(&page)).into_response()
         }
-        Ok(None) => not_found_html("未找到页面"),
+        Ok(None) => {
+            // 单段路径先按页面解析，未命中再回落文章（对齐 WP `is_single`）；
+            // 回落仅在固定链接结构本身就接受单段 slug 时生效，保持「结构优先」口径。
+            let options = match state.repo.site_options().await {
+                Ok(options) => options,
+                Err(err) => return repo_error_response(err),
+            };
+            if util::permalink_slug_from_segments(&options.permalink_structure, &[slug.as_str()])
+                .is_none()
+            {
+                return not_found_html("未找到页面");
+            }
+            let viewer = state.auth.session_user(&headers);
+            match build_detail_visible(&state, &slug, 1, viewer.as_ref()).await {
+                Ok((options, Some(detail))) => {
+                    let offset_minutes = site_offset_minutes(&state).await;
+                    Html(render_detail(
+                        &options,
+                        &detail,
+                        false,
+                        None,
+                        offset_minutes,
+                    ))
+                    .into_response()
+                }
+                Ok((_, None)) => not_found_html("未找到页面"),
+                Err(err) => repo_error_response(err),
+            }
+        }
         Err(err) => repo_error_response(err),
     }
 }
@@ -5534,5 +5778,66 @@ mod tests {
         let html_selected = render_settings_page(&selected, &pages);
         assert!(html_selected.contains(r#"<option value="2" selected>关于本站（ID 2）</option>"#));
         assert!(!html_selected.contains(r#"<option value="1" selected>"#));
+    }
+    #[test]
+    fn rfc822_date_formats_known_stamps() {
+        assert_eq!(
+            rfc822_date("2027-01-02 10:00:00"),
+            "Sat, 02 Jan 2027 10:00:00 +0000"
+        );
+        assert_eq!(
+            rfc822_date("2026-12-31 23:59:59"),
+            "Thu, 31 Dec 2026 23:59:59 +0000"
+        );
+        // 解析失败时原样返回，不 panic。
+        assert_eq!(rfc822_date("bad"), "bad");
+        assert_eq!(rfc822_date(""), "");
+    }
+
+    #[test]
+    fn render_article_feed_emits_rss_with_items() {
+        let options = SiteOptions {
+            title: "示例站点".to_string(),
+            tagline: "一句话描述".to_string(),
+            home: "http://127.0.0.1:8080/".to_string(),
+            site_url: "http://127.0.0.1:8080".to_string(),
+            ..Default::default()
+        };
+        let payload = serde_json::json!({
+            "posts": [
+                {
+                    "title": "含 <标签> 的标题",
+                    "url": "http://127.0.0.1:8080/hello",
+                    "date_gmt": "2027-01-02 10:00:00",
+                    "excerpt": "摘要 & 说明"
+                }
+            ]
+        });
+        let xml = render_article_feed(&options, &payload, 10);
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+        assert!(xml.contains("<rss version=\"2.0\">"));
+        assert!(xml.contains("<title>示例站点</title>"));
+        assert!(xml.contains("<link>http://127.0.0.1:8080</link>"));
+        assert!(xml.contains("含 &lt;标签&gt; 的标题"));
+        assert!(xml.contains("<pubDate>Sat, 02 Jan 2027 10:00:00 +0000</pubDate>"));
+        assert!(xml.contains("摘要 &amp; 说明"));
+    }
+
+    #[test]
+    fn render_article_feed_caps_item_count() {
+        let options = SiteOptions::default();
+        let posts: Vec<serde_json::Value> = (0..5)
+            .map(|index| {
+                serde_json::json!({
+                    "title": format!("文章 {index}"),
+                    "url": format!("/p{index}"),
+                    "date_gmt": "2027-01-02 10:00:00",
+                    "excerpt": ""
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({ "posts": posts });
+        let xml = render_article_feed(&options, &payload, 2);
+        assert_eq!(xml.matches("<item>").count(), 2);
     }
 }

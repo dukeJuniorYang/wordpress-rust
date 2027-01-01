@@ -1,6 +1,15 @@
 use std::env;
 use std::path::PathBuf;
 
+use crate::ratelimit::Quota;
+
+/// 评论提交的缺省间隔（秒）：同一 IP 在该窗口内只允许一条，对齐 WP `comment_flood_interval`。
+const DEFAULT_COMMENT_FLOOD_INTERVAL_SECS: u64 = 15;
+/// 公开注册的缺省配额：同一 IP 10 分钟 5 次。
+const DEFAULT_REGISTER_RATE_LIMIT: Quota = Quota::new(600, 5);
+/// 找回密码请求的缺省配额：同一 IP 10 分钟 3 次。
+const DEFAULT_FORGOT_RATE_LIMIT: Quota = Quota::new(600, 3);
+
 /// 数据库后端类型。SQLite 样例库与 MySQL/MariaDB 双侧适配器均已接通，由配置识别后端。
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -51,6 +60,12 @@ pub struct AppConfig {
     pub db_pool_acquire_timeout_secs: u64,
     /// 可信反向代理 IP 清单（逗号分隔，精确匹配）；为空表示不信任任何代理，IP 恒取直连地址。
     pub trusted_proxies: Vec<String>,
+    /// 评论提交限流配额（同一 IP 的窗口与次数），`COMMENT_FLOOD_INTERVAL_SECS` 可覆盖窗口。
+    pub comment_flood_interval_secs: u64,
+    /// 公开注册限流配额，`REGISTER_RATE_LIMIT="次数/窗口秒"` 可覆盖。
+    pub register_rate_limit: Quota,
+    /// 找回密码请求限流配额，`FORGOT_RATE_LIMIT="次数/窗口秒"` 可覆盖。
+    pub forgot_rate_limit: Quota,
 }
 
 impl AppConfig {
@@ -121,6 +136,19 @@ impl AppConfig {
             db_password.as_deref(),
         );
 
+        let comment_flood_interval_secs = env::var("COMMENT_FLOOD_INTERVAL_SECS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_COMMENT_FLOOD_INTERVAL_SECS);
+        let register_rate_limit = env::var("REGISTER_RATE_LIMIT")
+            .ok()
+            .and_then(|value| Quota::parse(&value))
+            .unwrap_or(DEFAULT_REGISTER_RATE_LIMIT);
+        let forgot_rate_limit = env::var("FORGOT_RATE_LIMIT")
+            .ok()
+            .and_then(|value| Quota::parse(&value))
+            .unwrap_or(DEFAULT_FORGOT_RATE_LIMIT);
+
         Ok(Self {
             backend,
             database_url,
@@ -135,6 +163,9 @@ impl AppConfig {
             db_pool_max_connections,
             db_pool_acquire_timeout_secs,
             trusted_proxies,
+            comment_flood_interval_secs,
+            register_rate_limit,
+            forgot_rate_limit,
         })
     }
 
@@ -227,6 +258,9 @@ mod tests {
             db_pool_max_connections: DEFAULT_POOL_MAX_CONNECTIONS,
             db_pool_acquire_timeout_secs: DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS,
             trusted_proxies: Vec::new(),
+            comment_flood_interval_secs: DEFAULT_COMMENT_FLOOD_INTERVAL_SECS,
+            register_rate_limit: DEFAULT_REGISTER_RATE_LIMIT,
+            forgot_rate_limit: DEFAULT_FORGOT_RATE_LIMIT,
         };
 
         assert_eq!(config.table("posts"), "wp_posts");
@@ -266,6 +300,9 @@ mod tests {
             db_pool_max_connections: DEFAULT_POOL_MAX_CONNECTIONS,
             db_pool_acquire_timeout_secs: DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS,
             trusted_proxies: Vec::new(),
+            comment_flood_interval_secs: DEFAULT_COMMENT_FLOOD_INTERVAL_SECS,
+            register_rate_limit: DEFAULT_REGISTER_RATE_LIMIT,
+            forgot_rate_limit: DEFAULT_FORGOT_RATE_LIMIT,
         };
         assert_eq!(
             config.mysql_url(),
@@ -286,6 +323,9 @@ mod tests {
             db_pool_max_connections: DEFAULT_POOL_MAX_CONNECTIONS,
             db_pool_acquire_timeout_secs: DEFAULT_POOL_ACQUIRE_TIMEOUT_SECS,
             trusted_proxies: Vec::new(),
+            comment_flood_interval_secs: DEFAULT_COMMENT_FLOOD_INTERVAL_SECS,
+            register_rate_limit: DEFAULT_REGISTER_RATE_LIMIT,
+            forgot_rate_limit: DEFAULT_FORGOT_RATE_LIMIT,
         };
         assert_eq!(
             sharded.mysql_url(),
