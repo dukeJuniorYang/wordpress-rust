@@ -1,7 +1,7 @@
 use wordpress_rust::{
     auth, config, date_fmt,
     error::{RepoError, RepoResult},
-    logging, mail, media, models, publish_tick, repo, request_trace, state, util,
+    logging, mail, media, models, publish_tick, repo, request_trace, site_time, state, util,
 };
 
 use auth::AdminAuth;
@@ -686,7 +686,17 @@ async fn admin_post_new_page(
     Query(query): Query<CoverQuery>,
 ) -> Response {
     let cover = list_cover_candidates(&state, &query).await;
-    Html(render_admin_post_form(None, None, None, &cover, &[], &[])).into_response()
+    let offset_minutes = site_offset_minutes(&state).await;
+    Html(render_admin_post_form(
+        None,
+        None,
+        None,
+        &cover,
+        &[],
+        &[],
+        offset_minutes,
+    ))
+    .into_response()
 }
 
 async fn admin_post_edit_page(
@@ -719,6 +729,7 @@ async fn admin_post_edit_page(
                 })
                 .collect();
             let cover = list_cover_candidates(&state, &query).await;
+            let offset_minutes = site_offset_minutes(&state).await;
             Html(render_admin_post_form(
                 Some(&post),
                 Some(terms),
@@ -726,6 +737,7 @@ async fn admin_post_edit_page(
                 &cover,
                 &revisions,
                 &revision_authors,
+                offset_minutes,
             ))
             .into_response()
         }
@@ -780,6 +792,21 @@ async fn api_admin_post_create(
     State(state): State<AppState>,
     Json(request): Json<PostWriteRequest>,
 ) -> Response {
+    // 新建即选定「定时」时必须给出时刻，否则会落成一条没有排期的 future 文章。
+    if request.status.trim() == "future"
+        && request
+            .scheduled_at
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "定时发布需填写发布日期" })),
+        )
+            .into_response();
+    }
     match state.repo.upsert_post(&request).await {
         Ok(id) => (
             StatusCode::CREATED,
@@ -805,7 +832,7 @@ async fn api_admin_post_update(
     }
 }
 
-/// 快速编辑入参：只回写标题 / slug / 状态 / 归属分类标签，其余字段沿用既有文章。
+/// 快速编辑入参：回写标题 / slug / 状态 / 归属分类标签，可选定时时刻；其余字段沿用既有文章。
 #[derive(serde::Deserialize)]
 struct QuickEditRequest {
     title: String,
@@ -813,6 +840,9 @@ struct QuickEditRequest {
     status: String,
     #[serde(default)]
     terms: Vec<i64>,
+    /// 定时发布时刻（站点本地时间）；仅状态为 `future` 时生效。
+    #[serde(default)]
+    scheduled_at: Option<String>,
 }
 
 /// 由既有文章与快速编辑输入拼装更新请求；保留正文、摘要、作者、评论开关、父级 / 排序与封面。
@@ -831,6 +861,7 @@ fn build_post_write_from_quick(existing: &PostRow, input: &QuickEditRequest) -> 
         parent_id: Some(existing.parent_id),
         menu_order: Some(existing.menu_order),
         thumbnail_id: None,
+        scheduled_at: input.scheduled_at.clone(),
     }
 }
 
@@ -842,11 +873,28 @@ async fn admin_post_quick_edit_page(
         Ok(Some(post)) => {
             let terms = state.repo.terms_for_post(post.id).await.unwrap_or_default();
             let all_terms = state.repo.list_admin_terms(None).await.unwrap_or_default();
-            Html(render_admin_post_quick_edit_form(&post, &terms, &all_terms)).into_response()
+            let offset_minutes = site_offset_minutes(&state).await;
+            Html(render_admin_post_quick_edit_form(
+                &post,
+                &terms,
+                &all_terms,
+                offset_minutes,
+            ))
+            .into_response()
         }
         Ok(None) => not_found_html("未找到文章"),
         Err(err) => repo_error_response(err),
     }
+}
+
+/// 读取站点时区偏移（分钟）：取自站点设置 `gmt_offset`，读失败按 0 处理（不阻断页面渲染）。
+async fn site_offset_minutes(state: &AppState) -> i32 {
+    state
+        .repo
+        .site_options()
+        .await
+        .map(|options| site_time::offset_minutes(options.gmt_offset))
+        .unwrap_or(0)
 }
 
 async fn api_admin_post_quick_edit(
@@ -3614,6 +3662,7 @@ fn render_admin_post_quick_edit_form(
     post: &PostRow,
     selected: &[TermSummary],
     all_terms: &[TermSummary],
+    offset_minutes: i32,
 ) -> String {
     let selected_ids: std::collections::HashSet<i64> = selected.iter().map(|t| t.id).collect();
     let categories: Vec<&TermSummary> = all_terms
@@ -3639,6 +3688,12 @@ fn render_admin_post_quick_edit_form(
     let opt = |value: &str| -> &str { if post.status == value { "selected" } else { "" } };
     let title = html_escape(&post.title);
     let slug = html_escape(&post.slug);
+    // 定时时刻按站点本地时间回显，空值表示未排期。
+    let scheduled_local = if post.status == "future" {
+        site_time::utc_to_local_input(&post.date, offset_minutes)
+    } else {
+        String::new()
+    };
 
     format!(
         r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>快速编辑文章</title>
@@ -3652,7 +3707,9 @@ fn render_admin_post_quick_edit_form(
     <option value="publish" {publish}>已发布</option>
     <option value="draft" {draft}>草稿</option>
     <option value="pending" {pending}>待审</option>
+    <option value="future" {future}>定时</option>
   </select></label>
+  <label>定时发布时刻（站点本地时间）<input name="scheduled_at" type="datetime-local" step="60" value="{scheduled_local}"></label>
   <fieldset><legend>分类</legend>
     {category_boxes}
   </fieldset>
@@ -3675,8 +3732,13 @@ fn render_admin_post_quick_edit_form(
       title: data.get('title') || '',
       slug: data.get('slug') || '',
       status: data.get('status') || 'draft',
-      terms: terms
+      terms: terms,
+      scheduled_at: data.get('scheduled_at') || null
     }};
+    if (body.status === 'future' && !body.scheduled_at) {{
+      alert('状态为「定时」时必须填写发布日期');
+      return;
+    }}
     fetch('/admin/api/posts/' + form.dataset.id + '/quick-edit', {{
       method: 'POST',
       headers: {{ 'Content-Type': 'application/json' }},
@@ -3695,6 +3757,8 @@ fn render_admin_post_quick_edit_form(
         publish = opt("publish"),
         draft = opt("draft"),
         pending = opt("pending"),
+        future = opt("future"),
+        scheduled_local = html_escape(&scheduled_local),
         category_boxes = category_boxes,
         tag_boxes = tag_boxes,
     )
@@ -3825,6 +3889,7 @@ fn render_admin_post_form(
     cover: &CoverPickerState,
     revisions: &[PostRow],
     revision_authors: &[String],
+    offset_minutes: i32,
 ) -> String {
     let is_new = post.is_none();
     let id = post.map(|p| p.id).unwrap_or_default();
@@ -3843,6 +3908,13 @@ fn render_admin_post_form(
         .join(",");
     let thumbnail_value = thumbnail.map(|t| t.id.to_string()).unwrap_or_default();
     let thumbnail_id = thumbnail.map(|t| t.id);
+    // 定时时刻按站点本地时间回显（仅定时状态有值），空值表示未排期。
+    let scheduled_local = match post {
+        Some(row) if row.status == "future" => {
+            site_time::utc_to_local_input(&row.date, offset_minutes)
+        }
+        _ => String::new(),
+    };
 
     let thumbnail_url = thumbnail
         .filter(|t| !t.file_path.is_empty())
@@ -3946,13 +4018,14 @@ fn render_admin_post_form(
 <body>
 <h1>{title}</h1>
 <p>最小后台骨架：当前保存标题、正文、摘要、slug、状态、类型、评论开关、关联分类标签与特色封面。</p>
-<form method="post" action="{action}">
+<form id="post-form" data-action="{action}">
   <input type="hidden" name="id" value="{id}">
   <label>标题<input name="title" value="{post_title}"></label>
   <label>正文<textarea name="content">{content}</textarea></label>
   <label>摘要<input name="excerpt" value="{excerpt}"></label>
   <label>Slug<input name="slug" value="{slug}"></label>
-  <label>状态<select name="status"><option value="publish" {publish}>已发布</option><option value="draft" {draft}>草稿</option><option value="pending" {pending}>待审</option></select></label>
+  <label>状态<select name="status"><option value="publish" {publish}>已发布</option><option value="draft" {draft}>草稿</option><option value="pending" {pending}>待审</option><option value="future" {future}>定时</option></select></label>
+  <label>定时发布时刻（站点本地时间）<input name="scheduled_at" type="datetime-local" step="60" value="{scheduled_local}"><small>仅状态为「定时」时生效；早于当前时刻会立即发布。</small></label>
   <label>类型<input name="post_type" value="{post_type}"></label>
   <label>评论开关<input name="comment_status" value="{comment_status}"></label>
   <label>关联分类/标签 ID（逗号分隔）<input name="terms" value="{term_ids}"></label>
@@ -3999,6 +4072,31 @@ fn render_admin_post_form(
     idInput.value='0';clearPreview();
     cards.forEach(function(c){{c.classList.remove('active');}});
   }});}}
+  var form=document.getElementById('post-form');
+  if(form){{form.addEventListener('submit',function(e){{
+    e.preventDefault();
+    var data=new FormData(form);
+    var terms=(data.get('terms')||'').split(/[,，\s]+/).filter(function(v){{return v.length>0;}}).map(Number);
+    var thumb=data.get('thumbnail_id');
+    var body={{
+      title:data.get('title')||'',
+      content:data.get('content')||'',
+      excerpt:data.get('excerpt')||'',
+      slug:data.get('slug')||'',
+      status:data.get('status')||'draft',
+      post_type:data.get('post_type')||'post',
+      comment_status:data.get('comment_status')||'open',
+      terms:terms,
+      scheduled_at:data.get('scheduled_at')||null
+    }};
+    if(thumb!==null && thumb!==''){{body.thumbnail_id=Number(thumb);}}
+    if(body.status==='future'&&!body.scheduled_at){{alert('状态为「定时」时必须填写发布日期');return;}}
+    fetch(form.dataset.action,{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(body)}})
+      .then(function(r){{
+        if(r.ok){{window.location.href='/admin/posts';}}
+        else{{return r.json().then(function(j){{alert(j.error||'保存失败');}});}}
+      }});
+  }});}}
 }})();
 </script>
 </body></html>"#,
@@ -4027,6 +4125,8 @@ fn render_admin_post_form(
         publish = selected(status == "publish"),
         draft = selected(status == "draft"),
         pending = selected(status == "pending"),
+        future = selected(status == "future"),
+        scheduled_local = html_escape(&scheduled_local),
     )
 }
 
@@ -4231,6 +4331,7 @@ mod tests {
             slug: "new-slug".to_string(),
             status: "draft".to_string(),
             terms: vec![2],
+            scheduled_at: None,
         };
         let req = build_post_write_from_quick(&existing, &input);
 
@@ -4292,10 +4393,73 @@ mod tests {
             page: 1,
             total_pages: 1,
         };
-        let html = render_admin_post_form(None, None, None, &cover, &[], &[]);
+        let html = render_admin_post_form(None, None, None, &cover, &[], &[], 480);
         assert!(html.contains("name=\"q\""));
         assert!(html.contains("value=\"旅行\""));
         assert!(html.contains("清除筛选"));
+    }
+
+    #[test]
+    fn post_editor_offers_future_status_and_local_schedule_input() {
+        let cover = CoverPickerState {
+            candidates: Vec::new(),
+            keyword: String::new(),
+            page: 1,
+            total_pages: 1,
+        };
+        let html = render_admin_post_form(None, None, None, &cover, &[], &[], 480);
+        assert!(
+            html.contains("<option value=\"future\" "),
+            "新建页应有「定时」状态"
+        );
+        assert!(
+            html.contains("name=\"scheduled_at\"") && html.contains("type=\"datetime-local\""),
+            "新建页应有本地时间输入框"
+        );
+        assert!(html.contains("data-action=\"/admin/api/posts/new\""));
+        assert!(
+            html.contains("scheduled_at:data.get('scheduled_at')"),
+            "编辑器应经 JSON 提交 scheduled_at"
+        );
+    }
+
+    #[test]
+    fn quick_edit_echoes_future_schedule_in_site_local_time() {
+        let post = PostRow {
+            id: 42,
+            author_id: 1,
+            // 入库为 UTC；站点 +8 时应回显为同日 17:30。
+            date: "2999-12-31 09:30:00".to_string(),
+            title: "定时样本".to_string(),
+            excerpt: String::new(),
+            slug: "scheduled-sample".to_string(),
+            status: "future".to_string(),
+            post_type: "post".to_string(),
+            comment_count: 0,
+            modified: "2027-01-02 00:00:00".to_string(),
+            content: "正文".to_string(),
+            comment_status: "open".to_string(),
+            parent_id: 0,
+            menu_order: 0,
+            mime_type: String::new(),
+        };
+        let html = render_admin_post_quick_edit_form(&post, &[], &[], 480);
+        assert!(html.contains("<option value=\"future\" selected>"));
+        assert!(
+            html.contains("value=\"2999-12-31T17:30\""),
+            "定时时刻应按站点本地时间回显"
+        );
+
+        let draft = PostRow {
+            status: "draft".to_string(),
+            ..post
+        };
+        let draft_html = render_admin_post_quick_edit_form(&draft, &[], &[], 480);
+        assert!(
+            draft_html
+                .contains("name=\"scheduled_at\" type=\"datetime-local\" step=\"60\" value=\"\""),
+            "非定时状态不应回显定时时刻"
+        );
     }
 
     #[test]

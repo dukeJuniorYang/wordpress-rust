@@ -574,6 +574,12 @@ pub struct PostWriteRequest {
     /// `Some(0)` 表示解绑封面；`Some(n>0)` 挂到对应附件（须为 attachment 类型）。
     #[serde(default)]
     pub thumbnail_id: Option<i64>,
+    /// 定时发布时刻，**站点本地时间**字符串（`YYYY-MM-DDTHH:MM` 或 `YYYY-MM-DD HH:MM[:SS]`）。
+    /// 仅在 `status = "future"` 时生效：写入前按站点 `gmt_offset` 换算成 UTC 存入
+    /// `post_date` / `post_date_gmt`；若换算结果已不晚于当前时刻，状态直接落为 `publish`。
+    /// 缺省或空串表示未提交该字段（沿用既有行为）。
+    #[serde(default)]
+    pub scheduled_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
