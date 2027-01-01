@@ -411,6 +411,20 @@ pub trait Repo: Send + Sync {
         limit: i64,
         offset: i64,
     ) -> RepoResult<Vec<PostRow>>;
+    /// 搜索结果总数；与 [`Self::search_posts`] 同一匹配口径（标题 / 摘要 / 正文 LIKE）。
+    async fn count_search_posts(&self, keyword: &str) -> RepoResult<i64>;
+    /// 按 `post_date`（站点本地时间字符串）闭区间取已发布文章，用于日期归档列表。
+    async fn list_posts_by_date_range(
+        &self,
+        from: &str,
+        to: &str,
+        limit: i64,
+        offset: i64,
+    ) -> RepoResult<Vec<PostRow>>;
+    /// 日期归档总数；与 [`Self::list_posts_by_date_range`] 同一区间口径。
+    async fn count_posts_by_date_range(&self, from: &str, to: &str) -> RepoResult<i64>;
+    /// 按 slug 取 `private` 文章，供已登录且有权者访问私密文章详情；前台列表 / 归档 / 搜索不走这里。
+    async fn get_private_post_by_slug(&self, slug: &str) -> RepoResult<Option<PostRow>>;
     async fn post_distribution(&self) -> RepoResult<Vec<(String, i64)>>;
     async fn list_admin_posts(
         &self,
@@ -1900,6 +1914,87 @@ impl Repo for MysqlRepo {
         .fetch_all(&self.pool)
         .await?;
         Ok(posts)
+    }
+
+    async fn count_search_posts(&self, keyword: &str) -> RepoResult<i64> {
+        let like = format!("%{}%", escape_like(keyword));
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            SELECT COUNT(*) AS total
+            FROM {posts}
+            WHERE post_type = 'post' AND post_status = 'publish'
+              AND (post_title LIKE ? ESCAPE '!' OR post_excerpt LIKE ? ESCAPE '!' OR post_content LIKE ? ESCAPE '!')
+            "#,
+            posts = self.posts,
+        )))
+        .bind(&like)
+        .bind(&like)
+        .bind(&like)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.try_get("total")?)
+    }
+
+    async fn list_posts_by_date_range(
+        &self,
+        from: &str,
+        to: &str,
+        limit: i64,
+        offset: i64,
+    ) -> RepoResult<Vec<PostRow>> {
+        let posts = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE post_type = 'post' AND post_status = 'publish'
+              AND post_date >= ? AND post_date <= ?
+            ORDER BY post_date DESC, ID DESC
+            LIMIT ? OFFSET ?
+            "#,
+            columns = post_select_columns_mysql(),
+            posts = self.posts,
+        )))
+        .bind(from)
+        .bind(to)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(posts)
+    }
+
+    async fn count_posts_by_date_range(&self, from: &str, to: &str) -> RepoResult<i64> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            SELECT COUNT(*) AS total
+            FROM {posts}
+            WHERE post_type = 'post' AND post_status = 'publish'
+              AND post_date >= ? AND post_date <= ?
+            "#,
+            posts = self.posts,
+        )))
+        .bind(from)
+        .bind(to)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.try_get("total")?)
+    }
+
+    async fn get_private_post_by_slug(&self, slug: &str) -> RepoResult<Option<PostRow>> {
+        let slug = crate::util::normalize_path_slug(slug);
+        let post = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE post_name = ? AND post_type = 'post' AND post_status = 'private'
+            "#,
+            columns = post_select_columns_mysql(),
+            posts = self.posts,
+        )))
+        .bind(slug)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(post)
     }
 
     async fn post_distribution(&self) -> RepoResult<Vec<(String, i64)>> {
@@ -4404,6 +4499,87 @@ impl Repo for SqliteRepo {
         .fetch_all(&self.pool)
         .await?;
         Ok(posts)
+    }
+
+    async fn count_search_posts(&self, keyword: &str) -> RepoResult<i64> {
+        let pattern = format!("%{}%", escape_like(keyword));
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            SELECT COUNT(*) AS total
+            FROM {posts}
+            WHERE post_type = 'post' AND post_status = 'publish'
+              AND (post_title LIKE ? ESCAPE '!' OR post_excerpt LIKE ? ESCAPE '!' OR post_content LIKE ? ESCAPE '!')
+            "#,
+            posts = self.posts,
+        )))
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(&pattern)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.try_get("total")?)
+    }
+
+    async fn list_posts_by_date_range(
+        &self,
+        from: &str,
+        to: &str,
+        limit: i64,
+        offset: i64,
+    ) -> RepoResult<Vec<PostRow>> {
+        let posts = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE post_type = 'post' AND post_status = 'publish'
+              AND post_date >= ? AND post_date <= ?
+            ORDER BY post_date DESC, ID DESC
+            LIMIT ? OFFSET ?
+            "#,
+            columns = post_select_columns(),
+            posts = self.posts,
+        )))
+        .bind(from)
+        .bind(to)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(posts)
+    }
+
+    async fn count_posts_by_date_range(&self, from: &str, to: &str) -> RepoResult<i64> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            SELECT COUNT(*) AS total
+            FROM {posts}
+            WHERE post_type = 'post' AND post_status = 'publish'
+              AND post_date >= ? AND post_date <= ?
+            "#,
+            posts = self.posts,
+        )))
+        .bind(from)
+        .bind(to)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.try_get("total")?)
+    }
+
+    async fn get_private_post_by_slug(&self, slug: &str) -> RepoResult<Option<PostRow>> {
+        let slug = crate::util::normalize_path_slug(slug);
+        let post = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            WHERE post_name = ? AND post_type = 'post' AND post_status = 'private'
+            "#,
+            columns = post_select_columns(),
+            posts = self.posts,
+        )))
+        .bind(slug)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(post)
     }
 
     async fn list_admin_posts(

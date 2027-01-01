@@ -122,6 +122,8 @@ pub enum Capability {
     ManageSettings,
     /// 用户后台：列表 / 新增 / 编辑。
     ManageUsers,
+    /// 读取他人私密文章：对齐 WP `read_private_posts`，只授给编辑及以上。
+    ReadPrivatePosts,
 }
 
 impl Capability {
@@ -134,6 +136,7 @@ impl Capability {
             Capability::ManageMedia => 1 << 4,
             Capability::ManageSettings => 1 << 5,
             Capability::ManageUsers => 1 << 6,
+            Capability::ReadPrivatePosts => 1 << 7,
         }
     }
 }
@@ -171,7 +174,8 @@ impl Capabilities {
         | Capability::ManagePosts.mask()
         | Capability::ManageTerms.mask()
         | Capability::ManageComments.mask()
-        | Capability::ManageMedia.mask();
+        | Capability::ManageMedia.mask()
+        | Capability::ReadPrivatePosts.mask();
 
     /// 作者：后台访问 + 文章 + 媒体。
     const AUTHOR_BITS: u16 = Capability::AccessAdmin.mask()

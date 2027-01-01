@@ -208,6 +208,15 @@ impl AdminAuth {
             .map(|session| session.user.clone())
     }
 
+    /// 从请求头解析当前会话用户（读 Cookie 里的会话令牌）；未登录或会话过期返回 `None`。
+    ///
+    /// 前台路由用它做「按访问者身份放宽可见性」的判定（如私密文章详情），
+    /// 与后台中间件 `gate` 的区别是这里不放行也不拒绝，只提供身份。
+    pub fn session_user(&self, headers: &axum::http::HeaderMap) -> Option<AdminUser> {
+        let token = bearer_token(headers)?;
+        self.current(&token)
+    }
+
     pub fn logout(&self, token: &str) {
         let mut inner = self.inner.lock().expect("auth mutex poisoned");
         inner.sessions.remove(token);
