@@ -128,6 +128,23 @@ try {
     Assert-True ($detailPayload.modified -eq "2027-01-02 04:00:00") "详情接口 modified 为站点本地时间"
     Assert-True ($detailPayload.modified_gmt -eq "2027-01-01 20:00:00") "详情接口 modified_gmt 为库内 UTC 原值"
 
+    # 日期型固定链接：/%year%/%monthnum%/%day%/%postname%/ 的日期段取站点本地日期，且该链接可访问
+    $originalPermalink = (Invoke-MysqlSql "SELECT option_value FROM ${TablePrefix}options WHERE option_name='permalink_structure' LIMIT 1;" | Select-Object -Last 1).Trim()
+    Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='/%year%/%monthnum%/%day%/%postname%/' WHERE option_name='permalink_structure';" | Out-Null
+    $permaFront = Get-Page "/"
+    Assert-True ($permaFront.Content.Contains("/2027/1/2/$MarkerSlug")) "前台链接日期段为站点本地日期（/2027/1/2/...）"
+    $permaDetail = Get-Page "/2027/1/2/$MarkerSlug"
+    Assert-True ($permaDetail.StatusCode -eq 200) "日期型固定链接可访问（200）"
+    Assert-True ($permaDetail.Content.Contains("2027-01-02 04:00")) "日期型链接命中的详情页仍展示本地时间"
+    $permaFour = Get-Page "/2027/1/1/$MarkerSlug"
+    Assert-True ($permaFour.StatusCode -eq 200) "日期段与文章不匹配时仍按 slug 命中（不做 301 校验）"
+    $permaWrong = Get-Page "/2026/12/31/$MarkerSlug"
+    Assert-True ($permaWrong.StatusCode -eq 200) "任意数字日期段均可命中同一 slug"
+    if ($null -ne $originalPermalink -and $originalPermalink -ne "") {
+        $restorePermalink = $originalPermalink.Replace("'", "''")
+        Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='$restorePermalink' WHERE option_name='permalink_structure';" | Out-Null
+    }
+
     # gmt_offset = 0：同一页面应回到 UTC 原值，证明由站点偏移驱动
     Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='0' WHERE option_name='gmt_offset';" | Out-Null
     $frontUtc = Get-Page "/"
@@ -136,7 +153,17 @@ try {
     $utcPayload = Invoke-RestMethod -UseBasicParsing -TimeoutSec 10 "$BaseUrl/api/posts"
     $utcItem = $utcPayload.posts | Where-Object { $_.slug -eq $MarkerSlug } | Select-Object -First 1
     Assert-True ($null -ne $utcItem -and $utcItem.date -eq "2027-01-01 20:00:00") "偏移改为 0 后接口 date 回到 UTC 原值"
+    # 偏移为 0 时日期型链接的日期段也应回到 UTC 日期（2027/1/1）。
+    Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='/%year%/%monthnum%/%day%/%postname%/' WHERE option_name='permalink_structure';" | Out-Null
+    $utcFront = Get-Page "/"
+    Assert-True ($utcFront.Content.Contains("/2027/1/1/$MarkerSlug")) "偏移为 0 时链接日期段回到 UTC 日期"
+    Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='$restorePermalink' WHERE option_name='permalink_structure';" | Out-Null
 } finally {
+    # 兜底恢复固定链接结构（异常路径下前面可能没恢复）。
+    if ($null -ne $originalPermalink -and $originalPermalink -ne "") {
+        $restorePermalink = $originalPermalink.Replace("'", "''")
+        Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='$restorePermalink' WHERE option_name='permalink_structure';" | Out-Null
+    }
     Invoke-MysqlSql "DELETE FROM ${TablePrefix}posts WHERE post_name='$MarkerSlug';" | Out-Null
     $remaining = Invoke-MysqlSql "SELECT COUNT(*) FROM ${TablePrefix}posts WHERE post_name='$MarkerSlug';" | Select-Object -Last 1
     Assert-True ([string]$remaining.Trim() -eq "0") "展示时区样本已清理"

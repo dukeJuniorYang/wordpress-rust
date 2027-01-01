@@ -221,6 +221,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/category/{slug}", get(category_page))
         .route("/tag/{slug}", get(tag_page))
         .route("/{base}/{slug}", get(term_archive_by_base))
+        .route("/{a}/{b}/{c}", get(permalink_post_page_3))
+        .route("/{a}/{b}/{c}/{d}", get(permalink_post_page_4))
         .route("/api/category/{slug}", get(api_category))
         .route("/api/tag/{slug}", get(api_tag))
         .route("/api/{base}/{slug}", get(api_term_by_base))
@@ -2433,6 +2435,16 @@ async fn term_archive_by_base(
         Ok(options) => options,
         Err(err) => return repo_error_response(err),
     };
+    // 两段结构（如 /%year%/%postname%/）先按固定链接解析成文章；首段必须是数字日期，
+    // 否则仍按分类/标签基数分发，避免抢占归档路径。
+    if base.chars().all(|c| c.is_ascii_digit()) {
+        if let Some(article_slug) = util::permalink_slug_from_segments(
+            &options.permalink_structure,
+            &[base.as_str(), slug.as_str()],
+        ) {
+            return render_permalink_article(&state, &article_slug).await;
+        }
+    }
     let taxonomy = if base == options.category_base {
         "category"
     } else if base == options.tag_base {
@@ -2446,6 +2458,76 @@ async fn term_archive_by_base(
             Html(render_term_list(&payload, offset_minutes)).into_response()
         }
         Ok(None) => not_found_html("未找到分类或标签"),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+/// 三段固定链接（如 `/%year%/%monthnum%/%postname%/`）：命中即渲染文章详情，否则 404。
+async fn permalink_post_page_3(
+    State(state): State<AppState>,
+    Path((a, b, c)): Path<(String, String, String)>,
+    Query(notice): Query<CommentNoticeQuery>,
+) -> Response {
+    permalink_post_page_inner(state, &[a, b, c], notice).await
+}
+
+/// 四段固定链接（如 `/%year%/%monthnum%/%day%/%postname%/`）。
+async fn permalink_post_page_4(
+    State(state): State<AppState>,
+    Path((a, b, c, d)): Path<(String, String, String, String)>,
+    Query(notice): Query<CommentNoticeQuery>,
+) -> Response {
+    permalink_post_page_inner(state, &[a, b, c, d], notice).await
+}
+
+async fn permalink_post_page_inner(
+    state: AppState,
+    segments: &[String],
+    notice: CommentNoticeQuery,
+) -> Response {
+    let options = match state.repo.site_options().await {
+        Ok(options) => options,
+        Err(err) => return repo_error_response(err),
+    };
+    let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match util::permalink_slug_from_segments(&options.permalink_structure, &refs) {
+        Some(slug) => {
+            let page = notice.comment_page.unwrap_or(1);
+            match build_detail(&state, &slug, page).await {
+                Ok((options, Some(detail))) => {
+                    let offset_minutes = site_offset_minutes(&state).await;
+                    Html(render_detail(
+                        &options,
+                        &detail,
+                        notice.is_awaiting(),
+                        notice.replyto,
+                        offset_minutes,
+                    ))
+                    .into_response()
+                }
+                Ok((_, None)) => not_found_html("未找到文章"),
+                Err(err) => repo_error_response(err),
+            }
+        }
+        None => not_found_html("未找到文章"),
+    }
+}
+
+/// 日期型固定链接命中的文章详情（评论提示参数走默认，仅用于 `/{base}/{slug}` 两段结构）。
+async fn render_permalink_article(state: &AppState, slug: &str) -> Response {
+    match build_detail(state, slug, 1).await {
+        Ok((options, Some(detail))) => {
+            let offset_minutes = site_offset_minutes(state).await;
+            Html(render_detail(
+                &options,
+                &detail,
+                false,
+                None,
+                offset_minutes,
+            ))
+            .into_response()
+        }
+        Ok((_, None)) => not_found_html("未找到文章"),
         Err(err) => repo_error_response(err),
     }
 }
@@ -2475,12 +2557,15 @@ async fn api_term_by_base(
 }
 
 fn post_url(options: &SiteOptions, post: &PostRow) -> String {
+    // 固定链接里的 %year%/%monthnum%/%day% 取站点本地日期：文章按本地日期归档，
+    // 与页面展示、WP 用 post_date（本地）展开链接的口径一致。
+    let local_date = date_fmt::to_local(&post.date, site_time::offset_minutes(options.gmt_offset));
     util::build_post_permalink(
         &options.permalink_structure,
         &options.home,
         post.id,
         &post.slug,
-        &post.date,
+        &local_date,
     )
 }
 
@@ -4597,6 +4682,56 @@ mod tests {
         };
         let utc_item = to_list_item(&utc_options, &post, "作者".to_string(), Vec::new(), None);
         assert_eq!(utc_item.date, utc_item.date_gmt);
+    }
+
+    #[test]
+    fn post_url_uses_site_local_date_segment() {
+        let options = SiteOptions {
+            home: "http://localhost".to_string(),
+            permalink_structure: "/%year%/%monthnum%/%day%/%postname%/".to_string(),
+            gmt_offset: 8.0,
+            ..Default::default()
+        };
+        let post = PostRow {
+            id: 12,
+            author_id: 1,
+            // UTC 20:00 在 +8 站点是次日 04:00，链接日期段应跟本地日期走。
+            date: "2027-01-01 20:00:00".to_string(),
+            title: "链接时区样本".to_string(),
+            excerpt: String::new(),
+            slug: "permalink-tz-sample".to_string(),
+            status: "publish".to_string(),
+            post_type: "post".to_string(),
+            comment_count: 0,
+            modified: "2027-01-01 20:00:00".to_string(),
+            content: "正文".to_string(),
+            comment_status: "open".to_string(),
+            parent_id: 0,
+            menu_order: 0,
+            mime_type: String::new(),
+        };
+        assert_eq!(
+            post_url(&options, &post),
+            "http://localhost/2027/1/2/permalink-tz-sample",
+            "日期段应使用站点本地日期（月/日不补零）"
+        );
+
+        let utc_options = SiteOptions {
+            gmt_offset: 0.0,
+            ..options.clone()
+        };
+        assert_eq!(
+            post_url(&utc_options, &post),
+            "http://localhost/2027/1/1/permalink-tz-sample"
+        );
+        // 生成后的链接能被同一套结构解析回 slug，保证日期型结构可访问。
+        assert_eq!(
+            util::permalink_slug_from_segments(
+                &options.permalink_structure,
+                &["2027", "1", "2", "permalink-tz-sample"]
+            ),
+            Some("permalink-tz-sample".to_string())
+        );
     }
 
     #[test]
