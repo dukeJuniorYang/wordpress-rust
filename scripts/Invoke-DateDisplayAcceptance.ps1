@@ -1,0 +1,143 @@
+<#
+.SYNOPSIS
+  真实库上的「展示侧时区统一」回归脚本（可复跑、自清理）。
+
+.DESCRIPTION
+  覆盖展示侧时区口径（`post_date` / `post_modified` 入库 UTC，页面按站点 `gmt_offset` 渲染）：
+    1. 登录拿会话 Cookie（预置可登录哈希，结束后回退原值）；
+    2. 插入一条 `post_date = post_modified = 2027-01-01 20:00:00`（UTC）的已发布样本；
+    3. `gmt_offset = 8` 时：前台列表、详情页、后台文章列表三处都应显示次日 `2027-01-02 04:00`；
+    4. 把 `gmt_offset` 临时改为 `0`：同一页面应显示 `2027-01-01 20:00`，证明渲染确实由站点偏移驱动；
+    5. finally 删样本、恢复 `gmt_offset` 与 `user_pass`。
+
+  前置：服务已按真实库环境变量启动（默认 http://127.0.0.1:8080），MySQL 容器在运行。
+
+.EXAMPLE
+  pwsh -File scripts/Invoke-DateDisplayAcceptance.ps1
+#>
+
+[CmdletBinding()]
+param(
+    [string]$BaseUrl = "http://127.0.0.1:8080",
+    [string]$DbName = "wordpress_rust",
+    [string]$DbUser = "wp_rust",
+    [string]$DbPassword = "",
+    [string]$DbRootPassword = "",
+    [string]$TablePrefix = "wp_",
+    [string]$TestLogin = "admin",
+    [string]$TestPassword = "",
+    [string]$TestBcryptHash = "",
+    [string]$MarkerSlug = "acceptance-date-display"
+)
+
+. (Join-Path $PSScriptRoot "RegressionCommon.ps1")
+Resolve-RegressionConfig
+$ErrorActionPreference = "Stop"
+$failures = New-Object System.Collections.Generic.List[string]
+$sessionCookie = $null
+$originalHash = $null
+$originalOffset = $null
+
+function Assert-True([bool]$condition, [string]$message) {
+    if ($condition) {
+        Write-Host "[PASS] $message" -ForegroundColor Green
+    } else {
+        Write-Host "[FAIL] $message" -ForegroundColor Red
+        $script:failures.Add($message)
+    }
+}
+
+function Invoke-MysqlSql([string]$sql) {
+    Invoke-DbQuery $sql
+}
+
+function Get-ResponseHeader($response, [string]$name) {
+    try {
+        $values = $response.Headers.GetValues($name)
+        if ($values) { return ($values | Select-Object -First 1) }
+    } catch {
+        return $null
+    }
+    return $null
+}
+
+function Get-Page([string]$path) {
+    return Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 "$BaseUrl$path" -Headers @{ Cookie = $sessionCookie }
+}
+
+try {
+    $health = Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 "$BaseUrl/health"
+    Assert-True ($health.StatusCode -eq 200) "健康检查 /health 返回 200"
+} catch {
+    Assert-True $false "健康检查失败：$($_.Exception.Message)（请先启动真实库服务）"
+    return
+}
+
+# 记录站点偏移与可登录哈希，finally 里回退。
+$originalOffset = (Invoke-MysqlSql "SELECT option_value FROM ${TablePrefix}options WHERE option_name='gmt_offset' LIMIT 1;" | Select-Object -Last 1).Trim()
+$originalHash = (Invoke-MysqlSql "SELECT user_pass FROM ${TablePrefix}users WHERE ID=1;" | Select-Object -Last 1).Trim()
+$escapedHash = $TestBcryptHash.Replace("'", "''")
+Invoke-MysqlSql "UPDATE ${TablePrefix}users SET user_pass='$escapedHash' WHERE ID=1;" | Out-Null
+
+# 样本：UTC 2027-01-01 20:00，站点 +8 应渲染为 2027-01-02 04:00（跨日）。
+$sampleUtc = "2027-01-01 20:00:00"
+Invoke-MysqlSql "DELETE FROM ${TablePrefix}posts WHERE post_name='$MarkerSlug';" | Out-Null
+Invoke-MysqlSql "INSERT INTO ${TablePrefix}posts (post_author, post_date, post_date_gmt, post_content, post_title, post_excerpt, post_status, comment_status, ping_status, post_name, to_ping, pinged, post_modified, post_modified_gmt, post_content_filtered, post_parent, guid, menu_order, post_type, post_mime_type, comment_count) VALUES (1, '$sampleUtc', '$sampleUtc', '<p>展示时区回归样本。</p>', '展示时区样本 2027', '', 'publish', 'open', 'closed', '$MarkerSlug', '', '', '$sampleUtc', '$sampleUtc', '', 0, '', 0, 'post', '', 0);" | Out-Null
+$sampleId = (Invoke-MysqlSql "SELECT ID FROM ${TablePrefix}posts WHERE post_name='$MarkerSlug' LIMIT 1;" | Select-Object -Last 1).Trim()
+Assert-True (-not [string]::IsNullOrWhiteSpace($sampleId)) "插入展示时区样本（ID=$sampleId）"
+
+try {
+    # 登录
+    try {
+        $loginBody = "username=" + [uri]::EscapeDataString($TestLogin) + "&password=" + [uri]::EscapeDataString($TestPassword)
+        Invoke-WebRequest -UseBasicParsing -Method Post "$BaseUrl/admin/login" `
+            -ContentType "application/x-www-form-urlencoded" -Body $loginBody -MaximumRedirection 0 | Out-Null
+        Assert-True $false "登录应跳转"
+    } catch {
+        $code = $_.Exception.Response.StatusCode.value__
+        $cookie = Get-ResponseHeader $_.Exception.Response "Set-Cookie"
+        Assert-True ($code -eq 303) "登录成功 303 跳转（实际 $code）"
+        $sessionCookie = ($cookie -split ";" | Select-Object -First 1)
+    }
+
+    # gmt_offset = 8：三处页面都应显示本地次日 04:00
+    Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='8' WHERE option_name='gmt_offset';" | Out-Null
+    $front = Get-Page "/"
+    Assert-True ($front.Content.Contains("2027-01-02 04:00")) "前台列表展示站点本地时间（2027-01-02 04:00）"
+    Assert-True (-not $front.Content.Contains("2027-01-01 20:00")) "前台列表不再露出 UTC 原值"
+
+    $detail = Get-Page "/posts/$MarkerSlug"
+    Assert-True ($detail.StatusCode -eq 200) "详情页返回 200"
+    Assert-True ($detail.Content.Contains("2027-01-02 04:00")) "详情页展示站点本地时间"
+
+    $admin = Get-Page "/admin/posts"
+    Assert-True ($admin.Content.Contains("2027-01-02 04:00:00")) "后台文章列表展示站点本地时间（修改时间列）"
+
+    # gmt_offset = 0：同一页面应回到 UTC 原值，证明由站点偏移驱动
+    Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='0' WHERE option_name='gmt_offset';" | Out-Null
+    $frontUtc = Get-Page "/"
+    Assert-True ($frontUtc.Content.Contains("2027-01-01 20:00")) "偏移改为 0 后前台回到 UTC 原值"
+    Assert-True (-not $frontUtc.Content.Contains("2027-01-02 04:00")) "偏移改为 0 后不再出现本地时间"
+} finally {
+    Invoke-MysqlSql "DELETE FROM ${TablePrefix}posts WHERE post_name='$MarkerSlug';" | Out-Null
+    $remaining = Invoke-MysqlSql "SELECT COUNT(*) FROM ${TablePrefix}posts WHERE post_name='$MarkerSlug';" | Select-Object -Last 1
+    Assert-True ([string]$remaining.Trim() -eq "0") "展示时区样本已清理"
+    if ($null -ne $originalOffset -and $originalOffset -ne "") {
+        $restoreOffset = $originalOffset.Replace("'", "''")
+        Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='$restoreOffset' WHERE option_name='gmt_offset';" | Out-Null
+    }
+    if ($null -ne $originalHash -and $originalHash -ne "") {
+        $restore = $originalHash.Replace("'", "''")
+        Invoke-MysqlSql "UPDATE ${TablePrefix}users SET user_pass='$restore' WHERE ID=1;" | Out-Null
+    }
+}
+
+Write-Host ""
+if ($failures.Count -eq 0) {
+    Write-Host "全部回归用例通过。" -ForegroundColor Green
+    exit 0
+} else {
+    Write-Host "共 $($failures.Count) 项失败：" -ForegroundColor Red
+    $failures | ForEach-Object { Write-Host " - $_" -ForegroundColor Red }
+    exit 1
+}

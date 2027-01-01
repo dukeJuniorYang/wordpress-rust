@@ -469,7 +469,8 @@ async fn admin_home(State(state): State<AppState>) -> Response {
         comment_count,
         attachment_count,
     );
-    Html(render_admin_dashboard(&summary)).into_response()
+    let offset_minutes = site_offset_minutes(&state).await;
+    Html(render_admin_dashboard(&summary, offset_minutes)).into_response()
 }
 
 async fn admin_post_list_page(
@@ -502,6 +503,7 @@ async fn admin_post_list_page(
     {
         Ok(posts) => {
             let total_pages = (total + POST_PER_PAGE - 1) / POST_PER_PAGE.max(1);
+            let offset_minutes = site_offset_minutes(&state).await;
             Html(render_admin_post_list(
                 &post_type,
                 status.as_deref(),
@@ -510,6 +512,7 @@ async fn admin_post_list_page(
                 page,
                 total,
                 total_pages,
+                offset_minutes,
             ))
             .into_response()
         }
@@ -525,6 +528,7 @@ async fn admin_comment_list_page(
     let approved = comment_approved_filter(status.as_deref());
     let page = query.page.unwrap_or(1).max(1);
     let offset = (page - 1) * COMMENT_PER_PAGE;
+    let offset_minutes = site_offset_minutes(&state).await;
     let total = match state.repo.count_admin_comments(approved).await {
         Ok(total) => total,
         Err(err) => {
@@ -537,6 +541,7 @@ async fn admin_comment_list_page(
                     status.as_deref(),
                     page,
                     1,
+                    offset_minutes,
                 )),
             )
                 .into_response();
@@ -555,6 +560,7 @@ async fn admin_comment_list_page(
                 status.as_deref(),
                 page,
                 total_pages,
+                offset_minutes,
             ))
             .into_response()
         }
@@ -568,6 +574,7 @@ async fn admin_comment_list_page(
                     status.as_deref(),
                     page,
                     1,
+                    offset_minutes,
                 )),
             )
                 .into_response()
@@ -778,12 +785,14 @@ async fn admin_post_revision_page(
         .await
         .map(|a| a.display_name)
         .unwrap_or_else(|_| "未命名作者".to_string());
+    let offset_minutes = site_offset_minutes(&state).await;
     Html(render_admin_revision_compare(
         &main,
         revision,
         &main_author,
         &rev_author,
         rev_seq,
+        offset_minutes,
     ))
     .into_response()
 }
@@ -1713,6 +1722,7 @@ async fn article_list_page(
                 .and_then(|v| v.as_str())
                 .unwrap_or("H:i");
             let posts = payload["posts"].as_array().cloned().unwrap_or_default();
+            let offset_minutes = site_offset_minutes(&state).await;
 
             let mut rows = String::new();
             for post in posts {
@@ -1720,7 +1730,8 @@ async fn article_list_page(
                 let excerpt = post["excerpt"].as_str().unwrap_or_default();
                 let author = post["author"].as_str().unwrap_or_default();
                 let date = post["date"].as_str().unwrap_or_default();
-                let formatted_date = date_fmt::format_datetime(date, date_format, time_format);
+                let formatted_date =
+                    date_fmt::format_datetime(date, offset_minutes, date_format, time_format);
                 let url = post["url"].as_str().unwrap_or_default();
                 let comment_count = post["comment_count"].as_i64().unwrap_or_default();
                 rows.push_str(&format!(
@@ -1796,13 +1807,17 @@ async fn article_detail_page(
 ) -> Response {
     let comment_page = notice.comment_page.unwrap_or(1);
     match build_detail(&state, &slug, comment_page).await {
-        Ok((options, Some(detail))) => Html(render_detail(
-            &options,
-            &detail,
-            notice.is_awaiting(),
-            notice.replyto,
-        ))
-        .into_response(),
+        Ok((options, Some(detail))) => {
+            let offset_minutes = site_offset_minutes(&state).await;
+            Html(render_detail(
+                &options,
+                &detail,
+                notice.is_awaiting(),
+                notice.replyto,
+                offset_minutes,
+            ))
+            .into_response()
+        }
         Ok((_, None)) => not_found_html("未找到文章"),
         Err(err) => repo_error_response(err),
     }
@@ -2335,7 +2350,10 @@ async fn author_page(
     Query(page): Query<ListQuery>,
 ) -> Response {
     match build_author_list(&state, &nicename, page).await {
-        Ok(Some(payload)) => Html(render_term_list(&payload)).into_response(),
+        Ok(Some(payload)) => {
+            let offset_minutes = site_offset_minutes(&state).await;
+            Html(render_term_list(&payload, offset_minutes)).into_response()
+        }
         Ok(None) => not_found_html("未找到作者"),
         Err(err) => repo_error_response(err),
     }
@@ -2371,7 +2389,10 @@ async fn category_page(
     Query(page): Query<ListQuery>,
 ) -> Response {
     match build_term_list(&state, "category", &slug, page).await {
-        Ok(Some(payload)) => Html(render_term_list(&payload)).into_response(),
+        Ok(Some(payload)) => {
+            let offset_minutes = site_offset_minutes(&state).await;
+            Html(render_term_list(&payload, offset_minutes)).into_response()
+        }
         Ok(None) => not_found_html("未找到分类"),
         Err(err) => repo_error_response(err),
     }
@@ -2383,7 +2404,10 @@ async fn tag_page(
     Query(page): Query<ListQuery>,
 ) -> Response {
     match build_term_list(&state, "post_tag", &slug, page).await {
-        Ok(Some(payload)) => Html(render_term_list(&payload)).into_response(),
+        Ok(Some(payload)) => {
+            let offset_minutes = site_offset_minutes(&state).await;
+            Html(render_term_list(&payload, offset_minutes)).into_response()
+        }
         Ok(None) => not_found_html("未找到标签"),
         Err(err) => repo_error_response(err),
     }
@@ -2407,7 +2431,10 @@ async fn term_archive_by_base(
         return not_found_html("未找到分类或标签");
     };
     match build_term_list(&state, taxonomy, &slug, page).await {
-        Ok(Some(payload)) => Html(render_term_list(&payload)).into_response(),
+        Ok(Some(payload)) => {
+            let offset_minutes = site_offset_minutes(&state).await;
+            Html(render_term_list(&payload, offset_minutes)).into_response()
+        }
         Ok(None) => not_found_html("未找到分类或标签"),
         Err(err) => repo_error_response(err),
     }
@@ -2457,7 +2484,7 @@ fn term_url(options: &SiteOptions, taxonomy: &str, slug: &str) -> String {
     format!("{home}/{base}/{slug}")
 }
 
-fn render_term_list(payload: &serde_json::Value) -> String {
+fn render_term_list(payload: &serde_json::Value, offset_minutes: i32) -> String {
     let term = payload
         .get("term")
         .and_then(|v| v.as_object())
@@ -2495,7 +2522,8 @@ fn render_term_list(payload: &serde_json::Value) -> String {
         let excerpt = post["excerpt"].as_str().unwrap_or_default();
         let author = post["author"].as_str().unwrap_or_default();
         let date = post["date"].as_str().unwrap_or_default();
-        let formatted_date = date_fmt::format_datetime(date, date_format, time_format);
+        let formatted_date =
+            date_fmt::format_datetime(date, offset_minutes, date_format, time_format);
         let url = post["url"].as_str().unwrap_or_default();
         rows.push_str(&format!(
             r#"<article class="post"><h2><a href="{}">{}</a></h2><p class="meta">{} · {}</p><p>{}</p></article>"#,
@@ -2525,11 +2553,20 @@ fn render_detail(
     detail: &PostDetail,
     pending_notice: bool,
     replyto: Option<i64>,
+    offset_minutes: i32,
 ) -> String {
-    let formatted_date =
-        date_fmt::format_datetime(&detail.date, &options.date_format, &options.time_format);
-    let formatted_modified =
-        date_fmt::format_datetime(&detail.modified, &options.date_format, &options.time_format);
+    let formatted_date = date_fmt::format_datetime(
+        &detail.date,
+        offset_minutes,
+        &options.date_format,
+        &options.time_format,
+    );
+    let formatted_modified = date_fmt::format_datetime(
+        &detail.modified,
+        offset_minutes,
+        &options.date_format,
+        &options.time_format,
+    );
     let thumbnail_block = match &detail.thumbnail {
         Some(thumbnail) => format!(
             r#"<figure class="thumbnail"><img src="/wp-content/uploads/{}" alt="{}"><figcaption>{}</figcaption></figure>"#,
@@ -2558,7 +2595,7 @@ fn render_detail(
     let max_depth = options.thread_comments_depth.max(1);
     let comments: Vec<String> = tree
         .iter()
-        .map(|node| render_comment_node(node, options, 1, max_depth))
+        .map(|node| render_comment_node(node, options, 1, max_depth, offset_minutes))
         .collect();
     let comment_pagination = comment_front_pagination(
         &detail.url,
@@ -3088,7 +3125,7 @@ fn truncate_chars(input: &str, limit: usize) -> String {
     }
 }
 
-fn render_admin_dashboard(summary: &DashboardSummary) -> String {
+fn render_admin_dashboard(summary: &DashboardSummary, offset_minutes: i32) -> String {
     let post_items: String = summary
         .recent_posts
         .iter()
@@ -3098,7 +3135,7 @@ fn render_admin_dashboard(summary: &DashboardSummary) -> String {
                 id = post.id,
                 title = html_escape(&post.title),
                 status = html_escape(&post.status),
-                date = html_escape(&post.modified),
+                date = html_escape(&date_fmt::to_local(&post.modified, offset_minutes)),
             )
         })
         .collect();
@@ -3110,7 +3147,7 @@ fn render_admin_dashboard(summary: &DashboardSummary) -> String {
                 r#"<li><strong>{author}</strong> 评论于 <a href="/admin/comments">{post_title}</a> <span class="meta">({date})</span><div class="meta">{content}</div></li>"#,
                 author = html_escape(&comment.author),
                 post_title = html_escape(&comment.post_title),
-                date = html_escape(&comment.date),
+                date = html_escape(&date_fmt::to_local(&comment.date, offset_minutes)),
                 content = html_escape(&truncate_chars(&comment.content, 60)),
             )
         })
@@ -3124,7 +3161,7 @@ fn render_admin_dashboard(summary: &DashboardSummary) -> String {
                 id = attachment.id,
                 title = html_escape(&attachment.title),
                 mime = html_escape(&attachment.mime_type),
-                date = html_escape(&attachment.date),
+                date = html_escape(&date_fmt::to_local(&attachment.date, offset_minutes)),
             )
         })
         .collect();
@@ -3171,6 +3208,7 @@ fn render_admin_dashboard(summary: &DashboardSummary) -> String {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_admin_post_list(
     post_type: &str,
     status: Option<&str>,
@@ -3179,6 +3217,7 @@ fn render_admin_post_list(
     page: i64,
     total: i64,
     total_pages: i64,
+    offset_minutes: i32,
 ) -> String {
     let status_label = status.unwrap_or("all");
     let mut rows = String::new();
@@ -3238,7 +3277,7 @@ fn render_admin_post_list(
             badge = sticky_badge,
             status = html_escape(&post.status),
             type_ = html_escape(&post.post_type),
-            date = html_escape(&post.modified),
+            date = html_escape(&date_fmt::to_local(&post.modified, offset_minutes)),
             sticky_form = sticky_form,
             actions = actions,
         ));
@@ -3272,15 +3311,20 @@ fn render_comment_node(
     options: &SiteOptions,
     depth: i64,
     max_depth: i64,
+    offset_minutes: i32,
 ) -> String {
     let comment = &node.comment;
-    let formatted =
-        date_fmt::format_datetime(&comment.date, &options.date_format, &options.time_format);
+    let formatted = date_fmt::format_datetime(
+        &comment.date,
+        offset_minutes,
+        &options.date_format,
+        &options.time_format,
+    );
     let children_html = if depth < max_depth && !node.children.is_empty() {
         let inner: Vec<String> = node
             .children
             .iter()
-            .map(|child| render_comment_node(child, options, depth + 1, max_depth))
+            .map(|child| render_comment_node(child, options, depth + 1, max_depth, offset_minutes))
             .collect();
         format!("<ul>{}</ul>", inner.join(""))
     } else {
@@ -3428,6 +3472,7 @@ fn render_admin_comment_list(
     status: Option<&str>,
     page: i64,
     total_pages: i64,
+    offset_minutes: i32,
 ) -> String {
     let current = status.map(str::trim).unwrap_or("all");
     let opt = |opt: &str| if current == opt { "selected" } else { "" };
@@ -3478,7 +3523,7 @@ fn render_admin_comment_list(
                 id = c.id,
                 post = post_link,
                 author = html_escape(&c.author),
-                date = html_escape(&c.date),
+                date = html_escape(&date_fmt::to_local(&c.date, offset_minutes)),
                 content = html_escape(&c.content),
                 badge = badge,
                 action = action,
@@ -3825,6 +3870,7 @@ fn render_admin_revision_compare(
     main_author: &str,
     rev_author: &str,
     rev_seq: usize,
+    offset_minutes: i32,
 ) -> String {
     let title_diff = util::diff_lines_inline(&main.title, &revision.title);
     let excerpt_diff = util::diff_lines_inline(&main.excerpt, &revision.excerpt);
@@ -3867,13 +3913,13 @@ fn render_admin_revision_compare(
         main_title = html_escape(&main.title),
         main_author = html_escape(main_author),
         main_status = html_escape(&main.status),
-        main_date = html_escape(&main.modified),
+        main_date = html_escape(&date_fmt::to_local(&main.modified, offset_minutes)),
         main_title_diff = main_title_diff,
         main_excerpt_diff = main_excerpt_diff,
         main_content_diff = main_content_diff,
         rev_author = html_escape(rev_author),
         rev_status = html_escape(&revision.status),
-        rev_date = html_escape(&revision.modified),
+        rev_date = html_escape(&date_fmt::to_local(&revision.modified, offset_minutes)),
         rev_seq = rev_seq,
         rev_id = revision.id,
         rev_title_diff = rev_title_diff,
@@ -3997,7 +4043,7 @@ fn render_admin_post_form(
                 seq = seq,
                 rtitle = html_escape(&revision.title),
                 author = html_escape(author),
-                rdate = html_escape(&revision.modified),
+                rdate = html_escape(&date_fmt::to_local(&revision.modified, offset_minutes)),
                 badge = latest_badge,
             )
         })
@@ -4463,6 +4509,44 @@ mod tests {
     }
 
     #[test]
+    fn admin_and_front_lists_show_site_local_time() {
+        let post = PostRow {
+            id: 7,
+            author_id: 1,
+            date: "2027-01-01 20:00:00".to_string(),
+            title: "跨日样本".to_string(),
+            excerpt: String::new(),
+            slug: "cross-day-sample".to_string(),
+            status: "publish".to_string(),
+            post_type: "post".to_string(),
+            comment_count: 0,
+            modified: "2027-01-01 20:00:00".to_string(),
+            content: "正文".to_string(),
+            comment_status: "open".to_string(),
+            parent_id: 0,
+            menu_order: 0,
+            mime_type: String::new(),
+        };
+        // 入库 UTC 20:00，站点 +8 应展示次日 04:00。
+        let admin =
+            render_admin_post_list("post", None, std::slice::from_ref(&post), &[], 1, 1, 1, 480);
+        assert!(
+            admin.contains("2027-01-02 04:00:00"),
+            "后台列表应展示站点本地时间"
+        );
+        let admin_utc =
+            render_admin_post_list("post", None, std::slice::from_ref(&post), &[], 1, 1, 1, 0);
+        assert!(
+            admin_utc.contains("2027-01-01 20:00:00"),
+            "偏移为 0 时应展示入库原值"
+        );
+        assert_eq!(
+            date_fmt::to_local("2027-01-01 20:00:00", 480),
+            "2027-01-02 04:00:00"
+        );
+    }
+
+    #[test]
     fn comment_pagination_links_keep_status_and_page() {
         let html = comment_pagination_links("/admin/comments", 2, 4, Some("pending"));
         assert!(html.contains("上一页"));
@@ -4530,7 +4614,7 @@ mod tests {
                 comment_type: "comment".to_string(),
             },
         ];
-        let html = render_admin_comment_list(&records, None, Some("all"), 1, 1);
+        let html = render_admin_comment_list(&records, None, Some("all"), 1, 1, 0);
         assert!(html.contains("已审"));
         assert!(html.contains("待审"));
         assert!(html.contains("示例文章"));
@@ -4550,7 +4634,7 @@ mod tests {
             approved: "1".to_string(),
             comment_type: "comment".to_string(),
         }];
-        let html = render_admin_comment_list(&records, None, Some("all"), 1, 1);
+        let html = render_admin_comment_list(&records, None, Some("all"), 1, 1, 0);
         assert!(html.contains("/admin/comments/7/edit"));
         assert!(html.contains("/admin/api/comments/7/delete"));
         assert!(html.contains("编辑"));
@@ -4627,7 +4711,7 @@ mod tests {
             show_avatars: true,
             ..Default::default()
         };
-        let html_on = render_comment_node(&node, &enabled, 1, 10);
+        let html_on = render_comment_node(&node, &enabled, 1, 10, 0);
         assert!(html_on.contains("<img class=\"avatar\""));
         assert!(html_on.contains("gravatar.com/avatar/"));
 
@@ -4635,7 +4719,7 @@ mod tests {
             show_avatars: false,
             ..Default::default()
         };
-        let html_off = render_comment_node(&node, &disabled, 1, 10);
+        let html_off = render_comment_node(&node, &disabled, 1, 10, 0);
         assert!(!html_off.contains("<img class=\"avatar\""));
         assert!(!html_off.contains("gravatar.com"));
     }
