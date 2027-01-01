@@ -3102,3 +3102,369 @@ async fn update_post_reschedules_future_and_publishes_when_due() {
         .await
         .expect("清理重排期样本失败");
 }
+
+#[test]
+fn admin_post_filter_clause_covers_all_conditions() {
+    let filter = AdminPostFilter {
+        post_type: "post".to_string(),
+        status: Some("draft".to_string()),
+        keyword: Some("关键词".to_string()),
+        author_id: Some(7),
+        term_id: Some(3),
+        after_date: Some("2027-01-01".to_string()),
+        before_date: Some("2027-01-31".to_string()),
+    };
+    let (clause, params) = admin_post_filter_clause("wp_posts", "wp_term_relationships", &filter);
+
+    assert!(clause.starts_with("WHERE post_type = ?"));
+    assert!(clause.contains("AND post_status = ?"));
+    assert!(clause.contains("post_title LIKE ? ESCAPE '!'"));
+    assert!(clause.contains("EXISTS (SELECT 1 FROM wp_term_relationships tr"));
+    assert!(clause.contains("tr.object_id = wp_posts.ID"));
+    assert!(clause.contains("AND post_date >= ?"));
+    assert!(clause.contains("AND post_date <= ?"));
+
+    assert_eq!(
+        params,
+        vec![
+            AdminFilterParam::Text("post".to_string()),
+            AdminFilterParam::Text("draft".to_string()),
+            AdminFilterParam::Text("%关键词%".to_string()),
+            AdminFilterParam::Text("%关键词%".to_string()),
+            AdminFilterParam::Int(7),
+            AdminFilterParam::Int(3),
+            AdminFilterParam::Text("2027-01-01".to_string()),
+            AdminFilterParam::Text("2027-01-31".to_string()),
+        ],
+        "绑定参数顺序必须与子句占位符顺序一致"
+    );
+}
+
+#[test]
+fn admin_post_filter_normalized_drops_blank_and_all_values() {
+    let filter = AdminPostFilter {
+        post_type: "post".to_string(),
+        status: Some(" all ".to_string()),
+        keyword: Some("   ".to_string()),
+        author_id: None,
+        term_id: None,
+        after_date: Some(String::new()),
+        before_date: None,
+    };
+    let normalized = filter.normalized();
+    assert_eq!(normalized.status, None, "all 应视为不过滤");
+    assert_eq!(normalized.keyword, None, "空白关键词应被丢掉");
+    assert_eq!(normalized.after_date, None, "空日期应被丢掉");
+    assert!(!normalized.has_extra_conditions());
+
+    let with_keyword = AdminPostFilter {
+        post_type: "post".to_string(),
+        keyword: Some(" 命中 ".to_string()),
+        ..Default::default()
+    }
+    .normalized();
+    assert_eq!(with_keyword.keyword.as_deref(), Some("命中"));
+    assert!(with_keyword.has_extra_conditions());
+}
+
+#[tokio::test]
+async fn admin_post_filter_narrows_list_and_count_consistently() {
+    let repo = sqlite_repo().await;
+
+    let make = |slug: &str, title: &str, status: &str, terms: Vec<i64>| PostWriteRequest {
+        title: title.to_string(),
+        content: format!("正文 {slug}"),
+        excerpt: String::new(),
+        slug: slug.to_string(),
+        status: status.to_string(),
+        post_type: "post".to_string(),
+        author_id: Some(1),
+        comment_status: "open".to_string(),
+        terms,
+        parent_id: None,
+        menu_order: None,
+        thumbnail_id: None,
+        scheduled_at: None,
+    };
+    let category_id = repo
+        .list_admin_terms(Some("category"))
+        .await
+        .expect("分类读取失败")
+        .first()
+        .map(|term| term.id)
+        .unwrap_or(0);
+    let marked = repo
+        .upsert_post(&make(
+            "filter-mark-a",
+            "筛选标记甲",
+            "draft",
+            vec![category_id],
+        ))
+        .await
+        .expect("新建筛选样本失败");
+    let plain = repo
+        .upsert_post(&make("filter-mark-b", "普通样本乙", "publish", vec![]))
+        .await
+        .expect("新建对照样本失败");
+
+    let base = AdminPostFilter {
+        post_type: "post".to_string(),
+        ..Default::default()
+    };
+
+    let keyword = AdminPostFilter {
+        keyword: Some("筛选标记甲".to_string()),
+        ..base.clone()
+    }
+    .normalized();
+    let rows = repo
+        .list_admin_posts_filtered(&keyword, 10, 0)
+        .await
+        .expect("关键词筛选读取失败");
+    let total = repo
+        .count_admin_posts_filtered(&keyword)
+        .await
+        .expect("关键词筛选计数失败");
+    assert_eq!(rows.len() as i64, total, "筛选后列表条数应与计数一致");
+    assert!(
+        rows.iter().any(|post| post.id == marked),
+        "关键词应命中样本"
+    );
+    assert!(
+        !rows.iter().any(|post| post.id == plain),
+        "关键词不应命中对照样本"
+    );
+
+    let draft = AdminPostFilter {
+        status: Some("draft".to_string()),
+        ..base.clone()
+    }
+    .normalized();
+    let rows = repo
+        .list_admin_posts_filtered(&draft, 50, 0)
+        .await
+        .expect("状态筛选读取失败");
+    assert!(rows.iter().all(|post| post.status == "draft"));
+    assert!(rows.iter().any(|post| post.id == marked));
+
+    let nobody = AdminPostFilter {
+        author_id: Some(999_999),
+        ..base.clone()
+    }
+    .normalized();
+    let rows = repo
+        .list_admin_posts_filtered(&nobody, 50, 0)
+        .await
+        .expect("作者筛选读取失败");
+    assert!(rows.is_empty(), "不存在的作者不应命中任何文章");
+
+    if category_id > 0 {
+        let by_term = AdminPostFilter {
+            term_id: Some(category_id),
+            ..base.clone()
+        }
+        .normalized();
+        let rows = repo
+            .list_admin_posts_filtered(&by_term, 50, 0)
+            .await
+            .expect("分类筛选读取失败");
+        let total = repo
+            .count_admin_posts_filtered(&by_term)
+            .await
+            .expect("分类筛选计数失败");
+        assert_eq!(rows.len() as i64, total);
+        assert!(rows.iter().any(|post| post.id == marked));
+    }
+
+    let future = AdminPostFilter {
+        after_date: Some("2999-01-01".to_string()),
+        ..base.clone()
+    }
+    .normalized();
+    let rows = repo
+        .list_admin_posts_filtered(&future, 50, 0)
+        .await
+        .expect("日期筛选读取失败");
+    assert!(rows.is_empty(), "未来下界不应命中");
+
+    repo.delete_post_permanently(marked)
+        .await
+        .expect("清理筛选样本失败");
+    repo.delete_post_permanently(plain)
+        .await
+        .expect("清理对照样本失败");
+}
+#[test]
+fn admin_user_filter_clause_covers_keyword_and_role() {
+    let filter = AdminUserFilter {
+        keyword: Some("ad".to_string()),
+        role: Some("editor".to_string()),
+    };
+    let (clause, params) =
+        admin_user_filter_clause("wp_users", "wp_usermeta", "wp_capabilities", &filter);
+
+    assert!(clause.starts_with("WHERE 1 = 1"));
+    assert!(clause.contains("user_login LIKE ? ESCAPE '!'"));
+    assert!(clause.contains("user_email LIKE ? ESCAPE '!'"));
+    assert!(clause.contains("display_name LIKE ? ESCAPE '!'"));
+    assert!(clause.contains("EXISTS (SELECT 1 FROM wp_usermeta um"));
+    assert!(clause.contains("um.meta_key = ?"));
+    assert_eq!(
+        params,
+        vec![
+            AdminFilterParam::Text("%ad%".to_string()),
+            AdminFilterParam::Text("%ad%".to_string()),
+            AdminFilterParam::Text("%ad%".to_string()),
+            AdminFilterParam::Text("wp_capabilities".to_string()),
+            AdminFilterParam::Text("%\"editor\"%".to_string()),
+        ]
+    );
+
+    let (empty_clause, empty_params) = admin_user_filter_clause(
+        "wp_users",
+        "wp_usermeta",
+        "wp_capabilities",
+        &AdminUserFilter::default(),
+    );
+    assert_eq!(empty_clause, "WHERE 1 = 1");
+    assert!(empty_params.is_empty());
+
+    let normalized = AdminUserFilter {
+        keyword: Some("  ".to_string()),
+        role: Some(" all ".to_string()),
+    }
+    .normalized();
+    assert_eq!(normalized.keyword, None);
+    assert_eq!(normalized.role.as_deref(), Some("all"));
+    assert!(normalized.has_extra_conditions());
+}
+
+#[tokio::test]
+async fn admin_user_filter_paginates_and_delete_reassigns_posts() {
+    let repo = sqlite_repo().await;
+    let new_user = |login: &str, email: &str, role: &str| NewAdminUser {
+        user_login: login.to_string(),
+        user_email: email.to_string(),
+        display_name: format!("显示名 {login}"),
+        password_hash: "$P$BL3.D7YbVkiv1TpUhQyyXtDGn.25O.0".to_string(),
+        roles: vec![role.to_string()],
+    };
+
+    let author_id = repo
+        .create_admin_user(&new_user(
+            "u-filter-author",
+            "u-filter-author@example.test",
+            "author",
+        ))
+        .await
+        .expect("新建作者用户失败");
+    let editor_id = repo
+        .create_admin_user(&new_user(
+            "u-filter-editor",
+            "u-filter-editor@example.test",
+            "editor",
+        ))
+        .await
+        .expect("新建编辑用户失败");
+
+    // 关键词 + 分页：只取 1 条，总数应仍为 2。
+    let keyword = AdminUserFilter {
+        keyword: Some("u-filter-".to_string()),
+        role: None,
+    }
+    .normalized();
+    let total = repo
+        .count_users_filtered(&keyword)
+        .await
+        .expect("用户筛选计数失败");
+    assert_eq!(total, 2);
+    let page_one = repo
+        .list_users_filtered(&keyword, 1, 0)
+        .await
+        .expect("用户筛选首页失败");
+    let page_two = repo
+        .list_users_filtered(&keyword, 1, 1)
+        .await
+        .expect("用户筛选次页失败");
+    assert_eq!(page_one.len(), 1);
+    assert_eq!(page_two.len(), 1);
+    assert_ne!(page_one[0].id, page_two[0].id, "分页两页应是不同用户");
+
+    // 角色筛选：只命中 editor。
+    let by_role = AdminUserFilter {
+        keyword: None,
+        role: Some("editor".to_string()),
+    }
+    .normalized();
+    let editors = repo
+        .list_users_filtered(&by_role, 10, 0)
+        .await
+        .expect("角色筛选失败");
+    assert_eq!(editors.len(), 1);
+    assert_eq!(editors[0].id, editor_id);
+
+    // 删除 + 内容转移：作者的文章改归 editor。
+    let post = repo
+        .upsert_post(&PostWriteRequest {
+            title: "待转移文章".to_string(),
+            content: "正文".to_string(),
+            excerpt: String::new(),
+            slug: "reassign-sample".to_string(),
+            status: "draft".to_string(),
+            post_type: "post".to_string(),
+            author_id: Some(author_id),
+            comment_status: "open".to_string(),
+            terms: vec![],
+            parent_id: None,
+            menu_order: None,
+            thumbnail_id: None,
+            scheduled_at: None,
+        })
+        .await
+        .expect("新建待转移文章失败");
+
+    repo.delete_user(author_id, Some(editor_id))
+        .await
+        .expect("删除用户并转移内容失败");
+    let moved = repo
+        .get_post_by_id(post)
+        .await
+        .expect("回读文章失败")
+        .expect("文章应保留");
+    assert_eq!(moved.author_id, editor_id, "文章作者应转移给接收者");
+    assert!(
+        repo.list_admin_users()
+            .await
+            .expect("读取用户列表失败")
+            .iter()
+            .all(|user| user.id != author_id),
+        "被删用户不应再出现在列表里"
+    );
+    let repeat = repo
+        .delete_user(author_id, None)
+        .await
+        .expect_err("重复删除应报错");
+    assert!(
+        matches!(repeat, RepoError::NotFound(_)),
+        "重复删除应返回 NotFound，实际 {repeat:?}"
+    );
+    assert!(
+        repo.delete_user(editor_id, Some(editor_id)).await.is_err(),
+        "不能把内容转移给自己"
+    );
+
+    // 内容保留为无主：删除后文章仍在，作者归零。
+    repo.delete_user(editor_id, None)
+        .await
+        .expect("删除编辑用户失败");
+    let orphaned = repo
+        .get_post_by_id(post)
+        .await
+        .expect("回读无主文章失败")
+        .expect("文章应保留");
+    assert_eq!(orphaned.author_id, 0, "不指定接收者时作者应归零");
+
+    repo.delete_post_permanently(post)
+        .await
+        .expect("清理样本文章失败");
+}

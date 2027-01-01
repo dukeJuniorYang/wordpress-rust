@@ -43,6 +43,161 @@ fn post_status_clause(status: Option<&str>) -> &'static str {
     }
 }
 
+/// 后台用户列表筛选条件（对齐 WP `users.php?s=` / `role=`）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdminUserFilter {
+    /// 关键词：登录名 / 邮箱 / 显示名 LIKE。
+    pub keyword: Option<String>,
+    /// 角色名（如 `administrator`），按 `wp_capabilities` 元值匹配。
+    pub role: Option<String>,
+}
+
+impl AdminUserFilter {
+    /// 归一化：去空白关键词与空白角色，空值等价不过滤。
+    pub fn normalized(mut self) -> Self {
+        self.keyword = self
+            .keyword
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self.role = self
+            .role
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self
+    }
+
+    pub fn has_extra_conditions(&self) -> bool {
+        self.keyword.is_some() || self.role.is_some()
+    }
+}
+
+/// 拼出后台用户列表的 `WHERE` 子句与绑定参数；列表与计数共用，保证口径一致。
+///
+/// 角色筛选走 `EXISTS (usermeta)`：PHP 序列化里角色名以 `"role";b:1` 形式出现，
+/// 因此按 `%"role"%` 做 LIKE 匹配（与 `wp_capability_roles` 的解析口径一致）。
+fn admin_user_filter_clause(
+    users: &str,
+    usermeta: &str,
+    capabilities_key: &str,
+    filter: &AdminUserFilter,
+) -> (String, Vec<AdminFilterParam>) {
+    let mut clause = String::from("WHERE 1 = 1");
+    let mut params: Vec<AdminFilterParam> = Vec::new();
+    if let Some(keyword) = filter.keyword.as_deref() {
+        clause.push_str(
+            " AND (user_login LIKE ? ESCAPE '!' OR user_email LIKE ? ESCAPE '!' OR display_name LIKE ? ESCAPE '!')",
+        );
+        let like = format!("%{}%", escape_like(keyword));
+        params.push(AdminFilterParam::Text(like.clone()));
+        params.push(AdminFilterParam::Text(like.clone()));
+        params.push(AdminFilterParam::Text(like));
+    }
+    if let Some(role) = filter.role.as_deref() {
+        clause.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM {usermeta} um WHERE um.user_id = {users}.ID AND um.meta_key = ? AND um.meta_value LIKE ? ESCAPE '!')"
+        ));
+        params.push(AdminFilterParam::Text(capabilities_key.to_string()));
+        params.push(AdminFilterParam::Text(format!("%\"{role}\"%")));
+    }
+    (clause, params)
+}
+
+/// 后台文章列表筛选条件（对齐 WP `edit.php` 的 `s` / `author` / `cat` / `post_status` 组合）。
+///
+/// `status` 传 `Some("all")` 或 `None` 都表示不按状态过滤；关键词按标题 + 正文 LIKE 匹配，
+/// 与前台搜索同一转义口径（见 [`escape_like`]）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AdminPostFilter {
+    pub post_type: String,
+    pub status: Option<String>,
+    pub keyword: Option<String>,
+    pub author_id: Option<i64>,
+    pub term_id: Option<i64>,
+    /// `post_date` 下界（含），`YYYY-MM-DD` 或 `YYYY-MM-DD HH:MM:SS` 字符串按字面量比较。
+    pub after_date: Option<String>,
+    /// `post_date` 上界（含）。
+    pub before_date: Option<String>,
+}
+
+impl AdminPostFilter {
+    /// 归一化：去空白关键词、把 `all` 状态当不过滤。
+    pub fn normalized(mut self) -> Self {
+        self.status = self
+            .status
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "all");
+        self.keyword = self
+            .keyword
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        self.after_date = self
+            .after_date
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty());
+        self.before_date = self
+            .before_date
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty());
+        self
+    }
+
+    /// 是否带了任何附加筛选（除类型之外），供 UI 判断是否显示「清除筛选」。
+    pub fn has_extra_conditions(&self) -> bool {
+        self.status.is_some()
+            || self.keyword.is_some()
+            || self.author_id.is_some()
+            || self.term_id.is_some()
+            || self.after_date.is_some()
+            || self.before_date.is_some()
+    }
+}
+
+/// 筛选子句的绑定参数；SQLite / MySQL 两侧按顺序 bind。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AdminFilterParam {
+    Text(String),
+    Int(i64),
+}
+
+/// 拼出后台文章列表的 `WHERE` 子句与绑定参数；列表与计数共用同一份，保证口径一致。
+fn admin_post_filter_clause(
+    posts: &str,
+    term_relationships: &str,
+    filter: &AdminPostFilter,
+) -> (String, Vec<AdminFilterParam>) {
+    let mut clause = String::from("WHERE post_type = ?");
+    let mut params = vec![AdminFilterParam::Text(filter.post_type.clone())];
+    if let Some(status) = filter.status.as_deref() {
+        clause.push_str(" AND post_status = ?");
+        params.push(AdminFilterParam::Text(status.to_string()));
+    }
+    if let Some(keyword) = filter.keyword.as_deref() {
+        clause.push_str(" AND (post_title LIKE ? ESCAPE '!' OR post_content LIKE ? ESCAPE '!')");
+        let like = format!("%{}%", escape_like(keyword));
+        params.push(AdminFilterParam::Text(like.clone()));
+        params.push(AdminFilterParam::Text(like));
+    }
+    if let Some(author_id) = filter.author_id {
+        clause.push_str(" AND post_author = ?");
+        params.push(AdminFilterParam::Int(author_id));
+    }
+    if let Some(term_id) = filter.term_id {
+        clause.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM {term_relationships} tr WHERE tr.object_id = {posts}.ID AND tr.term_taxonomy_id = ?)"
+        ));
+        params.push(AdminFilterParam::Int(term_id));
+    }
+    if let Some(after) = filter.after_date.as_deref() {
+        clause.push_str(" AND post_date >= ?");
+        params.push(AdminFilterParam::Text(after.to_string()));
+    }
+    if let Some(before) = filter.before_date.as_deref() {
+        clause.push_str(" AND post_date <= ?");
+        params.push(AdminFilterParam::Text(before.to_string()));
+    }
+    (clause, params)
+}
+
 /// 转义 LIKE 模式中的转义符、`%`、`_`，配合 SQL `ESCAPE '!'` 使关键词按字面量匹配，
 /// 避免关键词里的通配符被解释为模式符号。转义符选用普通字符 `!`，规避 SQLite 对
 /// 反斜杠字面量长度的校验差异。
@@ -377,6 +532,20 @@ pub trait Repo: Send + Sync {
     async fn upsert_user_meta(&self, user_id: i64, key: &str, value: &str) -> RepoResult<()>;
     /// 后台用户列表（只读视图，不含密码哈希）；角色取自 `wp_capabilities` 元键。
     async fn list_admin_users(&self) -> RepoResult<Vec<AdminUserView>>;
+    /// 后台用户列表（分页 + 关键词 + 角色筛选），口径对齐 WP `users.php?s=` / `role=`。
+    async fn list_users_filtered(
+        &self,
+        filter: &AdminUserFilter,
+        limit: i64,
+        offset: i64,
+    ) -> RepoResult<Vec<AdminUserView>>;
+    /// 后台用户列表筛选后的总数；与 [`Self::list_users_filtered`] 同一口径。
+    async fn count_users_filtered(&self, filter: &AdminUserFilter) -> RepoResult<i64>;
+    /// 删除用户并处理其内容归属：`reassign_to` 为接收者 ID 时转移文章作者，
+    /// 为 `None` 时把 `post_author` 归零（内容保留、按「未命名作者」展示，不误删数据）。
+    ///
+    /// 用户不存在返回 NotFound；接收者不存在返回 InvalidInput。
+    async fn delete_user(&self, user_id: i64, reassign_to: Option<i64>) -> RepoResult<()>;
     /// 判定登录名是否已被占用（新建时查重）。
     async fn admin_user_login_taken(&self, login: &str) -> RepoResult<bool>;
     /// 判定邮箱是否已被占用（新建 / 注册时查重）。
@@ -435,6 +604,16 @@ pub trait Repo: Send + Sync {
     ) -> RepoResult<Vec<PostRow>>;
     /// 后台文章列表总数；与 [`Self::list_admin_posts`] 同一类型 / 状态筛选口径。
     async fn count_admin_posts(&self, post_type: &str, status: Option<&str>) -> RepoResult<i64>;
+    /// 后台文章列表（带关键词 / 作者 / 分类筛选）：与 [`Self::count_admin_posts_filtered`]
+    /// 共用同一份 `WHERE` 口径，保证分页总数与当页条数一致。
+    async fn list_admin_posts_filtered(
+        &self,
+        filter: &AdminPostFilter,
+        limit: i64,
+        offset: i64,
+    ) -> RepoResult<Vec<PostRow>>;
+    /// 后台文章列表筛选后的总数。
+    async fn count_admin_posts_filtered(&self, filter: &AdminPostFilter) -> RepoResult<i64>;
     async fn get_post_by_id(&self, post_id: i64) -> RepoResult<Option<PostRow>>;
     async fn upsert_post(&self, request: &PostWriteRequest) -> RepoResult<i64>;
     async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> RepoResult<()>;
@@ -1617,6 +1796,133 @@ impl Repo for MysqlRepo {
         }
         Ok(users)
     }
+    async fn list_users_filtered(
+        &self,
+        filter: &AdminUserFilter,
+        limit: i64,
+        offset: i64,
+    ) -> RepoResult<Vec<AdminUserView>> {
+        let capabilities_key = capabilities_meta_key(&self.usermeta);
+        let (clause, params) =
+            admin_user_filter_clause(&self.users, &self.usermeta, &capabilities_key, filter);
+        let sql = format!(
+            "SELECT CAST(ID AS SIGNED) AS id, user_login, user_email, display_name, user_nicename FROM {users} {clause} ORDER BY ID ASC LIMIT ? OFFSET ?",
+            users = self.users,
+            clause = clause,
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for param in params {
+            query = match param {
+                AdminFilterParam::Text(value) => query.bind(value),
+                AdminFilterParam::Int(value) => query.bind(value),
+            };
+        }
+        let rows = query.bind(limit).bind(offset).fetch_all(&self.pool).await?;
+        let mut users = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: i64 = row.try_get("id")?;
+            let roles = match self.user_capabilities_meta(id).await? {
+                Some(meta) => wp_capability_roles(&meta),
+                None => Vec::new(),
+            };
+            let meta = self.author_display_meta(id).await?;
+            users.push(AdminUserView {
+                id,
+                user_login: row.try_get("user_login")?,
+                user_email: row.try_get("user_email")?,
+                display_name: row.try_get("display_name")?,
+                user_nicename: row.try_get("user_nicename")?,
+                roles,
+                nickname: meta.get("nickname").cloned().unwrap_or_default(),
+                first_name: meta.get("first_name").cloned().unwrap_or_default(),
+                last_name: meta.get("last_name").cloned().unwrap_or_default(),
+                description: meta.get("description").cloned().unwrap_or_default(),
+            });
+        }
+        Ok(users)
+    }
+
+    async fn count_users_filtered(&self, filter: &AdminUserFilter) -> RepoResult<i64> {
+        let capabilities_key = capabilities_meta_key(&self.usermeta);
+        let (clause, params) =
+            admin_user_filter_clause(&self.users, &self.usermeta, &capabilities_key, filter);
+        let sql = format!(
+            "SELECT COUNT(*) AS total FROM {users} {clause}",
+            users = self.users,
+            clause = clause,
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for param in params {
+            query = match param {
+                AdminFilterParam::Text(value) => query.bind(value),
+                AdminFilterParam::Int(value) => query.bind(value),
+            };
+        }
+        let row = query.fetch_one(&self.pool).await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total)
+    }
+
+    async fn delete_user(&self, user_id: i64, reassign_to: Option<i64>) -> RepoResult<()> {
+        let count_sql = format!(
+            "SELECT COUNT(*) AS total FROM {users} WHERE ID = ?",
+            users = self.users,
+        );
+        let existing = sqlx::query(sqlx::AssertSqlSafe(count_sql.clone()))
+            .bind(user_id)
+            .fetch_one(&self.pool)
+            .await?;
+        let total: i64 = existing.try_get("total")?;
+        if total == 0 {
+            return Err(RepoError::NotFound("用户不存在".to_string()));
+        }
+        if let Some(target) = reassign_to {
+            if target == user_id {
+                return Err(RepoError::InvalidInput(
+                    "不能把内容转移给被删除的用户".to_string(),
+                ));
+            }
+            let target_row = sqlx::query(sqlx::AssertSqlSafe(count_sql))
+                .bind(target)
+                .fetch_one(&self.pool)
+                .await?;
+            let target_total: i64 = target_row.try_get("total")?;
+            if target_total == 0 {
+                return Err(RepoError::InvalidInput("接收内容的用户不存在".to_string()));
+            }
+        }
+
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {posts} SET post_author = ? WHERE post_author = ?",
+            posts = self.posts,
+        )))
+        .bind(reassign_to.unwrap_or(0))
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+        // 样例库可能缺 usermeta 表：缺表时跳过，不让删用户整体失败。
+        if let Err(err) = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {usermeta} WHERE user_id = ?",
+            usermeta = self.usermeta,
+        )))
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+            && !is_unknown_table_error(&err)
+        {
+            return Err(err.into());
+        }
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {users} WHERE ID = ?",
+            users = self.users,
+        )))
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
 
     async fn admin_user_login_taken(&self, login: &str) -> RepoResult<bool> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -2062,6 +2368,61 @@ impl Repo for MysqlRepo {
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(post_type);
         if let Some(status) = status {
             query = query.bind(status);
+        }
+        let row = query.fetch_one(&self.pool).await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total)
+    }
+
+    async fn list_admin_posts_filtered(
+        &self,
+        filter: &AdminPostFilter,
+        limit: i64,
+        offset: i64,
+    ) -> RepoResult<Vec<PostRow>> {
+        let (clause, params) =
+            admin_post_filter_clause(&self.posts, &self.term_relationships, filter);
+        let sql = format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            {clause}
+            ORDER BY post_modified DESC, ID DESC
+            LIMIT ? OFFSET ?
+            "#,
+            columns = post_select_columns_mysql(),
+            posts = self.posts,
+            clause = clause,
+        );
+        let mut query = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(sql));
+        for param in params {
+            query = match param {
+                AdminFilterParam::Text(value) => query.bind(value),
+                AdminFilterParam::Int(value) => query.bind(value),
+            };
+        }
+        let posts = query.bind(limit).bind(offset).fetch_all(&self.pool).await?;
+        Ok(posts)
+    }
+
+    async fn count_admin_posts_filtered(&self, filter: &AdminPostFilter) -> RepoResult<i64> {
+        let (clause, params) =
+            admin_post_filter_clause(&self.posts, &self.term_relationships, filter);
+        let sql = format!(
+            r#"
+            SELECT COUNT(*) AS total
+            FROM {posts}
+            {clause}
+            "#,
+            posts = self.posts,
+            clause = clause,
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for param in params {
+            query = match param {
+                AdminFilterParam::Text(value) => query.bind(value),
+                AdminFilterParam::Int(value) => query.bind(value),
+            };
         }
         let row = query.fetch_one(&self.pool).await?;
         let total: i64 = row.try_get("total")?;
@@ -4203,6 +4564,133 @@ impl Repo for SqliteRepo {
         }
         Ok(users)
     }
+    async fn list_users_filtered(
+        &self,
+        filter: &AdminUserFilter,
+        limit: i64,
+        offset: i64,
+    ) -> RepoResult<Vec<AdminUserView>> {
+        let capabilities_key = capabilities_meta_key(&self.usermeta);
+        let (clause, params) =
+            admin_user_filter_clause(&self.users, &self.usermeta, &capabilities_key, filter);
+        let sql = format!(
+            "SELECT CAST(ID AS SIGNED) AS id, user_login, user_email, display_name, user_nicename FROM {users} {clause} ORDER BY ID ASC LIMIT ? OFFSET ?",
+            users = self.users,
+            clause = clause,
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for param in params {
+            query = match param {
+                AdminFilterParam::Text(value) => query.bind(value),
+                AdminFilterParam::Int(value) => query.bind(value),
+            };
+        }
+        let rows = query.bind(limit).bind(offset).fetch_all(&self.pool).await?;
+        let mut users = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: i64 = row.try_get("id")?;
+            let roles = match self.user_capabilities_meta(id).await? {
+                Some(meta) => wp_capability_roles(&meta),
+                None => Vec::new(),
+            };
+            let meta = self.author_display_meta(id).await?;
+            users.push(AdminUserView {
+                id,
+                user_login: row.try_get("user_login")?,
+                user_email: row.try_get("user_email")?,
+                display_name: row.try_get("display_name")?,
+                user_nicename: row.try_get("user_nicename")?,
+                roles,
+                nickname: meta.get("nickname").cloned().unwrap_or_default(),
+                first_name: meta.get("first_name").cloned().unwrap_or_default(),
+                last_name: meta.get("last_name").cloned().unwrap_or_default(),
+                description: meta.get("description").cloned().unwrap_or_default(),
+            });
+        }
+        Ok(users)
+    }
+
+    async fn count_users_filtered(&self, filter: &AdminUserFilter) -> RepoResult<i64> {
+        let capabilities_key = capabilities_meta_key(&self.usermeta);
+        let (clause, params) =
+            admin_user_filter_clause(&self.users, &self.usermeta, &capabilities_key, filter);
+        let sql = format!(
+            "SELECT COUNT(*) AS total FROM {users} {clause}",
+            users = self.users,
+            clause = clause,
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for param in params {
+            query = match param {
+                AdminFilterParam::Text(value) => query.bind(value),
+                AdminFilterParam::Int(value) => query.bind(value),
+            };
+        }
+        let row = query.fetch_one(&self.pool).await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total)
+    }
+
+    async fn delete_user(&self, user_id: i64, reassign_to: Option<i64>) -> RepoResult<()> {
+        let count_sql = format!(
+            "SELECT COUNT(*) AS total FROM {users} WHERE ID = ?",
+            users = self.users,
+        );
+        let existing = sqlx::query(sqlx::AssertSqlSafe(count_sql.clone()))
+            .bind(user_id)
+            .fetch_one(&self.pool)
+            .await?;
+        let total: i64 = existing.try_get("total")?;
+        if total == 0 {
+            return Err(RepoError::NotFound("用户不存在".to_string()));
+        }
+        if let Some(target) = reassign_to {
+            if target == user_id {
+                return Err(RepoError::InvalidInput(
+                    "不能把内容转移给被删除的用户".to_string(),
+                ));
+            }
+            let target_row = sqlx::query(sqlx::AssertSqlSafe(count_sql))
+                .bind(target)
+                .fetch_one(&self.pool)
+                .await?;
+            let target_total: i64 = target_row.try_get("total")?;
+            if target_total == 0 {
+                return Err(RepoError::InvalidInput("接收内容的用户不存在".to_string()));
+            }
+        }
+
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {posts} SET post_author = ? WHERE post_author = ?",
+            posts = self.posts,
+        )))
+        .bind(reassign_to.unwrap_or(0))
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+        // 样例库可能缺 usermeta 表：缺表时跳过，不让删用户整体失败。
+        if let Err(err) = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {usermeta} WHERE user_id = ?",
+            usermeta = self.usermeta,
+        )))
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+            && !is_unknown_table_error(&err)
+        {
+            return Err(err.into());
+        }
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {users} WHERE ID = ?",
+            users = self.users,
+        )))
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
 
     async fn admin_user_login_taken(&self, login: &str) -> RepoResult<bool> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -4626,6 +5114,61 @@ impl Repo for SqliteRepo {
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(post_type);
         if let Some(status) = status {
             query = query.bind(status);
+        }
+        let row = query.fetch_one(&self.pool).await?;
+        let total: i64 = row.try_get("total")?;
+        Ok(total)
+    }
+
+    async fn list_admin_posts_filtered(
+        &self,
+        filter: &AdminPostFilter,
+        limit: i64,
+        offset: i64,
+    ) -> RepoResult<Vec<PostRow>> {
+        let (clause, params) =
+            admin_post_filter_clause(&self.posts, &self.term_relationships, filter);
+        let sql = format!(
+            r#"
+            SELECT {columns}
+            FROM {posts}
+            {clause}
+            ORDER BY post_modified DESC, ID DESC
+            LIMIT ? OFFSET ?
+            "#,
+            columns = post_select_columns(),
+            posts = self.posts,
+            clause = clause,
+        );
+        let mut query = sqlx::query_as::<_, PostRow>(sqlx::AssertSqlSafe(sql));
+        for param in params {
+            query = match param {
+                AdminFilterParam::Text(value) => query.bind(value),
+                AdminFilterParam::Int(value) => query.bind(value),
+            };
+        }
+        let posts = query.bind(limit).bind(offset).fetch_all(&self.pool).await?;
+        Ok(posts)
+    }
+
+    async fn count_admin_posts_filtered(&self, filter: &AdminPostFilter) -> RepoResult<i64> {
+        let (clause, params) =
+            admin_post_filter_clause(&self.posts, &self.term_relationships, filter);
+        let sql = format!(
+            r#"
+            SELECT COUNT(*) AS total
+            FROM {posts}
+            {clause}
+            "#,
+            posts = self.posts,
+            clause = clause,
+        );
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for param in params {
+            query = match param {
+                AdminFilterParam::Text(value) => query.bind(value),
+                AdminFilterParam::Int(value) => query.bind(value),
+            };
         }
         let row = query.fetch_one(&self.pool).await?;
         let total: i64 = row.try_get("total")?;
