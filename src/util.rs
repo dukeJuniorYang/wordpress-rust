@@ -354,6 +354,63 @@ pub fn build_post_permalink(
     }
 }
 
+/// 按 `permalink_structure` 把请求路径段解析回文章 slug，用于服务日期型 / 自定义结构。
+///
+/// 支持结构与生成侧一致的标签：`%year%`（4 位数字）、`%monthnum%` / `%day%`（1–2 位数字）、
+/// `%postname%` / `%pagename%`（必须是最后一段）。出现未支持标签（`%category%` / `%author%` /
+/// `%post_id%`）、单段里混排标签与字面量、日期段不是数字、段数与结构不一致时返回 `None`，
+/// 由调用方继续走归档匹配或 404。
+///
+/// 与 WP 的差异：WP 会校验日期段是否与文章日期一致并对错误链接做 301 规范化；这里只按 slug
+/// 定位文章，日期段仅作形态校验（避免历史链接失效）。
+pub fn permalink_slug_from_segments(structure: &str, segments: &[&str]) -> Option<String> {
+    let structure = structure.trim();
+    if structure.is_empty() || !structure.contains('%') {
+        return None;
+    }
+    let parts: Vec<&str> = structure
+        .split('/')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() != segments.len() {
+        return None;
+    }
+    let mut slug: Option<String> = None;
+    for (index, part) in parts.iter().enumerate() {
+        let segment = segments[index];
+        let is_last = index + 1 == parts.len();
+        match *part {
+            "%year%" => {
+                if segment.len() != 4 || !segment.chars().all(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+            }
+            "%monthnum%" | "%day%" => {
+                if segment.is_empty()
+                    || segment.len() > 2
+                    || !segment.chars().all(|c| c.is_ascii_digit())
+                {
+                    return None;
+                }
+            }
+            "%postname%" | "%pagename%" => {
+                if !is_last || segment.is_empty() {
+                    return None;
+                }
+                slug = Some(segment.to_string());
+            }
+            tag if tag.contains('%') => return None,
+            literal => {
+                if segment != literal {
+                    return None;
+                }
+            }
+        }
+    }
+    slug
+}
+
 /// 列表分页导航；仅一页时返回空串。`base_path` 为分页链接前缀（不含查询串），`query_key` 为筛选关键词参数名。
 pub fn render_pagination(
     page: i64,
@@ -721,7 +778,7 @@ pub fn resolve_client_ip(remote: &str, xff: Option<&str>, trusted: &[String]) ->
 mod slug_tests {
     use super::{
         DiffTag, InlineTag, SLUG_MAX_LEN, build_post_permalink, diff_inline, diff_lines,
-        diff_lines_inline, normalize_path_slug, sanitize_slug,
+        diff_lines_inline, normalize_path_slug, permalink_slug_from_segments, sanitize_slug,
     };
 
     #[test]
@@ -883,6 +940,67 @@ mod slug_tests {
             "2026-12-20 09:30:00",
         );
         assert_eq!(url, "http://localhost/2026/foo-bar");
+    }
+
+    #[test]
+    fn permalink_slug_parses_supported_structures() {
+        // 日期结构 4 段（生成侧用本地日期，月/日不补零）。
+        assert_eq!(
+            permalink_slug_from_segments(
+                "/%year%/%monthnum%/%day%/%postname%/",
+                &["2027", "1", "2", "hello-rust"]
+            ),
+            Some("hello-rust".to_string())
+        );
+        // 年 + slug、年 + 月 + slug 也可解析。
+        assert_eq!(
+            permalink_slug_from_segments("/%year%/%postname%/", &["2027", "hello-rust"]),
+            Some("hello-rust".to_string())
+        );
+        assert_eq!(
+            permalink_slug_from_segments(
+                "/%year%/%monthnum%/%postname%/",
+                &["2027", "12", "hello-rust"]
+            ),
+            Some("hello-rust".to_string())
+        );
+        // 字面量前缀参与比对。
+        assert_eq!(
+            permalink_slug_from_segments("/blog/%postname%/", &["blog", "hello-rust"]),
+            Some("hello-rust".to_string())
+        );
+    }
+
+    #[test]
+    fn permalink_slug_rejects_mismatched_paths() {
+        let structure = "/%year%/%monthnum%/%day%/%postname%/";
+        // 日期段不是数字。
+        assert_eq!(
+            permalink_slug_from_segments(structure, &["20x7", "1", "2", "hello"]),
+            None
+        );
+        // 段数不一致。
+        assert_eq!(
+            permalink_slug_from_segments(structure, &["2027", "1", "2"]),
+            None
+        );
+        // 字面量不匹配。
+        assert_eq!(
+            permalink_slug_from_segments("/blog/%postname%/", &["news", "hello"]),
+            None
+        );
+        // 未支持标签（%post_id% / %category%）与 tag 混排一律不解。
+        assert_eq!(permalink_slug_from_segments("/%post_id%/", &["12"]), None);
+        assert_eq!(
+            permalink_slug_from_segments("/%category%/%postname%/", &["news", "hello"]),
+            None
+        );
+        // Post name 结构与 Plain 结构不走这条解析（分别由 /{slug} 与 ?p=ID 负责）。
+        assert_eq!(
+            permalink_slug_from_segments("/%postname%/", &["hello"]),
+            Some("hello".to_string())
+        );
+        assert_eq!(permalink_slug_from_segments("", &["hello"]), None);
     }
 
     #[test]
