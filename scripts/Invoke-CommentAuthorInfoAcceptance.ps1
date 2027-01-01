@@ -69,6 +69,26 @@ function Get-TextScalar([string]$sql) {
     return $line.Trim()
 }
 
+function Get-Option([string]$name) {
+    $line = Invoke-MysqlSql "SELECT option_value FROM ${TablePrefix}options WHERE option_name='$name';" | Select-Object -Last 1
+    if ($null -eq $line) { return $null }
+    return $line.Trim()
+}
+
+function Set-Option([string]$name, [string]$value) {
+    $escaped = $value.Replace("'", "''")
+    Invoke-MysqlSql "INSERT INTO ${TablePrefix}options (option_name, option_value, autoload) VALUES ('$name', '$escaped', 'yes') ON DUPLICATE KEY UPDATE option_value=VALUES(option_value);" | Out-Null
+}
+
+function Restore-Option([string]$name, $original) {
+    if ($null -eq $original) {
+        Invoke-MysqlSql "DELETE FROM ${TablePrefix}options WHERE option_name='$name';" | Out-Null
+    } else {
+        $escaped = $original.Replace("'", "''")
+        Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='$escaped' WHERE option_name='$name';" | Out-Null
+    }
+}
+
 function Post-CommentForm([string]$slug, [string]$author, [string]$email, [string]$url, [string]$xff = "") {
     $body = "author=" + [uri]::EscapeDataString($author) +
         "&email=" + [uri]::EscapeDataString($email) +
@@ -96,6 +116,10 @@ $openPostId = Get-Scalar "SELECT ID FROM ${TablePrefix}posts WHERE post_name='$O
 $baselineCount = Get-Scalar "SELECT comment_count FROM ${TablePrefix}posts WHERE ID=$openPostId;"
 $dbDisplayName = Get-TextScalar "SELECT display_name FROM ${TablePrefix}users WHERE user_nicename='$AuthorNicename' LIMIT 1;"
 $usermetaExists = Get-Scalar "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='$DbName' AND table_name='${TablePrefix}usermeta';"
+$originalPreviouslyApproved = Get-Option "comment_previously_approved"
+# 关闭「曾批准作者豁免」：本脚本的临时访客无已批准历史，WP 默认开启时评论会入待审而不可见；
+# 待审口径由 Invoke-CommentExemptionAcceptance.ps1 覆盖，此处只验证落库与去敏。
+Set-Option "comment_previously_approved" "0"
 Write-Host "基线：评论 $baselineComments 条，文章 $openPostId 计数 $baselineCount，usermeta 表存在=$($usermetaExists -gt 0)"
 
 # 3. 作者回退链：API 容错返回 display_name（缺 usermeta 时不报错）
@@ -178,6 +202,7 @@ try {
     Invoke-MysqlSql "UPDATE ${TablePrefix}posts SET comment_count=$baselineCount WHERE ID=$openPostId;" | Out-Null
 } finally {
     Invoke-MysqlSql "UPDATE ${TablePrefix}posts SET comment_count=$baselineCount WHERE ID=$openPostId;" | Out-Null
+    Restore-Option "comment_previously_approved" $originalPreviouslyApproved
 }
 
 # 8. 基线回退核验

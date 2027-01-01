@@ -10,6 +10,9 @@
     4. 评论关闭文章提交返回 403；不存在文章提交返回 404；空字段返回 400；
     5. 清理：删除临时评论并把评论计数回退基线。
 
+  说明：本脚本测「新访客直过」通路，运行期显式关闭 `comment_previously_approved`（WP 默认开启时
+  无已批准历史的新访客应入待审，该口径由 Invoke-CommentExemptionAcceptance.ps1 覆盖），结束恢复原值。
+
   前置：服务已按真实库环境变量启动（默认 http://127.0.0.1:8080），MySQL 容器在运行。
   脚本不编译、不启动服务、不重建数据库；只做 HTTP 验收与临时数据清理回退。
 
@@ -71,6 +74,26 @@ function Get-ResponseHeader($response, [string]$name) {
     return $null
 }
 
+function Get-Option([string]$name) {
+    $line = Invoke-MysqlSql "SELECT option_value FROM ${TablePrefix}options WHERE option_name='$name';" | Select-Object -Last 1
+    if ($null -eq $line) { return $null }
+    return $line.Trim()
+}
+
+function Set-Option([string]$name, [string]$value) {
+    $escaped = $value.Replace("'", "''")
+    Invoke-MysqlSql "INSERT INTO ${TablePrefix}options (option_name, option_value, autoload) VALUES ('$name', '$escaped', 'yes') ON DUPLICATE KEY UPDATE option_value=VALUES(option_value);" | Out-Null
+}
+
+function Restore-Option([string]$name, $original) {
+    if ($null -eq $original) {
+        Invoke-MysqlSql "DELETE FROM ${TablePrefix}options WHERE option_name='$name';" | Out-Null
+    } else {
+        $escaped = $original.Replace("'", "''")
+        Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='$escaped' WHERE option_name='$name';" | Out-Null
+    }
+}
+
 function Post-CommentForm([string]$slug, [string]$author, [string]$content, [int64]$parentId = 0) {
     $body = "author=" + [uri]::EscapeDataString($author) + "&content=" + [uri]::EscapeDataString($content)
     if ($parentId -gt 0) { $body += "&comment_parent=" + $parentId }
@@ -91,6 +114,9 @@ try {
 $baselineComments = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}comments;"
 $openPostId = Get-Scalar "SELECT ID FROM ${TablePrefix}posts WHERE post_name='$OpenSlug';"
 $baselineCount = Get-Scalar "SELECT comment_count FROM ${TablePrefix}posts WHERE ID=$openPostId;"
+$originalPreviouslyApproved = Get-Option "comment_previously_approved"
+# 关闭「曾批准作者豁免」：本脚本验证的是无历史新访客直过通路（WP 默认开启时该场景应待审）。
+Set-Option "comment_previously_approved" "0"
 Write-Host "基线：评论 $baselineComments 条，开放文章 $openPostId 评论计数 $baselineCount"
 
 # 3. 详情页应展示评论表单
@@ -202,8 +228,9 @@ try {
     Invoke-MysqlSql "DELETE FROM ${TablePrefix}comments WHERE comment_author='$escapedOrphanAuthor' AND comment_content='$escapedOrphanContent';" | Out-Null
     Invoke-MysqlSql "UPDATE ${TablePrefix}posts SET comment_count=$baselineCount WHERE ID=$openPostId;" | Out-Null
 } finally {
-    # 即便中断也尝试回退计数，避免基线漂移
+    # 即便中断也尝试回退计数与豁免开关，避免基线漂移
     Invoke-MysqlSql "UPDATE ${TablePrefix}posts SET comment_count=$baselineCount WHERE ID=$openPostId;" | Out-Null
+    Restore-Option "comment_previously_approved" $originalPreviouslyApproved
 }
 
 # 11. 基线回退核验

@@ -767,33 +767,39 @@ impl CommentVerdict {
     }
 }
 
-/// 评论审核判定纯函数，口径按 WP `check_comment()`（项目已固定，见 docs/14 Q1）：
-/// 1. 手动审核开启 → 待审；
-/// 2. 外链标签数达 `comment_max_links` 阈值 → 待审；
-/// 3. 命中 `moderation_keys` 关键词 → 待审；
-/// 4. 以上都不命中 → 通过；
-/// 5. 命中 `disallowed_keys` → 覆盖标记为垃圾（即使前序判定已通过）。
-///
-/// `previously_approved` / `has_approved_history` 目前**不参与判定**：WP 的「曾批准作者豁免」
-/// 生效在 `wp_allow_comment()` 的豁免优先顺序里，而本项目沿用 `check_comment()` 顺序（手动审核
-/// 开启一律待审）。两个入参保留是为了后续复核该口径时不必再动签名，故以下划线命名。
+/// 评论审核判定纯函数，口径按 WP `check_comment()`（`wp-includes/comment.php`，2027-01-01 核对源码后收口）：
+/// 1. 命中 `disallowed_keys` → 垃圾（覆盖其余结果；WP 侧由 `wp_check_comment_disallowed_list()`
+///    先行判定 spam / trash）；
+/// 2. 手动审核开启（`comment_moderation`）→ 待审，豁免与已批准历史都不改变结果
+///    （WP 在此开关开启时直接 `return false`，不再往下走）；
+/// 3. 外链标签数达 `comment_max_links` 阈值 → 待审；
+/// 4. 命中 `moderation_keys` 关键词 → 待审（WP 中关键词检查在豁免分支之前，故豁免不能越过关键词）；
+/// 5. `comment_previously_approved` 开启（WP 默认为开）时，作者与邮箱均非空且存在已批准历史 → 通过；
+///    作者或邮箱为空、或无已批准历史 → 待审（WP 要求 `'' !== $author && '' !== $email` 才进入豁免分支，
+///    不满足时该分支直接返回 false）；
+/// 6. 豁免开关关闭 → 通过。
 ///
 /// 入参均已由调用方从站点选项与历史查询中取得，本函数不含 SQL / HTTP。
 #[allow(clippy::too_many_arguments)]
 pub fn decide_comment_verdict(
     moderation: bool,
-    _previously_approved: bool,
-    _has_approved_history: bool,
+    previously_approved: bool,
+    has_approved_history: bool,
+    has_author_and_email: bool,
     hits_moderation_key: bool,
     max_links: i64,
     link_count: usize,
     hits_disallowed: bool,
 ) -> CommentVerdict {
-    let needs_review =
-        moderation || (max_links > 0 && (link_count as i64) >= max_links) || hits_moderation_key;
     if hits_disallowed {
-        CommentVerdict::Spam
-    } else if needs_review {
+        return CommentVerdict::Spam;
+    }
+    let exempt_by_history = previously_approved && has_author_and_email && has_approved_history;
+    let needs_review = moderation
+        || (max_links > 0 && (link_count as i64) >= max_links)
+        || hits_moderation_key
+        || (previously_approved && !exempt_by_history);
+    if needs_review {
         CommentVerdict::Pending
     } else {
         CommentVerdict::Approved
@@ -957,29 +963,33 @@ mod tests {
     #[test]
     fn comment_verdict_moderation_holds_new_comment() {
         assert_eq!(
-            decide_comment_verdict(true, true, true, false, 0, 0, false),
+            decide_comment_verdict(true, true, true, true, false, 0, 0, false),
             CommentVerdict::Pending
         );
     }
 
     #[test]
     fn comment_verdict_moderation_ignores_history_exemption() {
-        // check_comment() 顺序：手动审核开启时一律待审，豁免开关与已批准历史都不改变结果。
+        // check_comment() 顺序：手动审核开启时一律待审，豁免开关、已批准历史、邮箱是否齐备都不改变结果。
         for previously_approved in [true, false] {
             for has_history in [true, false] {
-                assert_eq!(
-                    decide_comment_verdict(
-                        true,
-                        previously_approved,
-                        has_history,
-                        false,
-                        0,
-                        0,
-                        false
-                    ),
-                    CommentVerdict::Pending,
-                    "moderation=true 时必须待审（previously_approved={previously_approved}, history={has_history}）"
-                );
+                for has_author_and_email in [true, false] {
+                    assert_eq!(
+                        decide_comment_verdict(
+                            true,
+                            previously_approved,
+                            has_history,
+                            has_author_and_email,
+                            false,
+                            0,
+                            0,
+                            false
+                        ),
+                        CommentVerdict::Pending,
+                        "moderation=true 时必须待审（previously_approved={previously_approved}, \
+                         history={has_history}, identity={has_author_and_email}）"
+                    );
+                }
             }
         }
     }
@@ -987,27 +997,57 @@ mod tests {
     #[test]
     fn comment_verdict_moderation_key_hit_holds_comment() {
         assert_eq!(
-            decide_comment_verdict(false, true, true, true, 0, 0, false),
+            decide_comment_verdict(false, true, true, true, true, 0, 0, false),
             CommentVerdict::Pending
+        );
+    }
+
+    #[test]
+    fn comment_verdict_keyword_overrides_history_exemption() {
+        // WP 中关键词检查在豁免分支之前，命中关键词时已批准历史不能放行。
+        assert_eq!(
+            decide_comment_verdict(false, true, true, true, true, 0, 0, false),
+            CommentVerdict::Pending
+        );
+        // 同一历史在无关键词命中时通过，作为上一条的对照基线。
+        assert_eq!(
+            decide_comment_verdict(false, true, true, true, false, 0, 0, false),
+            CommentVerdict::Approved
         );
     }
 
     #[test]
     fn comment_verdict_returns_when_previously_approved() {
         assert_eq!(
-            decide_comment_verdict(false, true, true, false, 0, 0, false),
+            decide_comment_verdict(false, true, true, true, false, 0, 0, false),
             CommentVerdict::Approved
         );
     }
 
     #[test]
-    fn comment_verdict_approves_fresh_visitor_without_history() {
+    fn comment_verdict_holds_fresh_visitor_when_exemption_enabled() {
+        // WP 默认 `comment_previously_approved=1`：无已批准历史的新访客入待审。
         assert_eq!(
-            decide_comment_verdict(false, true, false, false, 0, 0, false),
+            decide_comment_verdict(false, true, false, true, false, 0, 0, false),
+            CommentVerdict::Pending
+        );
+        // 豁免开关关闭后，同样无历史的新访客直接通过。
+        assert_eq!(
+            decide_comment_verdict(false, false, false, true, false, 0, 0, false),
             CommentVerdict::Approved
         );
+    }
+
+    #[test]
+    fn comment_verdict_holds_when_author_or_email_missing() {
+        // WP 要求 author 与 email 均非空才进入豁免分支，缺一即待审（即便有已批准历史）。
         assert_eq!(
-            decide_comment_verdict(false, false, false, false, 0, 0, false),
+            decide_comment_verdict(false, true, true, false, false, 0, 0, false),
+            CommentVerdict::Pending
+        );
+        // 豁免开关关闭时缺邮箱不再影响判定。
+        assert_eq!(
+            decide_comment_verdict(false, false, true, false, false, 0, 0, false),
             CommentVerdict::Approved
         );
     }
@@ -1016,12 +1056,12 @@ mod tests {
     fn comment_verdict_over_link_limit_is_pending() {
         // 阈值 1，内容含 2 个锚点链接 → 待审。
         assert_eq!(
-            decide_comment_verdict(false, true, true, false, 1, 2, false),
+            decide_comment_verdict(false, true, true, true, false, 1, 2, false),
             CommentVerdict::Pending
         );
         // 阈值 0 关闭检查，2 个链接也通过。
         assert_eq!(
-            decide_comment_verdict(false, true, true, false, 0, 2, false),
+            decide_comment_verdict(false, true, true, true, false, 0, 2, false),
             CommentVerdict::Approved
         );
     }
@@ -1030,7 +1070,12 @@ mod tests {
     fn comment_verdict_disallowed_hit_overrides_to_spam() {
         // 前序判定已通过，disallowed 命中覆盖为垃圾。
         assert_eq!(
-            decide_comment_verdict(false, true, true, false, 0, 0, true),
+            decide_comment_verdict(false, true, true, true, false, 0, 0, true),
+            CommentVerdict::Spam
+        );
+        // 手动审核开启时也照样覆盖为垃圾。
+        assert_eq!(
+            decide_comment_verdict(true, true, true, true, false, 0, 0, true),
             CommentVerdict::Spam
         );
     }

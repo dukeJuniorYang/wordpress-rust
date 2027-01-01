@@ -1925,10 +1925,19 @@ async fn comment_submit(
         request.agent.as_deref().unwrap_or_default(),
     );
     let link_count = count_comment_links(&request.content);
+    // WP `check_comment()` 要求作者与邮箱均非空才进入「曾批准作者豁免」分支。
+    let has_author_and_email = !request.author.trim().is_empty()
+        && !request
+            .email
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .is_empty();
     let verdict = decide_comment_verdict(
         options.comment_moderation,
         options.comment_previously_approved,
         history,
+        has_author_and_email,
         hits_key,
         options.comment_max_links,
         link_count,
@@ -2437,13 +2446,16 @@ async fn term_archive_by_base(
     };
     // 两段结构（如 /%year%/%postname%/）先按固定链接解析成文章；首段必须是数字日期，
     // 否则仍按分类/标签基数分发，避免抢占归档路径。
-    if base.chars().all(|c| c.is_ascii_digit()) {
-        if let Some(article_slug) = util::permalink_slug_from_segments(
+    let date_segment_slug = if base.chars().all(|c| c.is_ascii_digit()) {
+        util::permalink_slug_from_segments(
             &options.permalink_structure,
             &[base.as_str(), slug.as_str()],
-        ) {
-            return render_permalink_article(&state, &article_slug).await;
-        }
+        )
+    } else {
+        None
+    };
+    if let Some(article_slug) = date_segment_slug {
+        return render_permalink_article(&state, &article_slug).await;
     }
     let taxonomy = if base == options.category_base {
         "category"

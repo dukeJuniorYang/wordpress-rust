@@ -6,8 +6,10 @@
   对齐 WP `check_comment()` / `wp_check_comment_data()` 的豁免匹配口径（Issue #7）：
     1. 邮箱命中注册用户：按 `user_id` 查已批准评论豁免，不要求 author 一致；
     2. 邮箱未命中注册用户：按 `author + email` 组合匹配，author 同 email 不同不豁免；
-    3. 邮箱为空：回退 `author` 单列匹配；
-    4. 清理：删除临时评论，回退站点选项与文章评论计数，基线无残留。
+    3. 邮箱为空：WP 要求 author 与 email 均非空才进入豁免分支，故即便 author 单列有历史也待审；
+    4. 豁免开关关闭（`comment_previously_approved=0`）：无历史的新访客直接通过；
+    5. 手动审核开启（`comment_moderation=1`）时豁免失效：有历史也待审；
+    6. 清理：删除临时评论，回退站点选项与文章评论计数，基线无残留。
 
   前置：服务已按真实库环境变量启动（默认 http://127.0.0.1:8080），MySQL 容器在运行。
   脚本不编译、不启动服务、不重建数据库；只做 HTTP 验收与临时数据清理回退。
@@ -129,6 +131,10 @@ $guestEmail = "reg-exempt-guest@example.test"
 $guestEmailOther = "reg-exempt-guest-other@example.test"
 $memberAuthor = "reg-exempt-member"
 $plainAuthor = "reg-exempt-plain"
+$freshAuthor = "reg-exempt-fresh"
+$freshEmail = "reg-exempt-fresh@example.test"
+$offAuthor = "reg-exempt-off"
+$offEmail = "reg-exempt-off@example.test"
 
 try {
     # 3. 前置：关闭全局审核、开启历史豁免、清空关键词
@@ -164,13 +170,44 @@ try {
         Write-Host "[SKIP] 未取到注册用户 $AdminLogin（id=$adminId，email='$adminEmail'），跳过 user_id 豁免场景" -ForegroundColor Yellow
     }
 
-    # 6. 场景 C：email 空回退 author 单列
+    # 6. 场景 C：email 为空时即便 author 单列有历史也待审
+    # WP `check_comment()` 要求 `'' !== $author && '' !== $email` 才进入豁免分支，缺邮箱直接返回 false；
+    # repo 层的 author 单列回退查询仍在，但判定不再因它放行。
     [void](Insert-HistoryComment $plainAuthor "" 0)
     $plain = Submit-Comment $plainAuthor "" "empty email fallback by author"
     $plainId = Get-Scalar "SELECT comment_ID FROM ${TablePrefix}comments WHERE comment_post_ID=$openPostId AND comment_author='$plainAuthor' AND comment_author_email='' ORDER BY comment_ID DESC LIMIT 1;"
     if ($plainId -gt 0) { $createdCommentIds += $plainId }
     $plainApproved = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}comments WHERE comment_ID=$plainId AND comment_approved='1';"
-    Assert-True ($plainApproved -eq 1) "email 空时按 author 单列豁免（id=$plainId）"
+    Assert-True ($plainApproved -eq 0) "email 为空时 author 历史不放行，评论入待审（id=$plainId）"
+    Assert-True ($plain.Location.Contains("comment=awaiting")) "email 为空时回跳携带 awaiting（Location=$($plain.Location)）"
+
+    # 7. 场景 D：豁免开启 + 无已批准历史的新访客 → 待审（WP 默认口径）
+    $fresh = Submit-Comment $freshAuthor $freshEmail "fresh visitor without history"
+    $freshId = Get-Scalar "SELECT comment_ID FROM ${TablePrefix}comments WHERE comment_post_ID=$openPostId AND comment_author='$freshAuthor' ORDER BY comment_ID DESC LIMIT 1;"
+    if ($freshId -gt 0) { $createdCommentIds += $freshId }
+    $freshApproved = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}comments WHERE comment_ID=$freshId AND comment_approved='1';"
+    Assert-True ($freshApproved -eq 0) "无历史新访客在豁免开启时入待审（id=$freshId）"
+    Assert-True ($fresh.Location.Contains("comment=awaiting")) "无历史新访客回跳携带 awaiting（Location=$($fresh.Location)）"
+
+    # 8. 场景 E：关闭豁免后同一新访客直接通过
+    Set-Option "comment_previously_approved" "0"
+    $off = Submit-Comment $offAuthor $offEmail "fresh visitor with exemption off"
+    $offId = Get-Scalar "SELECT comment_ID FROM ${TablePrefix}comments WHERE comment_post_ID=$openPostId AND comment_author='$offAuthor' ORDER BY comment_ID DESC LIMIT 1;"
+    if ($offId -gt 0) { $createdCommentIds += $offId }
+    $offApproved = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}comments WHERE comment_ID=$offId AND comment_approved='1';"
+    Assert-True ($offApproved -eq 1) "豁免关闭后无历史新访客直接通过（id=$offId）"
+    Assert-True (-not $off.Location.Contains("comment=awaiting")) "豁免关闭后回跳不带 awaiting（Location=$($off.Location)）"
+    Set-Option "comment_previously_approved" "1"
+
+    # 9. 场景 F：手动审核开启时豁免失效（有历史也待审）
+    Set-Option "comment_moderation" "1"
+    $moderated = Submit-Comment $guestAuthor $guestEmail "history exemption under manual moderation"
+    $moderatedId = Get-Scalar "SELECT comment_ID FROM ${TablePrefix}comments WHERE comment_post_ID=$openPostId AND comment_author='$guestAuthor' AND comment_content='history exemption under manual moderation' ORDER BY comment_ID DESC LIMIT 1;"
+    if ($moderatedId -gt 0) { $createdCommentIds += $moderatedId }
+    $moderatedApproved = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}comments WHERE comment_ID=$moderatedId AND comment_approved='1';"
+    Assert-True ($moderatedApproved -eq 0) "手动审核开启时已批准历史不放行，评论入待审（id=$moderatedId）"
+    Assert-True ($moderated.Location.Contains("comment=awaiting")) "手动审核开启时回跳携带 awaiting（Location=$($moderated.Location)）"
+    Set-Option "comment_moderation" "0"
 } finally {
     # 7. 清理：按 ID 删除临时评论，兜底按作者/邮箱标记删除，回退选项与文章计数
     foreach ($id in $createdCommentIds) {
@@ -178,8 +215,8 @@ try {
             Invoke-MysqlSql "DELETE FROM ${TablePrefix}comments WHERE comment_ID=$id;" | Out-Null
         }
     }
-    Invoke-MysqlSql "DELETE FROM ${TablePrefix}comments WHERE comment_author IN ('$guestAuthor', '$memberAuthor', '$plainAuthor', 'reg-exempt-admin-history');" | Out-Null
-    Invoke-MysqlSql "DELETE FROM ${TablePrefix}comments WHERE comment_author_email IN ('$guestEmail', '$guestEmailOther');" | Out-Null
+    Invoke-MysqlSql "DELETE FROM ${TablePrefix}comments WHERE comment_author IN ('$guestAuthor', '$memberAuthor', '$plainAuthor', '$freshAuthor', '$offAuthor', 'reg-exempt-admin-history');" | Out-Null
+    Invoke-MysqlSql "DELETE FROM ${TablePrefix}comments WHERE comment_author_email IN ('$guestEmail', '$guestEmailOther', '$freshEmail', '$offEmail');" | Out-Null
     Restore-Option "comment_moderation" $originalModeration
     Restore-Option "comment_previously_approved" $originalPreviouslyApproved
     Restore-Option "moderation_keys" $originalKeys
