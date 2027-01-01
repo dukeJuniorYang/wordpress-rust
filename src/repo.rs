@@ -16,6 +16,7 @@ use crate::models::{
     resolve_author_display, serialize_capabilities, wp_capability_roles,
 };
 use crate::seed::load_seed;
+use crate::site_time;
 
 /// 从 usermeta 表名推导前缀，拼出 `wp_capabilities` 元键（多站点为 `{prefix}capabilities`）。
 fn capabilities_meta_key(usermeta_table: &str) -> String {
@@ -67,6 +68,29 @@ fn normalize_post_status(status: &str) -> String {
     match status {
         "publish" | "draft" | "pending" | "private" | "future" | "trash" => status.to_string(),
         _ => "draft".to_string(),
+    }
+}
+
+/// 解析「定时发布」入参。
+///
+/// 返回 `Ok(None)` 表示调用方没有提交定时时刻（空串 / 缺省），`Ok(Some(utc))` 为换算后的
+/// UTC 入库字符串；本地时间无法解析时报 `InvalidInput`。写侧据此决定 `post_date` 与是否
+/// 因「时刻已过」把状态直接落为 `publish`。
+fn resolve_scheduled_utc(
+    scheduled_at: Option<&str>,
+    offset_minutes: i32,
+) -> Result<Option<String>, RepoError> {
+    let Some(raw) = scheduled_at
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    match site_time::local_to_utc(raw, offset_minutes) {
+        Some(utc) => Ok(Some(utc)),
+        None => Err(RepoError::InvalidInput(
+            "发布日期无法识别，请填写 2027-01-01 09:30 这样的站点本地时间".to_string(),
+        )),
     }
 }
 
@@ -2153,7 +2177,20 @@ impl Repo for MysqlRepo {
         } else {
             request.comment_status.clone()
         };
-        let status = normalize_post_status(&request.status);
+        let mut status = normalize_post_status(&request.status);
+        // 定时发布：按站点本地时间录入、入库换算成 UTC；时刻已过则直接落为 publish。
+        let mut post_date = now.clone();
+        if status == "future" {
+            let offset_minutes = site_time::offset_minutes(self.site_options().await?.gmt_offset);
+            if let Some(utc) =
+                resolve_scheduled_utc(request.scheduled_at.as_deref(), offset_minutes)?
+            {
+                if utc.as_str() <= now.as_str() {
+                    status = "publish".to_string();
+                }
+                post_date = utc;
+            }
+        }
         let post_type = normalize_post_type(&request.post_type);
         let parent_id = request.parent_id.unwrap_or(0).max(0);
         let menu_order = request.menu_order.unwrap_or(0);
@@ -2175,8 +2212,8 @@ impl Repo for MysqlRepo {
             posts = self.posts,
         )))
         .bind(author_id)
-        .bind(&now)
-        .bind(&now)
+        .bind(&post_date)
+        .bind(&post_date)
         .bind(&request.content)
         .bind(&request.title)
         .bind(&request.excerpt)
@@ -2219,7 +2256,27 @@ impl Repo for MysqlRepo {
             None => return Err(RepoError::NotFound("未找到文章".to_string())),
         };
         let now = chrono_now_string();
-        let status = normalize_post_status(&request.status);
+        let mut status = normalize_post_status(&request.status);
+        // 定时发布：提交了本地时刻即换算成 UTC 重排期；未提交且原状态已是 future 时沿用原时刻，
+        // 换算结果已不晚于当前时刻则直接落为 publish（对齐 WP 按日期判定状态的思路）。
+        let mut scheduled_date: Option<String> = None;
+        if status == "future" {
+            let offset_minutes = site_time::offset_minutes(self.site_options().await?.gmt_offset);
+            let resolved = resolve_scheduled_utc(request.scheduled_at.as_deref(), offset_minutes)?;
+            let utc = match resolved {
+                Some(value) => value,
+                None if existing.status == "future" => existing.date.clone(),
+                None => {
+                    return Err(RepoError::InvalidInput(
+                        "定时发布需填写发布日期".to_string(),
+                    ));
+                }
+            };
+            if utc.as_str() <= now.as_str() {
+                status = "publish".to_string();
+            }
+            scheduled_date = Some(utc);
+        }
         let post_type = normalize_post_type(&request.post_type);
         let slug = self
             .unique_post_slug(&post_type, &request.slug, &request.title, post_id)
@@ -2283,6 +2340,19 @@ impl Repo for MysqlRepo {
         .bind(post_id)
         .execute(&mut *tx)
         .await?;
+
+        // 定时发布：把重排后的 UTC 时刻写回 post_date / post_date_gmt（普通更新不动发布日期）。
+        if let Some(date) = scheduled_date.as_deref() {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {posts} SET post_date = ?, post_date_gmt = ? WHERE ID = ?",
+                posts = self.posts,
+            )))
+            .bind(date)
+            .bind(date)
+            .bind(post_id)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {term_relationships} WHERE object_id = ?",
@@ -4399,7 +4469,20 @@ impl Repo for SqliteRepo {
         } else {
             request.comment_status.clone()
         };
-        let status = normalize_post_status(&request.status);
+        let mut status = normalize_post_status(&request.status);
+        // 定时发布：按站点本地时间录入、入库换算成 UTC；时刻已过则直接落为 publish。
+        let mut post_date = now.clone();
+        if status == "future" {
+            let offset_minutes = site_time::offset_minutes(self.site_options().await?.gmt_offset);
+            if let Some(utc) =
+                resolve_scheduled_utc(request.scheduled_at.as_deref(), offset_minutes)?
+            {
+                if utc.as_str() <= now.as_str() {
+                    status = "publish".to_string();
+                }
+                post_date = utc;
+            }
+        }
         let post_type = normalize_post_type(&request.post_type);
         let parent_id = request.parent_id.unwrap_or(0).max(0);
         let menu_order = request.menu_order.unwrap_or(0);
@@ -4419,7 +4502,7 @@ impl Repo for SqliteRepo {
             posts = self.posts,
         )))
         .bind(author_id)
-        .bind(&now)
+        .bind(&post_date)
         .bind(&request.content)
         .bind(&request.title)
         .bind(&request.excerpt)
@@ -4461,7 +4544,27 @@ impl Repo for SqliteRepo {
             None => return Err(RepoError::NotFound("未找到文章".to_string())),
         };
         let now = chrono_now_string();
-        let status = normalize_post_status(&request.status);
+        let mut status = normalize_post_status(&request.status);
+        // 定时发布：提交了本地时刻即换算成 UTC 重排期；未提交且原状态已是 future 时沿用原时刻，
+        // 换算结果已不晚于当前时刻则直接落为 publish（对齐 WP 按日期判定状态的思路）。
+        let mut scheduled_date: Option<String> = None;
+        if status == "future" {
+            let offset_minutes = site_time::offset_minutes(self.site_options().await?.gmt_offset);
+            let resolved = resolve_scheduled_utc(request.scheduled_at.as_deref(), offset_minutes)?;
+            let utc = match resolved {
+                Some(value) => value,
+                None if existing.status == "future" => existing.date.clone(),
+                None => {
+                    return Err(RepoError::InvalidInput(
+                        "定时发布需填写发布日期".to_string(),
+                    ));
+                }
+            };
+            if utc.as_str() <= now.as_str() {
+                status = "publish".to_string();
+            }
+            scheduled_date = Some(utc);
+        }
         let post_type = normalize_post_type(&request.post_type);
         let slug = self
             .unique_post_slug(&post_type, &request.slug, &request.title, post_id)
@@ -4523,6 +4626,19 @@ impl Repo for SqliteRepo {
         .bind(post_id)
         .execute(&mut *tx)
         .await?;
+
+        // 定时发布：把重排后的 UTC 时刻写回 post_date / post_date_gmt（普通更新不动发布日期）。
+        if let Some(date) = scheduled_date.as_deref() {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {posts} SET post_date = ?, post_date_gmt = ? WHERE ID = ?",
+                posts = self.posts,
+            )))
+            .bind(date)
+            .bind(date)
+            .bind(post_id)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {term_relationships} WHERE object_id = ?",

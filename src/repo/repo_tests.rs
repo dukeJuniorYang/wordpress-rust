@@ -121,6 +121,7 @@ async fn list_pages_orders_by_parent_menu_order_id() {
             parent_id,
             menu_order: Some(menu_order),
             thumbnail_id: None,
+            scheduled_at: None,
         }
     };
 
@@ -1253,6 +1254,7 @@ async fn attachment_parent_must_exist_when_nonzero() {
             parent_id: None,
             menu_order: None,
             thumbnail_id: None,
+            scheduled_at: None,
         })
         .await
         .expect("临时文章新建失败");
@@ -1368,6 +1370,7 @@ async fn attachment_update_rewrites_title_alt_and_parent() {
             parent_id: None,
             menu_order: None,
             thumbnail_id: None,
+            scheduled_at: None,
         })
         .await
         .expect("临时文章新建失败");
@@ -1616,6 +1619,7 @@ async fn admin_post_list_limit_offset_and_count_pagination() {
             parent_id: None,
             menu_order: None,
             thumbnail_id: None,
+            scheduled_at: None,
         };
         ids.push(repo.upsert_post(&req).await.expect("临时文章新建失败"));
     }
@@ -1781,6 +1785,7 @@ async fn sticky_post_sorts_to_front_of_front_list() {
         parent_id: None,
         menu_order: None,
         thumbnail_id: None,
+        scheduled_at: None,
     };
     let id_a = repo
         .upsert_post(&mk("reg-sticky-a", "置顶 A"))
@@ -1855,6 +1860,7 @@ async fn revision_snapshots_persist_list_and_cascade_delete() {
         parent_id: None,
         menu_order: None,
         thumbnail_id: None,
+        scheduled_at: None,
     };
     let id = repo
         .upsert_post(&mk("初版标题", "初版正文", "rev-a"))
@@ -1910,6 +1916,7 @@ async fn restore_revision_copies_snapshot_back_and_keeps_pre_restore_snapshot() 
         parent_id: None,
         menu_order: None,
         thumbnail_id: None,
+        scheduled_at: None,
     };
     let id = repo
         .upsert_post(&mk("初版标题", "初版正文", "rev-r"))
@@ -2188,6 +2195,7 @@ async fn post_can_be_trashed_and_deleted_permanently() {
         parent_id: None,
         menu_order: None,
         thumbnail_id: None,
+        scheduled_at: None,
     };
     let id = repo.upsert_post(&req).await.expect("临时文章新建失败");
 
@@ -2262,6 +2270,7 @@ async fn post_slug_gets_unique_suffix_on_conflict() {
         parent_id: None,
         menu_order: None,
         thumbnail_id: None,
+        scheduled_at: None,
     };
 
     let id_a = repo
@@ -2305,6 +2314,7 @@ async fn post_slug_gets_unique_suffix_on_conflict() {
         parent_id: None,
         menu_order: None,
         thumbnail_id: None,
+        scheduled_at: None,
     };
     let id_chinese = repo.upsert_post(&chinese).await.expect("中文标题新建失败");
     let slug_chinese = repo.get_post_by_id(id_chinese).await.unwrap().unwrap().slug;
@@ -2332,6 +2342,7 @@ async fn post_slug_gets_unique_suffix_on_conflict() {
         parent_id: None,
         menu_order: None,
         thumbnail_id: None,
+        scheduled_at: None,
     };
     let id_empty = repo.upsert_post(&punct).await.expect("纯标点标题新建失败");
     let slug_empty = repo.get_post_by_id(id_empty).await.unwrap().unwrap().slug;
@@ -2366,6 +2377,7 @@ async fn post_thumbnail_can_be_attached_replaced_unbound_and_rejected() {
         parent_id: None,
         menu_order: None,
         thumbnail_id,
+        scheduled_at: None,
     };
 
     // 新建文章挂封面到样例附件 6。
@@ -2493,6 +2505,7 @@ async fn search_keyword_with_injection_vector_is_treated_as_literal() {
         parent_id: None,
         menu_order: None,
         thumbnail_id: None,
+        scheduled_at: None,
     };
     let id = repo
         .upsert_post(&req)
@@ -2855,6 +2868,7 @@ async fn publish_due_future_posts_converts_only_due_posts() {
         parent_id: None,
         menu_order: None,
         thumbnail_id: None,
+        scheduled_at: None,
     };
 
     let due_id = repo
@@ -2922,4 +2936,169 @@ async fn publish_due_future_posts_converts_only_due_posts() {
         .await
         .expect("二次到点发布失败");
     assert_eq!(again, 0, "同一时刻重复触发不应再转换");
+}
+
+#[tokio::test]
+async fn scheduled_status_converts_local_input_to_utc_post_date() {
+    let repo = sqlite_repo().await;
+    let offset_minutes = crate::site_time::offset_minutes(
+        repo.site_options()
+            .await
+            .expect("读取站点设置失败")
+            .gmt_offset,
+    );
+
+    let make = |slug: &str, status: &str, scheduled: Option<&str>| PostWriteRequest {
+        title: format!("排期 {slug}"),
+        content: "正文".to_string(),
+        excerpt: String::new(),
+        slug: slug.to_string(),
+        status: status.to_string(),
+        post_type: "post".to_string(),
+        author_id: Some(1),
+        comment_status: "open".to_string(),
+        terms: Vec::new(),
+        parent_id: None,
+        menu_order: None,
+        thumbnail_id: None,
+        scheduled_at: scheduled.map(str::to_string),
+    };
+
+    // 未来时刻：状态保持 future，post_date 存换算后的 UTC。
+    let future_id = repo
+        .upsert_post(&make("sch-future", "future", Some("2999-12-31 09:30")))
+        .await
+        .expect("写入定时文章失败");
+    let expected_future = crate::site_time::local_to_utc("2999-12-31 09:30", offset_minutes)
+        .expect("本地时间换算失败");
+    let future = repo
+        .get_post_by_id(future_id)
+        .await
+        .expect("定时文章回读失败")
+        .expect("定时文章应存在");
+    assert_eq!(future.status, "future", "未来时刻应保持定时状态");
+    assert_eq!(
+        future.date, expected_future,
+        "post_date 应存换算后的 UTC 时刻"
+    );
+
+    // 已过去的时刻：直接落为 publish，发布日期仍保留用户填写值。
+    let past_id = repo
+        .upsert_post(&make("sch-past", "future", Some("2020-01-01 09:30")))
+        .await
+        .expect("写入过期排期失败");
+    let expected_past =
+        crate::site_time::local_to_utc("2020-01-01 09:30", offset_minutes).expect("换算失败");
+    let past = repo
+        .get_post_by_id(past_id)
+        .await
+        .expect("过期排期回读失败")
+        .expect("过期排期应存在");
+    assert_eq!(past.status, "publish", "已过去的时刻应直接发布");
+    assert_eq!(past.date, expected_past, "发布日期应保留填写值");
+
+    // 未填时刻：保持既有口径（post_date 取当前时刻、状态随入参）。
+    let bare_id = repo
+        .upsert_post(&make("sch-bare", "future", None))
+        .await
+        .expect("写入无时刻定时文章失败");
+    let bare = repo
+        .get_post_by_id(bare_id)
+        .await
+        .expect("无时刻文章回读失败")
+        .expect("无时刻文章应存在");
+    assert_eq!(bare.status, "future", "缺省时刻时保持入参状态");
+
+    // 无法解析的时刻：拒绝写入。
+    let bad = repo
+        .upsert_post(&make("sch-bad", "future", Some("明天九点")))
+        .await;
+    assert!(
+        matches!(bad, Err(RepoError::InvalidInput(_))),
+        "无法解析的发布日期应报 InvalidInput，实际 {bad:?}"
+    );
+
+    for id in [future_id, past_id, bare_id] {
+        repo.delete_post_permanently(id)
+            .await
+            .expect("清理排期样本失败");
+    }
+}
+
+#[tokio::test]
+async fn update_post_reschedules_future_and_publishes_when_due() {
+    let repo = sqlite_repo().await;
+    let offset_minutes = crate::site_time::offset_minutes(
+        repo.site_options()
+            .await
+            .expect("读取站点设置失败")
+            .gmt_offset,
+    );
+
+    let make = |scheduled: Option<&str>| PostWriteRequest {
+        title: "重排期样本".to_string(),
+        content: "正文".to_string(),
+        excerpt: String::new(),
+        slug: "sch-reschedule".to_string(),
+        status: "future".to_string(),
+        post_type: "post".to_string(),
+        author_id: Some(1),
+        comment_status: "open".to_string(),
+        terms: Vec::new(),
+        parent_id: None,
+        menu_order: None,
+        thumbnail_id: None,
+        scheduled_at: scheduled.map(str::to_string),
+    };
+
+    let id = repo
+        .upsert_post(&make(Some("2999-01-02 09:00")))
+        .await
+        .expect("写入定时文章失败");
+    let first = repo
+        .get_post_by_id(id)
+        .await
+        .expect("回读失败")
+        .expect("文章应存在");
+    assert_eq!(first.status, "future");
+
+    // 未提交时刻的更新：沿用原定时时刻，不重排。
+    repo.update_post(id, &make(None)).await.expect("更新失败");
+    let kept = repo
+        .get_post_by_id(id)
+        .await
+        .expect("回读失败")
+        .expect("文章应存在");
+    assert_eq!(kept.status, "future", "未提交时刻应保持定时");
+    assert_eq!(kept.date, first.date, "未提交时刻不应改动发布日期");
+
+    // 提交更晚的时刻：重排期。
+    repo.update_post(id, &make(Some("2999-06-06 18:45")))
+        .await
+        .expect("重排期失败");
+    let rescheduled = repo
+        .get_post_by_id(id)
+        .await
+        .expect("回读失败")
+        .expect("文章应存在");
+    assert_eq!(
+        rescheduled.date,
+        crate::site_time::local_to_utc("2999-06-06 18:45", offset_minutes).expect("换算失败"),
+        "提交新时刻后应改写发布日期"
+    );
+
+    // 提交已过去的时刻：直接发布。
+    repo.update_post(id, &make(Some("2020-02-02 08:00")))
+        .await
+        .expect("改到过期时刻失败");
+    let published = repo
+        .get_post_by_id(id)
+        .await
+        .expect("回读失败")
+        .expect("文章应存在");
+    assert_eq!(published.status, "publish", "过期时刻应直接发布");
+
+    repo.delete_post_permanently(id)
+        .await
+        .expect("清理重排期样本失败");
 }
