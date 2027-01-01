@@ -40,6 +40,8 @@
 - 提交签名（SSH 方案）：新增专用无口令签名密钥 `~/.ssh/id_ed25519_signing`（与推送用 `id_ed25519` 分离），仓库级配置 `gpg.format=ssh`、`user.signingkey`、`commit/tag.gpgsign=true`、`gpg.ssh.allowedSignersFile`，提交者身份改为账号 noreply 邮箱以避免 Unverified；该公钥已在 GitHub 注册为 Signing Key 并开启 master `required_signatures`，已签名提交经验签 `verified=true / reason=valid`（口径见 `docs/16` §4.3）。
 - Gitee Go 侧 S1 流水线落地：定义回写到 `.workflow/wordpress-rust-ci.yml`（非旧例 `.gitee/workflows/`，该旧文件已删除），Gitee master `80bcde0` 生效；自托管主机组 `wordpress-rust-linux`（id `30519`）在云主机注册 runner 并保持 ONLINE、心跳正常。但第 1–11 次构建全部在调度阶段失败（`agents not available`；#11 `11191784` 为提工单约 7 小时后的复跑，6 个 job 同秒全失败）——公共池 `gitee-go`、主机组标识、数字 id 三种取值与单步 `echo` 探针均复现；计费接口返回 `active / beUnLimitTime / 1000 核分` 而旧计费页显示「未开通 Gitee Go 仓库、0 分钟」，已提工单 [#IL7KMM](https://gitee.com/oschina/git-osc/issues/IL7KMM)，实测与待决见 `docs/16` §3.4（含 `gitee pipeline build view --json` 直读 job 级报错的排查口径）。
 - Gitee 侧 CI 定位决策（2027-01-01）：**Gitee 只作代码镜像，必过门禁只认 GitHub Actions**。Gitee Go 定义以「待平台恢复后启用」状态留存，master 保护 `contexts` 保持为空；Gitee 侧不使用任何付费功能（不购加时包、不扩容、不升级企业版）。`.workflow/wordpress-rust-ci.yml` 由「仅 Gitee 有」改为两仓一致（GitHub 侧补入带注记版本，文件头写明非生效门禁与恢复顺序），决策、依据与风险见 `docs/16` §3.5。
+- 定时发布触发内核（#11）：新增 `src/publish_tick.rs`，按 WP 的请求触发口径（`wp-cron` 每请求顺带触发、60 秒节流）在中介件里调用 `Repo::publish_due_future_posts`，把 `post_type='post'` 且 `post_status='future'`、`post_date <= now` 的行转 `publish`（只改状态、保留原定时时刻、页面不参与，转换失败只记 warn 不影响请求）；sqlite / mysql 双侧实现，MySQL 侧 `CAST(post_date AS CHAR)` 后再比较；`Repo::now_datetime_string` 与文章写入共用同一时钟基线；单测覆盖到期转换、未到期保持、页面不转换、重复触发幂等与节流判定边界。后台「定时」状态与发布日期输入、回归脚本留待下一批（`docs/14` #11）。
+- 删除已废弃的 `.gitee/workflows/ci.yml`：`docs/16` 早已按实测改口径到 `.workflow/wordpress-rust-ci.yml` 并写明旧文件已删除，GitHub 侧此前仍保留该文件，属文档与仓库不一致，本次补齐删除。
 
 ### 破坏性变更
 
