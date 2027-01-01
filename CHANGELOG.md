@@ -6,6 +6,9 @@
 
 ### 新增
 
+- 前台表单限流（`docs/17` G-08，决策 Q20 方案①）：新增 `ratelimit` 模块（`Quota` 窗口配额、纯函数 `advance`、三桶 `comment` / `register` / `forgot` 的 `RateLimiter`，`limit=0` 关闭、超 1024 条顺手清理过期项）。默认取 WP 口径：评论同 IP 15 秒 1 条（`COMMENT_FLOOD_INTERVAL_SECS`）、注册 5 次 / 600 秒（`REGISTER_RATE_LIMIT`）、找回 3 次 / 600 秒（`FORGOT_RATE_LIMIT`）。超限返回 429 + `Retry-After`（评论与找回为 HTML 提示，注册为 `error=rate_limited` 的 JSON）；客户端 IP 复用 `resolve_client_ip`，`X-Forwarded-For` 仅对可信代理生效。
+- 文章 RSS 订阅源（G-15，决策 Q18 最小实现）：新增 `GET /feed` 与 `/feed/`，输出 `application/rss+xml; charset=utf-8` 的 RSS 2.0，最多 10 条；复用列表装配保证条目链接与固定链接结构一致，标题 / 摘要经 XML 转义，`pubDate` 由 `date_gmt` 经 `rfc822_date` 转 RFC 822。评论与分类 feed 未做。
+- 两条真实库验收脚本：`Invoke-FormRateLimitAcceptance.ps1`（7 项，用 `curl --interface` 绑定独立回环地址避免污染其它脚本计数，服务关闭限流时自适应输出 SKIP）、`Invoke-FeedAcceptance.ps1`（20 项）。
 - 日期归档页（`docs/17` G-04，决策 Q15 方案③「结构优先、仅形态不匹配时日期兜底」）：`util::DateArchive`（年月日三段解析、本地化标题「2027 年 / 2027 年 1 月 / 2027 年 1 月 2 日」、`base_path` 与左闭右闭时间区间，月上界按 `days_in_month` 避免非法日期字面量，含闰年判定）+ `date_archive_from_segments`（4 位年、月 1–12、日 ≤ 当月天数）；repo 双侧新增 `list_posts_by_date_range` / `count_posts_by_date_range`；`main::build_date_archive` 复用 `render_term_list` 的 `term{name,description}` 形状，空归档不渲染（404）。两段 / 三段路径仅在固定链接结构形态不匹配时兜底，一段路径不兜底（`/%postname%/` 下 `/2027/` 与 WP 一致按 slug 处理并 404）。
 - 搜索引擎可见性开关生效（G-02）：新增 `GET /robots.txt`（允许收录时仅挡 `/admin`，`blog_public=0` 时整站 `Disallow: /`）与最外层中间件 `seo_layer`（关闭收录时对 `text/html` 注入 `<meta name="robots" content="noindex, nofollow">`，JSON 与 404 不注入）。
 - 全站安全响应头（G-07）：`X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`、`Referrer-Policy: strict-origin-when-cross-origin`，HTML 与 JSON 一致。
@@ -33,6 +36,7 @@
 
 ### 修复
 
+- 单段固定链接结构下的文章链接 404：`/%postname%/` 生成的 `/{slug}` 只命中页面处理器，文章全部 404（首页列表与 RSS 条目链接都受影响）。`page_page` 改为「先按页面解析，未命中且固定链接结构本身接受单段 slug 时回落文章」，回落同样按访问者身份判定私密可见性。
 - 未匹配路由的请求被后台兜底吞掉并重定向登录页：`admin_home` 的 `.layer(require_admin)` 把默认 fallback 一并包裹，merge 后全站未匹配请求（如 `/2027/01/`、`/foo/bar/`、`/archive/x/`）在未登录时返回 `303 /admin/login` 而非 404。改为在 `merge(admin_protected)` 之后显式 `.fallback(fallback_not_found)`，返回前台「未找到页面」404。
 - 验收脚本读取响应头在 PowerShell 7 下的兼容问题：成功响应的 `Headers` 是字典（只有 `Keys`），异常路径的 `HttpResponseMessage.Headers` 才有 `GetValues`，现按两种对象分别取值。
 
@@ -46,6 +50,9 @@
 - MySQL 8.4 非 TLS 连接启动失败：sqlx 启用 `mysql-rsa` 特性，`caching_sha2_password` 首连可完成 RSA 公钥交换（此前报 `RSA auth backend disabled`）。
 
 ### 工程化
+
+- 回归与 CI 环境的限流开关：各验收脚本从同一 IP 连发评论 / 注册，保留生产配额会让相邻脚本互相限到 429。CI（`ci.yml` 的 S2 启动步骤）与本地全量回归驱动显式设 `COMMENT_FLOOD_INTERVAL_SECS=0`、`REGISTER_RATE_LIMIT=0/600`、`FORGOT_RATE_LIMIT=0/600`；限流本身由 5 个单测与窄配额环境下的 `Invoke-FormRateLimitAcceptance.ps1` 覆盖。
+
 
 - `.github/SECURITY.md` 安全上报策略与披露口径；README 补许可段与版权/商用授权说明。
 - 本地门禁入口 `scripts/Invoke-Gate.ps1` 串跑 fmt / deny / clippy / test；`cargo deny check licenses bans sources` 作为许可证与来源校验基线。

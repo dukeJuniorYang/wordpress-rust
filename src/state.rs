@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::auth::AdminAuth;
 use crate::mail::Mailer;
+use crate::ratelimit::RateLimiter;
 use crate::repo::Repo;
 
 /// Axum 全局状态。字段对装配层与处理器可见，构造在 `main.rs` 完成。
@@ -17,4 +18,6 @@ pub struct AppState {
     pub trusted_proxies: Vec<String>,
     /// 邮件发送端口；一期缺省为空实现，真实 SMTP 通道后置。
     pub mailer: Arc<dyn Mailer>,
+    /// 前台表单限流（评论 / 注册 / 找回密码），进程内固定窗口计数。
+    pub limiter: Arc<RateLimiter>,
 }
