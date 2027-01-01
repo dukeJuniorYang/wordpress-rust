@@ -64,7 +64,7 @@ function Post-Json([string]$path, $body) {
     Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl$path" `
         -ContentType "application/json" `
         -Body ($body | ConvertTo-Json -Depth 8) `
-        -Headers @{ Cookie = $sessionCookie }
+        -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 }
 
 function New-Patch($baseline, [hashtable]$overrides) {
@@ -141,10 +141,10 @@ try {
         $sessionCookie = ($cookie -split ";" | Select-Object -First 1)
     }
 
-    $baseline = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers @{ Cookie = $sessionCookie }
+    $baseline = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($null -ne $baseline.title) "读取设置基线成功"
 
-    $settingsHtml = Invoke-WebRequest -UseBasicParsing -Method Get "$BaseUrl/admin/settings" -Headers @{ Cookie = $sessionCookie }
+    $settingsHtml = Invoke-WebRequest -UseBasicParsing -Method Get "$BaseUrl/admin/settings" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($settingsHtml.Content -match '<select name="page_for_privacy_policy">') "隐私政策页为下拉选择而非手填 ID"
     Assert-True ($settingsHtml.Content -match 'value="0"') "下拉含「未设置」选项"
 
@@ -171,7 +171,7 @@ try {
     $save = Post-Json "/admin/api/settings" $patch
     Assert-True ($save.status -eq "saved") "保存新选项返回 saved（实际 $($save.status)）"
 
-    $updated = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers @{ Cookie = $sessionCookie }
+    $updated = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($updated.admin_email -eq "site-admin@example.test") "管理员邮箱回读一致（实际 $($updated.admin_email)）"
     Assert-True ($updated.default_category -eq 2) "默认分类回读一致（实际 $($updated.default_category)）"
     Assert-True ($updated.page_for_privacy_policy -eq 3) "隐私页 ID 回读一致（实际 $($updated.page_for_privacy_policy)）"
@@ -205,7 +205,7 @@ try {
         avatar_default         = "bogus-local"
     }
     Post-Json "/admin/api/settings" $badPatch | Out-Null
-    $normalized = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers @{ Cookie = $sessionCookie }
+    $normalized = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($normalized.default_comment_status -eq "open") "非法评论状态归一化为 open（实际 $($normalized.default_comment_status)）"
     Assert-True ($normalized.default_category -eq 0) "负默认分类归 0（实际 $($normalized.default_category)）"
     Assert-True ($normalized.page_for_privacy_policy -eq 0) "负隐私页 ID 归 0（实际 $($normalized.page_for_privacy_policy)）"
@@ -230,7 +230,7 @@ try {
 }
 
 # 6. 基线回退核验。
-$restored = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers @{ Cookie = $sessionCookie }
+$restored = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 Assert-True ($restored.admin_email -eq $baseline.admin_email) "结束后管理员邮箱回退基线"
 Assert-True ($restored.default_category -eq $baseline.default_category) "结束后默认分类回退基线"
 Assert-True ($restored.page_for_privacy_policy -eq $baseline.page_for_privacy_policy) "结束后隐私页 ID 回退基线"

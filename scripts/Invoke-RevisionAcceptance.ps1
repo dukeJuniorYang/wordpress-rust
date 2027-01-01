@@ -74,7 +74,7 @@ function Post-Json([string]$path, $body) {
     Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl$path" `
         -ContentType "application/json" `
         -Body ($body | ConvertTo-Json -Depth 8) `
-        -Headers @{ Cookie = $sessionCookie }
+        -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 }
 
 # 1. 健康检查
@@ -158,7 +158,7 @@ try {
     Assert-True ($revisionCount -eq 2) "修订快照落库两条（实际 $revisionCount）"
 
     # 8. 编辑页列出修订历史
-    $editPage = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/posts/$createdPostId/edit" -Headers @{ Cookie = $sessionCookie }
+    $editPage = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/posts/$createdPostId/edit" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($editPage.StatusCode -eq 200) "GET 编辑页返回 200"
     Assert-True ($editPage.Content -match "修订历史（2）") "编辑页展示修订历史（2）"
     Assert-True ($editPage.Content -match [regex]::Escape($adminName)) "修订条目展示保存者显示名（$adminName）"
@@ -170,7 +170,7 @@ try {
     $linkMatch = [regex]::Match($editPage.Content, "/admin/posts/$createdPostId/revisions/(\d+)")
     Assert-True ($linkMatch.Success) "编辑页含修订对比链接"
     $revId = [int64]$linkMatch.Groups[1].Value
-    $compare = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/posts/$createdPostId/revisions/$revId" -Headers @{ Cookie = $sessionCookie }
+    $compare = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/posts/$createdPostId/revisions/$revId" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($compare.StatusCode -eq 200) "GET 修订对比页返回 200"
     Assert-True ($compare.Content -match "当前版本") "对比页含当前版本列"
     Assert-True ($compare.Content -match "修订快照") "对比页含修订快照列"
@@ -187,7 +187,7 @@ try {
     $firstRevId = Get-Scalar "SELECT ID FROM ${TablePrefix}posts WHERE post_type='revision' AND post_parent=$createdPostId AND post_title='修订初版标题' ORDER BY ID ASC LIMIT 1;"
     Assert-True ($firstRevId -gt 0) "查到初版快照 ID（id=$firstRevId）"
     try {
-        $restore = Invoke-WebRequest -UseBasicParsing -Method Post "$BaseUrl/admin/api/posts/$createdPostId/revisions/$firstRevId/restore" -Headers @{ Cookie = $sessionCookie } -MaximumRedirection 0
+        $restore = Invoke-WebRequest -UseBasicParsing -Method Post "$BaseUrl/admin/api/posts/$createdPostId/revisions/$firstRevId/restore" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) -MaximumRedirection 0
         Assert-True $false "回滚应 303 跳转，实际 $($restore.StatusCode)"
     } catch {
         $restoreCode = $_.Exception.Response.StatusCode.value__
@@ -203,7 +203,7 @@ try {
     Assert-True ($revisionCountAfter -eq 3) "回滚前当前版本已入历史，快照累计 3 条（实际 $revisionCountAfter）"
 
     # 10. 修订不进后台文章列表
-    $adminPosts = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts" -Headers @{ Cookie = $sessionCookie }
+    $adminPosts = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     $revisionInList = $adminPosts.posts | Where-Object { $_.post_type -eq "revision" }
     Assert-True ($null -eq $revisionInList) "修订记录未出现在后台文章列表"
 

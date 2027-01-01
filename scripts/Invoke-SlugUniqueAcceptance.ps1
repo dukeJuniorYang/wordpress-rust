@@ -71,11 +71,11 @@ function Post-Json([string]$path, $body) {
     Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl$path" `
         -ContentType "application/json" `
         -Body ($body | ConvertTo-Json -Depth 8) `
-        -Headers @{ Cookie = $sessionCookie }
+        -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 }
 
 function Get-SlugById([int64]$id) {
-    $list = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts" -Headers @{ Cookie = $sessionCookie }
+    $list = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     $row = $list.posts | Where-Object { $_.id -eq $id }
     if ($null -eq $row) { return $null }
     return $row.slug

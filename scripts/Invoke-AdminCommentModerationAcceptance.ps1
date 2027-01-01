@@ -119,7 +119,7 @@ try {
 
     if ($targetCommentId -gt 0) {
         # 6. 批准待审评论
-        $approve = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/comments/$targetCommentId/approve" -Headers @{ Cookie = $sessionCookie }
+        $approve = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/comments/$targetCommentId/approve" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
         Assert-True ($approve.status -eq "approved") "批准接口返回 status=approved（实际 $($approve.status)）"
 
         $approvedFlag = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}comments WHERE comment_ID=$targetCommentId AND comment_approved='1';"
@@ -127,15 +127,15 @@ try {
         $countAfterApprove = Get-Scalar "SELECT comment_count FROM ${TablePrefix}posts WHERE ID=$targetPostId;"
         Assert-True ($countAfterApprove -eq $baselinePostCount + 1) "批准后文章计数 +1（基线 $baselinePostCount，当前 $countAfterApprove）"
 
-        $approvedList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=approved" -Headers @{ Cookie = $sessionCookie }
+        $approvedList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=approved" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
         $inApproved = @($approvedList.items | Where-Object { $_.id -eq $targetCommentId })
         Assert-True ($inApproved.Count -eq 1) "已审列表可检索到该评论"
-        $pendingList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=pending" -Headers @{ Cookie = $sessionCookie }
+        $pendingList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=pending" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
         $inPending = @($pendingList.items | Where-Object { $_.id -eq $targetCommentId })
         Assert-True ($inPending.Count -eq 0) "待审列表不再出现该评论"
 
         # 7. 驳回已审评论，回退到待审
-        $unapprove = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/comments/$targetCommentId/unapprove" -Headers @{ Cookie = $sessionCookie }
+        $unapprove = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/comments/$targetCommentId/unapprove" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
         Assert-True ($unapprove.status -eq "unapproved") "驳回接口返回 status=unapproved（实际 $($unapprove.status)）"
 
         $pendingFlag = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}comments WHERE comment_ID=$targetCommentId AND comment_approved='0';"
@@ -143,17 +143,17 @@ try {
         $countAfterUnapprove = Get-Scalar "SELECT comment_count FROM ${TablePrefix}posts WHERE ID=$targetPostId;"
         Assert-True ($countAfterUnapprove -eq $baselinePostCount) "驳回后文章计数回退基线（基线 $baselinePostCount，当前 $countAfterUnapprove）"
 
-        $pendingList2 = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=pending" -Headers @{ Cookie = $sessionCookie }
+        $pendingList2 = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=pending" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
         $inPending2 = @($pendingList2.items | Where-Object { $_.id -eq $targetCommentId })
         Assert-True ($inPending2.Count -eq 1) "待审列表重新检索到该评论"
-        $approvedList2 = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=approved" -Headers @{ Cookie = $sessionCookie }
+        $approvedList2 = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=approved" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
         $inApproved2 = @($approvedList2.items | Where-Object { $_.id -eq $targetCommentId })
         Assert-True ($inApproved2.Count -eq 0) "已审列表不再出现该评论"
     }
 
     # 8. 不存在评论审核返回 404
     try {
-        Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/comments/999999/approve" -Headers @{ Cookie = $sessionCookie } | Out-Null
+        Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/comments/999999/approve" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) | Out-Null
         Assert-True $false "不存在评论批准应返回 404"
     } catch {
         $code = $_.Exception.Response.StatusCode.value__

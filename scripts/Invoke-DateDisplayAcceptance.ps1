@@ -64,12 +64,12 @@ function Get-ResponseHeader($response, [string]$name) {
 }
 
 function Get-Page([string]$path) {
-    return Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 "$BaseUrl$path" -Headers @{ Cookie = $sessionCookie }
+    return Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 "$BaseUrl$path" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 }
 
 function Get-PageStatus([string]$path) {
     try {
-        $response = Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 "$BaseUrl$path" -Headers @{ Cookie = $sessionCookie }
+        $response = Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 "$BaseUrl$path" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
         return $response.StatusCode
     } catch {
         return $_.Exception.Response.StatusCode.value__

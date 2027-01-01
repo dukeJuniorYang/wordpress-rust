@@ -83,7 +83,7 @@ function Post-Json([string]$path, $body) {
     Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl$path" `
         -ContentType "application/json" `
         -Body ($body | ConvertTo-Json -Depth 8) `
-        -Headers @{ Cookie = $sessionCookie }
+        -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 }
 
 # 1. 健康检查
@@ -141,7 +141,7 @@ function New-TempPost([string]$slug, [string]$title) {
 
 # 辅助：读取前台列表中某 slug 的下标（找不到返回 -1）
 function Get-PostIndex([string]$slug) {
-    $list = Invoke-RestMethod -UseBasicParsing "$BaseUrl/api/posts" -Headers @{ Cookie = $sessionCookie }
+    $list = Invoke-RestMethod -UseBasicParsing "$BaseUrl/api/posts" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     for ($i = 0; $i -lt $list.posts.Count; $i++) {
         if ($list.posts[$i].slug -eq $slug) { return $i }
     }

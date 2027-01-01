@@ -78,7 +78,7 @@ function Get-Page([string]$path, [string]$cookie = "") {
     if ([string]::IsNullOrWhiteSpace($cookie)) {
         return Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 "$BaseUrl$path"
     }
-    return Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 "$BaseUrl$path" -Headers @{ Cookie = $cookie }
+    return Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 "$BaseUrl$path" -Headers (Get-AdminHeaders $BaseUrl $cookie)
 }
 
 function Get-PageStatus([string]$path, [string]$cookie = "") {

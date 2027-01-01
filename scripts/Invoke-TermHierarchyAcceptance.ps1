@@ -79,7 +79,7 @@ function Post-Json([string]$path, $body) {
     Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl$path" `
         -ContentType "application/json" `
         -Body ($body | ConvertTo-Json -Depth 8) `
-        -Headers @{ Cookie = $sessionCookie }
+        -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 }
 
 # 1. 健康检查
@@ -149,7 +149,7 @@ try {
     Assert-True ($tagId -gt 0) "新建标签返回 ID（id=$tagId）"
 
     # 6. API 层级归属断言
-    $catList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/terms?taxonomy=category" -Headers @{ Cookie = $sessionCookie }
+    $catList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/terms?taxonomy=category" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     $childRow = $catList.terms | Where-Object { $_.id -eq $childId }
     $parentRow = $catList.terms | Where-Object { $_.id -eq $parentId }
     Assert-True ($null -ne $childRow) "子分类出现在分类 API 列表"
@@ -157,12 +157,12 @@ try {
     Assert-True ([int64]$childRow.parent_id -eq $parentId) "子分类 parent_id 指向父分类（实际 $($childRow.parent_id)）"
     Assert-True ([int64]$parentRow.parent_id -eq 0) "父分类 parent_id 为 0（实际 $($parentRow.parent_id)）"
 
-    $tagList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/terms?taxonomy=post_tag" -Headers @{ Cookie = $sessionCookie }
+    $tagList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/terms?taxonomy=post_tag" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     $tagRow = $tagList.terms | Where-Object { $_.id -eq $tagId }
     Assert-True ($null -ne $tagRow -and [int64]$tagRow.parent_id -eq 0) "标签 parent_id 保持 0（实际 $($tagRow.parent_id)）"
 
     # 7. 后台分类页面层级顺序：父分类在前，子分类缩进在其父级之下
-    $html = (Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/terms?taxonomy=category" -Headers @{ Cookie = $sessionCookie }).Content
+    $html = (Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/terms?taxonomy=category" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)).Content
     $parentIdx = $html.IndexOf($ParentSlug)
     $childIdx = $html.IndexOf($ChildSlug)
     Assert-True ($parentIdx -ge 0 -and $childIdx -ge 0) "后台分类页面包含父、子分类（父=$parentIdx，子=$childIdx）"

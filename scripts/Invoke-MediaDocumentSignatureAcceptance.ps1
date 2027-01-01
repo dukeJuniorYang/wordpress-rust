@@ -104,7 +104,7 @@ foreach ($f in @($pdfPath, $goodDocxPath, $goodDocPath, $badPdfPath, $badDocxPat
 }
 
 function Upload-Document([string]$filePath, [string]$title) {
-    Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers @{ Cookie = $sessionCookie } -Form @{
+    Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) -Form @{
         title = $title
         alt   = ""
         file  = Get-Item $filePath

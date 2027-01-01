@@ -301,3 +301,68 @@ function Save-TestPng {
     [System.IO.File]::WriteAllBytes($Path, $bytes)
     return $Path
 }
+
+# ---------------------------------------------------------------------------
+# 后台 CSRF 令牌（docs/17 G-01）
+#
+# 后台写请求需要携带会话级 nonce（请求头 X-WP-Nonce，或表单字段 _wpnonce）。
+# 各脚本统一用 Get-AdminHeaders 生成请求头：内部按 Cookie 惰性抓一次后台页面拿到
+# 令牌并缓存，抓不到时降级为只带 Cookie（此时写请求会得到 403，断言会明确报错）。
+# ---------------------------------------------------------------------------
+$script:AdminNonceCache = @{}
+
+function Get-AdminCsrfNonce {
+    param(
+        [Parameter(Mandatory = $true)][string]$BaseUrl,
+        [Parameter(Mandatory = $true)][string]$Cookie
+    )
+    if ([string]::IsNullOrWhiteSpace($Cookie)) { return $null }
+    if ($script:AdminNonceCache.ContainsKey($Cookie)) { return $script:AdminNonceCache[$Cookie] }
+    $nonce = $null
+    try {
+        $page = Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -Headers @{ Cookie = $Cookie } "$BaseUrl/admin/posts"
+        if ("$($page.Content)" -match 'var WP_NONCE="([0-9a-fA-F]+)"') { $nonce = $Matches[1] }
+    } catch {
+        $nonce = $null
+    }
+    if ($nonce) { $script:AdminNonceCache[$Cookie] = $nonce }
+    return $nonce
+}
+
+function Get-AdminHeaders {
+    param(
+        [string]$BaseUrl,
+        [string]$Cookie
+    )
+    if ([string]::IsNullOrWhiteSpace($Cookie)) { return @{} }
+    if ([string]::IsNullOrWhiteSpace($BaseUrl)) { $BaseUrl = "http://127.0.0.1:8080" }
+    $nonce = Get-AdminCsrfNonce -BaseUrl $BaseUrl -Cookie $Cookie
+    if ($nonce) { return @{ Cookie = $Cookie; "X-WP-Nonce" = $nonce } }
+    return @{ Cookie = $Cookie }
+}
+
+# 兼容成功响应（Headers 是字典）与异常响应（HttpResponseMessage.Headers 只有 GetValues）
+# 两种形态，统一读取响应头；取不到返回 $null。
+function Get-ResponseHeader {
+    param(
+        $Response,
+        [string]$Name
+    )
+    if ($null -eq $Response) { return $null }
+    # 成功响应的 Headers 是大小写敏感的字典，键名大小写各平台可能不同；
+    # 异常响应的 HttpResponseMessage.Headers 才有 GetValues。两条路都试。
+    try {
+        foreach ($key in $Response.Headers.Keys) {
+            if ([string]::Equals([string]$key, $Name, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $value = $Response.Headers[$key]
+                if ($value -is [array]) { return ($value -join "; ") }
+                return [string]$value
+            }
+        }
+    } catch { }
+    try {
+        $values = $Response.Headers.GetValues($Name)
+        if ($values) { return ($values -join "; ") }
+    } catch { }
+    return $null
+}

@@ -69,7 +69,7 @@ function Post-Json([string]$path, $body) {
     Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl$path" `
         -ContentType "application/json" `
         -Body ($body | ConvertTo-Json -Depth 8) `
-        -Headers @{ Cookie = $sessionCookie }
+        -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 }
 
 # 1. 健康检查
@@ -122,7 +122,7 @@ $created = Post-Json "/admin/api/posts/new" $postPayload
 Assert-True ($created.id -gt 0) "新建文章返回 201 与 ID（id=$($created.id)）"
 $createdPostId = [int64]$created.id
 
-$adminPosts = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts" -Headers @{ Cookie = $sessionCookie }
+$adminPosts = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 $postExists = $adminPosts.posts | Where-Object { $_.id -eq $createdPostId }
 Assert-True ($null -ne $postExists) "新建文章出现在后台列表"
 
@@ -173,7 +173,7 @@ $updateTermPayload = @{
 $updatedTerm = Post-Json "/admin/api/terms/$createdTermId/edit" $updateTermPayload
 Assert-True ($updatedTerm.status -eq "updated") "更新标签返回 updated"
 
-$termList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/terms?taxonomy=post_tag" -Headers @{ Cookie = $sessionCookie }
+$termList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/terms?taxonomy=post_tag" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 $termExists = $termList.terms | Where-Object { $_.id -eq $createdTermId }
 Assert-True ($null -ne $termExists) "更新后标签在后台列表中"
 Assert-True ($termExists.count -eq 0) "未关联文章的新标签计数为 0（实际 $($termExists.count)）"
@@ -183,7 +183,7 @@ Assert-True ($deletedTerm.status -eq "deleted") "删除标签返回 deleted"
 $createdTermId = 0
 
 # 默认分类删除保护：被 default_category 指向的分类拒绝删除，返回 400
-$settingsNow = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers @{ Cookie = $sessionCookie }
+$settingsNow = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 $defaultCatId = [int64]$settingsNow.default_category
 Assert-True ($defaultCatId -gt 0) "读取到默认分类 ID（id=$defaultCatId）"
 try {
@@ -203,7 +203,7 @@ try {
 }
 
 # 7. 设置读写链路
-$settingsBaseline = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers @{ Cookie = $sessionCookie }
+$settingsBaseline = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 Assert-True ($null -ne $settingsBaseline.title) "读取设置基线成功"
 
 $settingsPatch = [ordered]@{
@@ -237,7 +237,7 @@ $settingsPatch = [ordered]@{
 $saved = Post-Json "/admin/api/settings" $settingsPatch
 Assert-True ($saved.status -eq "saved") "保存设置返回 saved"
 
-$settingsAfter = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers @{ Cookie = $sessionCookie }
+$settingsAfter = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 Assert-True ($settingsAfter.posts_per_page -eq 8 -and $settingsAfter.comments_per_page -eq 25 -and $settingsAfter.comment_order -eq "desc") "设置回读命中改动（每页 $($settingsAfter.posts_per_page) / 评论 $($settingsAfter.comments_per_page) / 排序 $($settingsAfter.comment_order)）"
 
 # 8. 清理：文章、残留术语、设置回退、user_pass 回退
@@ -307,7 +307,7 @@ Assert-True ($termsAfter -eq $baselineTerms) "术语数量回退基线（基线 
 Assert-True ($taxAfter -eq $baselineTax) "分类法数量回退基线（基线 $baselineTax，当前 $taxAfter）"
 Assert-True ($relAfter -eq $baselineRel) "关系数量回退基线（基线 $baselineRel，当前 $relAfter）"
 
-$settingsRestored = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers @{ Cookie = $sessionCookie }
+$settingsRestored = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/settings" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 Assert-True ($settingsRestored.posts_per_page -eq $settingsBaseline.posts_per_page) "设置回退基线（posts_per_page 恢复 $($settingsRestored.posts_per_page)）"
 
 Write-Host ""

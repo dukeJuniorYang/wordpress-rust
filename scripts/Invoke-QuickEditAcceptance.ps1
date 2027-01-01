@@ -75,7 +75,7 @@ function Post-Json([string]$path, $body) {
     Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl$path" `
         -ContentType "application/json" `
         -Body ($body | ConvertTo-Json -Depth 8) `
-        -Headers @{ Cookie = $sessionCookie }
+        -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 }
 
 # 1. 健康检查
@@ -136,7 +136,7 @@ try {
     $createdPostId = [int64]$created.id
 
     # 7. 打开快速编辑表单页
-    $formPage = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/posts/$createdPostId/quick-edit" -Headers @{ Cookie = $sessionCookie }
+    $formPage = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/posts/$createdPostId/quick-edit" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($formPage.StatusCode -eq 200) "GET 快速编辑表单页返回 200"
     Assert-True ($formPage.Content -match "快速编辑临时文章") "表单回显原标题"
     Assert-True ($formPage.Content -match "value=`"$MarkerSlug`"") "表单回显原 slug"
@@ -153,7 +153,7 @@ try {
     Assert-True ($edited.status -eq "quick-edited") "快速编辑返回 quick-edited（id=$($edited.id)）"
 
     # 9. 后台列表回读命中改动
-    $adminPosts = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts" -Headers @{ Cookie = $sessionCookie }
+    $adminPosts = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     $row = $adminPosts.posts | Where-Object { $_.id -eq $createdPostId }
     Assert-True ($null -ne $row) "快速编辑后文章仍在后台列表"
     Assert-True ($row.title -eq "快速编辑后标题") "标题回写命中（实际 $($row.title)）"

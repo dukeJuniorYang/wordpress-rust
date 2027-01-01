@@ -6,6 +6,7 @@
 
 ### 新增
 
+- 后台 CSRF nonce 门禁（`docs/17` G-01）：会话级 nonce 随登录签发（32 位十六进制），新增 `csrf_guard` 中间件对带会话的后台写请求校验，令牌取请求头 `X-WP-Nonce` 或表单字段 `_wpnonce`，失败返回 403（`/admin/api` 为 `error=csrf_failed` JSON）；后台页面统一注入脚本自动补 hidden 字段与 fetch 请求头。匿名写请求仍交给能力门禁返回 401 / 303，不被报成 CSRF 失败。
 - 前台表单限流（`docs/17` G-08，决策 Q20 方案①）：新增 `ratelimit` 模块（`Quota` 窗口配额、纯函数 `advance`、三桶 `comment` / `register` / `forgot` 的 `RateLimiter`，`limit=0` 关闭、超 1024 条顺手清理过期项）。默认取 WP 口径：评论同 IP 15 秒 1 条（`COMMENT_FLOOD_INTERVAL_SECS`）、注册 5 次 / 600 秒（`REGISTER_RATE_LIMIT`）、找回 3 次 / 600 秒（`FORGOT_RATE_LIMIT`）。超限返回 429 + `Retry-After`（评论与找回为 HTML 提示，注册为 `error=rate_limited` 的 JSON）；客户端 IP 复用 `resolve_client_ip`，`X-Forwarded-For` 仅对可信代理生效。
 - 文章 RSS 订阅源（G-15，决策 Q18 最小实现）：新增 `GET /feed` 与 `/feed/`，输出 `application/rss+xml; charset=utf-8` 的 RSS 2.0，最多 10 条；复用列表装配保证条目链接与固定链接结构一致，标题 / 摘要经 XML 转义，`pubDate` 由 `date_gmt` 经 `rfc822_date` 转 RFC 822。评论与分类 feed 未做。
 - 两条真实库验收脚本：`Invoke-FormRateLimitAcceptance.ps1`（7 项，用 `curl --interface` 绑定独立回环地址避免污染其它脚本计数，服务关闭限流时自适应输出 SKIP）、`Invoke-FeedAcceptance.ps1`（20 项）。
@@ -51,6 +52,7 @@
 
 ### 工程化
 
+- 后台验收脚本统一携带 CSRF 令牌：`RegressionCommon` 新增 `Get-AdminHeaders` / `Get-AdminCsrfNonce` / `Get-ResponseHeader`（按 Cookie 惰性抓一次后台页面取 `var WP_NONCE` 并缓存，取不到降级为只带 Cookie）；33 个脚本的 122 处 `-Headers @{ Cookie = $x }` 改为 `-Headers (Get-AdminHeaders $BaseUrl $x)`，匿名 401 断言保持原样。新增 `Invoke-AdminCsrfAcceptance.ps1`（15 项，写请求打向不存在的文章 ID，无副作用）。
 - 回归与 CI 环境的限流开关：各验收脚本从同一 IP 连发评论 / 注册，保留生产配额会让相邻脚本互相限到 429。CI（`ci.yml` 的 S2 启动步骤）与本地全量回归驱动显式设 `COMMENT_FLOOD_INTERVAL_SECS=0`、`REGISTER_RATE_LIMIT=0/600`、`FORGOT_RATE_LIMIT=0/600`；限流本身由 5 个单测与窄配额环境下的 `Invoke-FormRateLimitAcceptance.ps1` 覆盖。
 
 

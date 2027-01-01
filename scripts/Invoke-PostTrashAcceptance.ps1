@@ -76,7 +76,7 @@ function Post-Json([string]$path, $body) {
     Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl$path" `
         -ContentType "application/json" `
         -Body ($body | ConvertTo-Json -Depth 8) `
-        -Headers @{ Cookie = $sessionCookie }
+        -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 }
 
 # 1. 健康检查
@@ -128,7 +128,7 @@ $created = Post-Json "/admin/api/posts/new" $postPayload
 Assert-True ($created.id -gt 0) "新建文章返回 201 与 ID（id=$($created.id)）"
 $createdPostId = [int64]$created.id
 
-$adminPosts = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts" -Headers @{ Cookie = $sessionCookie }
+$adminPosts = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 $postExists = $adminPosts.posts | Where-Object { $_.id -eq $createdPostId }
 Assert-True ($null -ne $postExists) "新建文章出现在后台列表"
 
@@ -139,7 +139,7 @@ Assert-True ($trashed.status -eq "trashed") "移入回收站返回 trashed（id=
 $dbStatus = (Invoke-MysqlSql "SELECT post_status FROM ${TablePrefix}posts WHERE ID=$createdPostId;" | Select-Object -Last 1).Trim()
 Assert-True ($dbStatus -eq "trash") "DB 文章状态置为 trash（实际 $dbStatus）"
 
-$trashList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts?status=trash" -Headers @{ Cookie = $sessionCookie }
+$trashList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts?status=trash" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 $trashRow = $trashList.posts | Where-Object { $_.id -eq $createdPostId }
 Assert-True ($null -ne $trashRow) "回收站列表可查到该文章"
 
@@ -169,7 +169,7 @@ Assert-True ($relLeft -eq 0) "文章关系已清理（残留 $relLeft）"
 $metaLeft = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}postmeta WHERE post_id=$createdPostId;"
 Assert-True ($metaLeft -eq 0) "文章元数据已清理（残留 $metaLeft）"
 
-$adminAfter = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts" -Headers @{ Cookie = $sessionCookie }
+$adminAfter = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/posts" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 $stillThere = $adminAfter.posts | Where-Object { $_.id -eq $createdPostId }
 Assert-True ($null -ne $stillThere -eq $false) "永久删除后后台列表不再包含该文章"
 

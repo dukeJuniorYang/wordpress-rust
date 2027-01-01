@@ -75,7 +75,7 @@ function Get-ResponseHeader($response, [string]$name) {
 function Get-MediaList([string]$query) {
     $url = "$BaseUrl/admin/api/media"
     if ($query) { $url = "$url`?q=" + [uri]::EscapeDataString($query) }
-    Invoke-RestMethod -UseBasicParsing $url -Headers @{ Cookie = $sessionCookie }
+    Invoke-RestMethod -UseBasicParsing $url -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 }
 
 # 1. 健康检查
@@ -143,7 +143,7 @@ try {
     $pngPath = Join-Path $env:TEMP "wp-media-delete-acceptance.png"
     Save-TestPng -Path $pngPath -Width 200 -Height 120 -Red 160 -Green 60 -Blue 40 | Out-Null
 
-    $upload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers @{ Cookie = $sessionCookie } -Form @{
+    $upload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) -Form @{
         title = "删除回归临时附件"
         alt   = "删除回归替代文本"
         file  = Get-Item $pngPath
@@ -158,7 +158,7 @@ try {
     Assert-True ($null -ne $uploadHit) "删除前按标题可筛到临时附件"
 
     # 8. 删除附件并核验列表与数据库
-    $deleted = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/$createdAttachmentId/delete" -Headers @{ Cookie = $sessionCookie }
+    $deleted = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/$createdAttachmentId/delete" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($deleted.status -eq "deleted") "删除接口返回 status=deleted"
 
     $afterList = Get-MediaList $null
@@ -173,7 +173,7 @@ try {
     # 9. 重复删除 / 不存在 ID 返回 404
     $again = $false
     try {
-        Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/$createdAttachmentId/delete" -Headers @{ Cookie = $sessionCookie } | Out-Null
+        Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/$createdAttachmentId/delete" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) | Out-Null
         $again = $true
     } catch {
         $code = $_.Exception.Response.StatusCode.value__
@@ -183,7 +183,7 @@ try {
 
     $missing = $false
     try {
-        Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/999999/delete" -Headers @{ Cookie = $sessionCookie } | Out-Null
+        Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/999999/delete" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) | Out-Null
         $missing = $true
     } catch {
         $code = $_.Exception.Response.StatusCode.value__

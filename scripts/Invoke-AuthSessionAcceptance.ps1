@@ -114,7 +114,7 @@ try {
     $rememberedCookie = ($remembered.Cookie -split ";" | Select-Object -First 1)
     try {
         $logout = Invoke-WebRequest -UseBasicParsing -Method Get "$BaseUrl/admin/logout" `
-            -Headers @{ Cookie = $rememberedCookie } -MaximumRedirection 0 -ErrorAction Stop
+            -Headers (Get-AdminHeaders $BaseUrl $rememberedCookie) -MaximumRedirection 0 -ErrorAction Stop
         $logoutCookie = Get-ResponseHeader $logout "Set-Cookie"
     } catch {
         $logoutCookie = Get-ResponseHeader $_.Exception.Response "Set-Cookie"

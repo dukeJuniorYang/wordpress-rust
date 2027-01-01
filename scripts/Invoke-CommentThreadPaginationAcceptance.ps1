@@ -147,23 +147,23 @@ VALUES
     Assert-True (-not ($frontAuthors -contains "F6TempTrash")) "前台排除 trash 评论"
 
     # 8. 后台 API：spam / trash 过滤隔离；approved / pending 基线不回归
-    $spamList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=spam" -Headers @{ Cookie = $sessionCookie }
+    $spamList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=spam" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     $spamBad = @($spamList.items | Where-Object { $_.approved -ne "spam" })
     Assert-True ($spamBad.Count -eq 0) "spam 过滤结果均为 spam 状态"
     Assert-True ($spamList.total -eq ($baselineSpam + 1)) "spam 计数 = 基线 + 1（$($spamList.total) / $baselineSpam）"
 
-    $trashList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=trash" -Headers @{ Cookie = $sessionCookie }
+    $trashList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=trash" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     $trashBad = @($trashList.items | Where-Object { $_.approved -ne "trash" })
     Assert-True ($trashBad.Count -eq 0) "trash 过滤结果均为 trash 状态"
     Assert-True ($trashList.total -eq ($baselineTrash + 1)) "trash 计数 = 基线 + 1（$($trashList.total) / $baselineTrash）"
 
-    $approvedList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=approved" -Headers @{ Cookie = $sessionCookie }
+    $approvedList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=approved" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($approvedList.total -eq ($baselineApproved + 1)) "approved 计数 = 基线 + 回复（$($approvedList.total) / $baselineApproved）"
-    $pendingList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=pending" -Headers @{ Cookie = $sessionCookie }
+    $pendingList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=pending" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($pendingList.total -eq $baselinePending) "pending 计数不回归（$($pendingList.total) / $baselinePending）"
 
     # 9. 后台页面：spam/trash 筛选项与徽标
-    $adminPage = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/comments?status=spam" -Headers @{ Cookie = $sessionCookie }
+    $adminPage = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/comments?status=spam" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($adminPage.StatusCode -eq 200) "后台 spam 过滤页面 200"
     Assert-True ($adminPage.Content -match 'value="spam"') "后台下拉含垃圾筛选项"
     Assert-True ($adminPage.Content -match 'value="trash"') "后台下拉含回收站筛选项"

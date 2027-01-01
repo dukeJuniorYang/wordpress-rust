@@ -10,7 +10,7 @@ use axum::{
     Router,
     body::Body,
     extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{Next, from_fn, from_fn_with_state},
     response::{Html, IntoResponse, Json, Redirect, Response},
     routing::{get, post},
@@ -218,7 +218,9 @@ async fn main() -> anyhow::Result<()> {
         .merge(admin_settings)
         .merge(admin_comments)
         .merge(admin_media)
-        .merge(admin_users);
+        .merge(admin_users)
+        // 后台 CSRF 门禁（G-01）：带会话的写请求必须携带会话级 nonce。
+        .layer(from_fn_with_state(state.clone(), csrf_guard));
 
     let app = Router::new()
         .route("/", get(front_page))
@@ -542,6 +544,177 @@ async fn seo_layer(State(state): State<AppState>, req: Request, next: Next) -> R
     // 长度变了，交给下游按实际字节重算，避免沿用旧的 Content-Length。
     parts.headers.remove(header::CONTENT_LENGTH);
     Response::from_parts(parts, Body::from(patched))
+}
+
+/// 后台写请求携带 CSRF 令牌的请求头（与 WP 的 `X-WP-Nonce` 同口径）。
+const CSRF_NONCE_HEADER: &str = "x-wp-nonce";
+/// 传统表单提交时 CSRF 令牌的字段名（与 WP 的 `_wpnonce` 同口径）。
+const CSRF_FORM_FIELD: &str = "_wpnonce";
+const CSRF_FAILED_MESSAGE: &str = "请求校验失败，请刷新后台页面后重试";
+/// 读取响应体做注入时的上限；超限放弃注入而不是截断响应。
+const CSRF_BODY_LIMIT: usize = 4 * 1024 * 1024;
+
+/// 后台 CSRF 门禁（`docs/17` G-01）。
+///
+/// 口径：
+/// - 只有带有效会话的写请求（非 GET / HEAD / OPTIONS）才校验；匿名请求直接放行给
+///   能力门禁，保持既有的 401 / 303 语义（「未登录」不应被报成「CSRF 失败」）。
+/// - 令牌来源二选一：请求头 `X-WP-Nonce`（后台 JS fetch），或表单体里的 `_wpnonce`
+///   （后台传统表单 post）。带 JSON 体的接口必须走请求头。
+/// - 后台 HTML 页面统一注入一段脚本：把令牌写进 `var WP_NONCE`、给所有 POST 表单补
+///   hidden 字段、并包装 `fetch` 自动加请求头，因此模板不用逐个手写令牌。
+async fn csrf_guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let nonce = match state.auth.session_nonce(req.headers()) {
+        Some(nonce) => nonce,
+        None => return next.run(req).await,
+    };
+    let path = req.uri().path().to_string();
+    let wants_json = path.starts_with("/admin/api");
+    let mut req = req;
+    if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        let supplied = match req
+            .headers()
+            .get(CSRF_NONCE_HEADER)
+            .and_then(|value| value.to_str().ok())
+        {
+            Some(value) => Some(value.to_string()),
+            None if is_form_body(req.headers()) => {
+                let (parts, body) = req.into_parts();
+                let bytes = match axum::body::to_bytes(body, CSRF_BODY_LIMIT).await {
+                    Ok(bytes) => bytes,
+                    Err(_) => return csrf_failed(wants_json),
+                };
+                let value = form_field_value(&bytes, CSRF_FORM_FIELD);
+                req = Request::from_parts(parts, Body::from(bytes));
+                value
+            }
+            None => None,
+        };
+        if !csrf_token_matches(&nonce, supplied.as_deref()) {
+            return csrf_failed(wants_json);
+        }
+    }
+    let response = next.run(req).await;
+    if !path.starts_with("/admin") {
+        return response;
+    }
+    let is_html = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.starts_with("text/html"))
+        .unwrap_or(false);
+    if !is_html {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, CSRF_BODY_LIMIT).await else {
+        return Response::from_parts(parts, Body::empty());
+    };
+    let html = String::from_utf8_lossy(&bytes);
+    let patched = inject_csrf_script(&html, &nonce);
+    if patched == html {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    // 长度变了，交给下游重算 Content-Length。
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(patched))
+}
+
+fn is_form_body(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.starts_with("application/x-www-form-urlencoded"))
+        .unwrap_or(false)
+}
+
+/// 从 urlencoded 表单体里取指定字段的值（做 `+` 与百分号解码）。
+fn form_field_value(body: &[u8], name: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(body);
+    text.split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| form_url_decode(key).trim() == name)
+        .map(|(_, value)| form_url_decode(value))
+}
+
+fn form_url_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => {
+                let hex = &input[index + 1..index + 3];
+                match u8::from_str_radix(hex, 16) {
+                    Ok(byte) => {
+                        out.push(byte);
+                        index += 3;
+                    }
+                    Err(_) => {
+                        out.push(b'%');
+                        index += 1;
+                    }
+                }
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// 令牌比对：长度一致 + 常数时间比较，避免留下可测的时间差。
+fn csrf_token_matches(expected: &str, supplied: Option<&str>) -> bool {
+    let Some(supplied) = supplied else {
+        return false;
+    };
+    let supplied = supplied.trim();
+    if supplied.is_empty() || supplied.len() != expected.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in supplied.as_bytes().iter().zip(expected.as_bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn csrf_failed(wants_json: bool) -> Response {
+    if wants_json {
+        let body = serde_json::json!({
+            "error": "csrf_failed",
+            "message": CSRF_FAILED_MESSAGE,
+        });
+        (StatusCode::FORBIDDEN, Json(body)).into_response()
+    } else {
+        let body = format!(
+            r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>403</title><body><h1>403</h1><p>{}</p><p><a href="/admin/posts">返回后台</a></p></body></html>"#,
+            html_escape(CSRF_FAILED_MESSAGE)
+        );
+        (StatusCode::FORBIDDEN, Html(body)).into_response()
+    }
+}
+
+/// 后台页面注入的令牌脚本：暴露 `WP_NONCE`、给 POST 表单补 hidden 字段、包装 `fetch`。
+fn csrf_script(nonce: &str) -> String {
+    format!(
+        r#"<script>var WP_NONCE="{nonce}";(function(){{function inject(){{var forms=document.querySelectorAll('form');for(var i=0;i<forms.length;i++){{var f=forms[i];var m=(f.getAttribute('method')||'').toLowerCase();if(m!=='post')continue;if(f.querySelector('input[name="_wpnonce"]'))continue;var h=document.createElement('input');h.type='hidden';h.name='_wpnonce';h.value=WP_NONCE;f.appendChild(h);}}}}if(document.readyState==='loading'){{document.addEventListener('DOMContentLoaded',inject);}}else{{inject();}}if(window.fetch){{var orig=window.fetch;window.fetch=function(input,init){{init=init||{{}};var h=new Headers(init.headers||{{}});if(!h.has('X-WP-Nonce'))h.set('X-WP-Nonce',WP_NONCE);init.headers=h;return orig.call(this,input,init);}};}}}})();</script>"#
+    )
+}
+
+/// 在页面 `</body>` 之前插入令牌脚本；没有 `</body>` 时原样返回（不猜结构）。
+fn inject_csrf_script(html: &str, nonce: &str) -> String {
+    match html.rfind("</body>") {
+        Some(index) => format!("{}{}{}", &html[..index], csrf_script(nonce), &html[index..]),
+        None => html.to_string(),
+    }
 }
 
 /// 把一组后台路由挂到指定细分能力的保护中间件下；状态随 `AppState` 克隆传递。
@@ -5839,5 +6012,60 @@ mod tests {
         let payload = serde_json::json!({ "posts": posts });
         let xml = render_article_feed(&options, &payload, 2);
         assert_eq!(xml.matches("<item>").count(), 2);
+    }
+
+    #[test]
+    fn form_field_value_reads_and_decodes_nonce() {
+        let body = b"title=hello&_wpnonce=0123456789abcdef&next=%E4%B8%AD";
+        assert_eq!(
+            form_field_value(body, CSRF_FORM_FIELD),
+            Some("0123456789abcdef".to_string())
+        );
+        assert_eq!(form_field_value(body, "next"), Some("中".to_string()));
+        assert_eq!(form_field_value(body, "missing"), None);
+        // `+` 在表单体里代表空格；百分号非法时按字面量保留。
+        assert_eq!(
+            form_field_value(b"_wpnonce=a+b%zz", CSRF_FORM_FIELD),
+            Some("a b%zz".to_string())
+        );
+    }
+
+    #[test]
+    fn csrf_token_matches_requires_exact_value() {
+        assert!(csrf_token_matches("abc123", Some("abc123")));
+        assert!(csrf_token_matches("abc123", Some(" abc123 ")));
+        assert!(!csrf_token_matches("abc123", None));
+        assert!(!csrf_token_matches("abc123", Some("")));
+        assert!(!csrf_token_matches("abc123", Some("abc124")));
+        assert!(!csrf_token_matches("abc123", Some("abc1234")));
+    }
+
+    #[test]
+    fn inject_csrf_script_places_token_before_body_end() {
+        let html =
+            "<html><body><form method=\"post\" action=\"/admin/api/posts\"></form></body></html>";
+        let patched = inject_csrf_script(html, "nonce42");
+        assert!(patched.contains(r#"var WP_NONCE="nonce42";"#));
+        assert!(
+            patched.ends_with("</body></html>"),
+            "脚本应插在 </body> 之前"
+        );
+        assert!(
+            patched.find("WP_NONCE").expect("含令牌") < patched.find("</body>").expect("含尾标签")
+        );
+        // 没有 </body> 的响应原样返回，避免拼接出坏结构。
+        assert_eq!(
+            inject_csrf_script("<div>片段</div>", "nonce42"),
+            "<div>片段</div>"
+        );
+    }
+
+    #[test]
+    fn csrf_script_covers_forms_and_fetch() {
+        let script = csrf_script("nonce42");
+        assert!(script.contains("querySelectorAll('form')"));
+        assert!(script.contains("_wpnonce"));
+        assert!(script.contains("X-WP-Nonce"));
+        assert!(script.contains("window.fetch"));
     }
 }

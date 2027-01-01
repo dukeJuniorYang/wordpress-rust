@@ -73,7 +73,7 @@ function Post-Json([string]$path, $body) {
     Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl$path" `
         -ContentType "application/json" `
         -Body ($body | ConvertTo-Json -Depth 8) `
-        -Headers @{ Cookie = $sessionCookie }
+        -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
 }
 
 # 1. 健康检查
@@ -113,7 +113,7 @@ try {
     Save-TestPng -Path $pngPath -Width 200 -Height 120 -Red 70 -Green 90 -Blue 130 | Out-Null
 
     # 6. 上传无归属测试附件
-    $upload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers @{ Cookie = $sessionCookie } -Form @{
+    $upload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) -Form @{
         title     = "编辑回归原始标题"
         alt       = "原始替代文本"
         parent_id = "0"
@@ -133,7 +133,7 @@ try {
     } | Out-Null
 
     $filterUrl = "$BaseUrl/admin/api/media?q=" + [uri]::EscapeDataString("编辑回归更新后标题")
-    $afterList = Invoke-RestMethod -UseBasicParsing $filterUrl -Headers @{ Cookie = $sessionCookie }
+    $afterList = Invoke-RestMethod -UseBasicParsing $filterUrl -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     $edited = $afterList.items | Where-Object { $_.id -eq $createdAttachmentId }
     Assert-True ($null -ne $edited) "筛选列表可查到更新后的附件"
     if ($edited) {
@@ -157,7 +157,7 @@ try {
     }
     Assert-True (-not $badEditOk) "非法归属编辑不应写入成功"
 
-    $recheck = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/media" -Headers @{ Cookie = $sessionCookie }
+    $recheck = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/media" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     $still = $recheck.items | Where-Object { $_.id -eq $createdAttachmentId }
     if ($still) {
         Assert-True ($still.title -eq "编辑回归更新后标题") "拒绝后原标题未被破坏"
@@ -180,7 +180,7 @@ try {
     Assert-True (-not $missingOk) "不存在附件不应更新成功"
 
     # 10. HTML 编辑页可打开并回填当前值
-    $editPage = Invoke-WebRequest -UseBasicParsing -Method Get "$BaseUrl/admin/media/$createdAttachmentId/edit" -Headers @{ Cookie = $sessionCookie }
+    $editPage = Invoke-WebRequest -UseBasicParsing -Method Get "$BaseUrl/admin/media/$createdAttachmentId/edit" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($editPage.StatusCode -eq 200) "HTML 编辑页返回 200"
     Assert-True ($editPage.Content -match 'name="title"') "编辑页含标题输入框"
     Assert-True ($editPage.Content -match 'name="alt"') "编辑页含替代文本输入框"

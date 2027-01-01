@@ -40,6 +40,8 @@ const DUMMY_PASSWORD_HASH: &str = "$P$BL3.D7YbVkiv1TpUhQyyXtDGn.25O.0";
 struct AdminSession {
     user: AdminUser,
     expires_at: Instant,
+    /// 会话级 CSRF 令牌（对齐 WP nonce 的「随会话签发、不随请求变化」口径）。
+    nonce: String,
 }
 
 #[derive(Default)]
@@ -192,6 +194,7 @@ impl AdminAuth {
             AdminSession {
                 user,
                 expires_at: now + ttl,
+                nonce: new_token(),
             },
         );
         token
@@ -220,6 +223,21 @@ impl AdminAuth {
     pub fn logout(&self, token: &str) {
         let mut inner = self.inner.lock().expect("auth mutex poisoned");
         inner.sessions.remove(token);
+    }
+
+    /// 取当前会话的 CSRF 令牌；未登录或会话过期返回 `None`。
+    ///
+    /// 与 `session_user` 一样只读身份信息，不做放行 / 拒绝决定；
+    /// 校验由后台 `csrf_guard` 中间件负责，未登录请求交给能力门禁返回 401 / 303。
+    pub fn session_nonce(&self, headers: &axum::http::HeaderMap) -> Option<String> {
+        let token = bearer_token(headers)?;
+        let now = Instant::now();
+        let mut inner = self.inner.lock().expect("auth mutex poisoned");
+        inner.sessions.retain(|_, session| session.expires_at > now);
+        inner
+            .sessions
+            .get(&token)
+            .map(|session| session.nonce.clone())
     }
 }
 
@@ -604,6 +622,7 @@ mod tests {
                 AdminSession {
                     user: user(),
                     expires_at: Instant::now() - Duration::from_secs(1),
+                    nonce: "stale-nonce".to_string(),
                 },
             );
         }
@@ -652,5 +671,58 @@ mod tests {
         assert_eq!(LoginError::Invalid.message(), "登录名或密码错误");
         assert_eq!(LoginError::Locked.code(), "login_locked");
         assert_eq!(LoginError::Invalid.code(), "invalid_credential");
+    }
+
+    fn cookie_headers(token: &str) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            axum::http::HeaderValue::from_str(&format!("{SESSION_COOKIE}={token}"))
+                .expect("Cookie 头合法"),
+        );
+        headers
+    }
+
+    #[test]
+    fn session_nonce_is_stable_and_dropped_with_session() {
+        let auth = AdminAuth::new();
+        let token = auth.login(user(), false);
+        let headers = cookie_headers(&token);
+
+        let first = auth.session_nonce(&headers).expect("登录后应有 CSRF 令牌");
+        let second = auth.session_nonce(&headers).expect("同一会话可重复读取");
+        assert_eq!(first, second, "同一会话的 CSRF 令牌应保持稳定");
+        assert_eq!(first.len(), 32, "CSRF 令牌长度与会话令牌一致");
+        assert_ne!(first, token, "CSRF 令牌不应复用会话令牌");
+
+        auth.logout(&token);
+        assert!(auth.session_nonce(&headers).is_none(), "退出后令牌失效");
+    }
+
+    #[test]
+    fn session_nonce_absent_for_anonymous_request() {
+        let auth = AdminAuth::new();
+        assert!(
+            auth.session_nonce(&axum::http::HeaderMap::new()).is_none(),
+            "未带 Cookie 的请求没有 CSRF 令牌"
+        );
+        assert!(
+            auth.session_nonce(&cookie_headers("missing")).is_none(),
+            "无效会话令牌没有 CSRF 令牌"
+        );
+    }
+
+    #[test]
+    fn distinct_sessions_get_distinct_nonces() {
+        let auth = AdminAuth::new();
+        let a = auth.login(user(), false);
+        let b = auth.login(user(), false);
+        let nonce_a = auth
+            .session_nonce(&cookie_headers(&a))
+            .expect("会话 A 令牌");
+        let nonce_b = auth
+            .session_nonce(&cookie_headers(&b))
+            .expect("会话 B 令牌");
+        assert_ne!(nonce_a, nonce_b, "不同会话的 CSRF 令牌应互相独立");
     }
 }

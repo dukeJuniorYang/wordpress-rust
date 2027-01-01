@@ -142,7 +142,7 @@ try {
         try {
             Invoke-WebRequest -UseBasicParsing -Method Post "$BaseUrl/admin/api/comments/$editCommentId/edit" `
                 -ContentType "application/x-www-form-urlencoded" -Body $editBody `
-                -Headers @{ Cookie = $sessionCookie } -MaximumRedirection 0 | Out-Null
+                -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) -MaximumRedirection 0 | Out-Null
             Assert-True $false "编辑保存应跳转"
         } catch {
             $code = $_.Exception.Response.StatusCode.value__
@@ -154,7 +154,7 @@ try {
         Assert-True ($afterAuthor -eq "回归改后作者") "编辑后作者落库（实际 $afterAuthor）"
         Assert-True ($afterContent -eq "回归改后内容") "编辑后内容落库（实际 $afterContent）"
 
-        $editPage = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/comments/$editCommentId/edit" -Headers @{ Cookie = $sessionCookie }
+        $editPage = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/comments/$editCommentId/edit" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
         Assert-True ($editPage.Content -match "回归改后作者") "编辑页回显改后作者"
         Assert-True ($editPage.Content -match "回归改后内容") "编辑页回显改后内容"
     }
@@ -167,7 +167,7 @@ try {
     Invoke-MysqlSql "UPDATE ${TablePrefix}posts SET comment_count=$baselinePostCount + 1 WHERE ID=$tempPostId;" | Out-Null
     Assert-True ($tempCommentId -gt 0) "临时已审评论已插入（id=$tempCommentId）"
 
-    $delete = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/comments/$tempCommentId/delete" -Headers @{ Cookie = $sessionCookie }
+    $delete = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/comments/$tempCommentId/delete" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($delete.status -eq "deleted") "删除接口返回 status=deleted（实际 $($delete.status)）"
 
     $tempRow = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}comments WHERE comment_ID=$tempCommentId;"
@@ -175,13 +175,13 @@ try {
     $countAfterDelete = Get-Scalar "SELECT comment_count FROM ${TablePrefix}posts WHERE ID=$tempPostId;"
     Assert-True ($countAfterDelete -eq $baselinePostCount) "删除已审评论后文章计数回退基线（基线 $baselinePostCount，当前 $countAfterDelete）"
 
-    $allList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=all" -Headers @{ Cookie = $sessionCookie }
+    $allList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=all" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     $inList = @($allList.items | Where-Object { $_.id -eq $tempCommentId })
     Assert-True ($inList.Count -eq 0) "后台列表不再出现已删除评论"
 
     # 8. 不存在评论删除返回 404
     try {
-        Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/comments/999999/delete" -Headers @{ Cookie = $sessionCookie } | Out-Null
+        Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/comments/999999/delete" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) | Out-Null
         Assert-True $false "不存在评论删除应返回 404"
     } catch {
         $code = $_.Exception.Response.StatusCode.value__

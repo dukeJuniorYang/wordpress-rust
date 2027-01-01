@@ -93,7 +93,7 @@ function New-TempPng([string]$path, [int]$red, [int]$green, [int]$blue) {
 }
 
 function Upload-TempAttachment([string]$title, [string]$pngPath) {
-    $upload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers @{ Cookie = $sessionCookie } -Form @{
+    $upload = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/upload" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) -Form @{
         title = $title
         alt   = "级联回归替代文本"
         file  = Get-Item $pngPath
@@ -183,7 +183,7 @@ try {
     Invoke-MysqlSql "UPDATE ${TablePrefix}postmeta SET meta_value='$escapedMeta' WHERE post_id=$attachmentBId AND meta_key='_wp_attachment_metadata';" | Out-Null
 
     # 8. 删除 A
-    $deletedA = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/$attachmentAId/delete" -Headers @{ Cookie = $sessionCookie }
+    $deletedA = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/$attachmentAId/delete" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($deletedA.status -eq "deleted") "删除 A 返回 status=deleted"
 
     # 9. 数据库侧级联核验
@@ -201,14 +201,14 @@ try {
     Assert-True (Test-FileExists $attachmentAThumb) "删除 A 后被 B 引用的共用缩略图保留"
 
     # 11. 删除 B
-    $deletedB = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/$attachmentBId/delete" -Headers @{ Cookie = $sessionCookie }
+    $deletedB = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/$attachmentBId/delete" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($deletedB.status -eq "deleted") "删除 B 返回 status=deleted"
     Assert-True (-not (Test-FileExists $attachmentBFile)) "删除 B 后 B 原图物理文件已移除"
 
     # 12. 重复删除 / 不存在 ID 返回 404
     $again = $false
     try {
-        Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/$attachmentAId/delete" -Headers @{ Cookie = $sessionCookie } | Out-Null
+        Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/$attachmentAId/delete" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) | Out-Null
         $again = $true
     } catch {
         $code = $_.Exception.Response.StatusCode.value__
