@@ -113,11 +113,29 @@ try {
     $admin = Get-Page "/admin/posts"
     Assert-True ($admin.Content.Contains("2027-01-02 04:00:00")) "后台文章列表展示站点本地时间（修改时间列）"
 
+    # 接口契约：date / modified 给站点本地时间，date_gmt / modified_gmt 给库内 UTC 原值
+    $listPayload = Invoke-RestMethod -UseBasicParsing -TimeoutSec 10 "$BaseUrl/api/posts"
+    $item = $listPayload.posts | Where-Object { $_.slug -eq $MarkerSlug } | Select-Object -First 1
+    Assert-True ($null -ne $item) "接口 /api/posts 能查到样本"
+    if ($null -ne $item) {
+        Assert-True ($item.date -eq "2027-01-02 04:00:00") "接口 date 为站点本地时间（$($item.date)）"
+        Assert-True ($item.date_gmt -eq "2027-01-01 20:00:00") "接口 date_gmt 为库内 UTC 原值（$($item.date_gmt)）"
+    }
+
+    $detailPayload = Invoke-RestMethod -UseBasicParsing -TimeoutSec 10 "$BaseUrl/api/posts/$MarkerSlug"
+    Assert-True ($detailPayload.date -eq "2027-01-02 04:00:00") "详情接口 date 为站点本地时间"
+    Assert-True ($detailPayload.date_gmt -eq "2027-01-01 20:00:00") "详情接口 date_gmt 为库内 UTC 原值"
+    Assert-True ($detailPayload.modified -eq "2027-01-02 04:00:00") "详情接口 modified 为站点本地时间"
+    Assert-True ($detailPayload.modified_gmt -eq "2027-01-01 20:00:00") "详情接口 modified_gmt 为库内 UTC 原值"
+
     # gmt_offset = 0：同一页面应回到 UTC 原值，证明由站点偏移驱动
     Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='0' WHERE option_name='gmt_offset';" | Out-Null
     $frontUtc = Get-Page "/"
     Assert-True ($frontUtc.Content.Contains("2027-01-01 20:00")) "偏移改为 0 后前台回到 UTC 原值"
     Assert-True (-not $frontUtc.Content.Contains("2027-01-02 04:00")) "偏移改为 0 后不再出现本地时间"
+    $utcPayload = Invoke-RestMethod -UseBasicParsing -TimeoutSec 10 "$BaseUrl/api/posts"
+    $utcItem = $utcPayload.posts | Where-Object { $_.slug -eq $MarkerSlug } | Select-Object -First 1
+    Assert-True ($null -ne $utcItem -and $utcItem.date -eq "2027-01-01 20:00:00") "偏移改为 0 后接口 date 回到 UTC 原值"
 } finally {
     Invoke-MysqlSql "DELETE FROM ${TablePrefix}posts WHERE post_name='$MarkerSlug';" | Out-Null
     $remaining = Invoke-MysqlSql "SELECT COUNT(*) FROM ${TablePrefix}posts WHERE post_name='$MarkerSlug';" | Select-Object -Last 1
