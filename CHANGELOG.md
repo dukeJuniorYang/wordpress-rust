@@ -12,6 +12,8 @@
 
 ### 变更
 
+- 评论审核判定按 WP `check_comment()` 源码收口（口径 #33 后续切片）：`decide_comment_verdict` 新增 `has_author_and_email` 入参，「曾批准作者豁免」开关（`comment_previously_approved`）正式接入判定——WP 默认开启时无已批准历史的新访客入待审、有关键词命中或手动审核开启时豁免不生效、author 或 email 缺一即待审；修复此前该开关完全不参与判定导致「新访客一律直过」的偏差。补 3 组单测（新访客待审、缺邮箱待审、关键词覆盖豁免），`Invoke-CommentExemptionAcceptance.ps1` 扩至 15 项断言；直过通路脚本显式关闭该开关并在 finally 恢复。
+
 - 评论豁免历史查询对齐 WP `check_comment()`（#7）：邮箱命中注册用户后按 `user_id` 查已批准评论，未命中按 `author+email` 组合，邮箱为空回退作者名单列；双侧 repo 补 `user_id_by_email` / `has_approved_comment_history`，`CommentWriteRequest` 预留 `user_id` 落库字段（登录态落库随 F8）；新增 `Invoke-CommentExemptionAcceptance.ps1` 真实库回归与三分支 sqlite 单测。
 - 后台越权状态码细分（#9）：未登录保持 401 JSON / 303 跳登录，已登录但能力不足改为 403 JSON / 403 提示页；`guard_verdict` 三分支纯函数 + 单测。
 - 评论 IP 采集支持可信代理 XFF 解析（#8）：`util::resolve_client_ip` 按 `TRUSTED_PROXIES` 清单从代理链右向左提取首个非可信地址；清单为空或直连不可信时忽略 XFF 防伪造；补 6 项纯函数单测与作者信息回归的伪造 XFF 忽略断言。
