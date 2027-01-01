@@ -755,44 +755,36 @@ impl CommentVerdict {
     }
 }
 
-/// 评论审核判定纯函数，对齐 WP `check_comment()` / `wp_check_comment_data()` 的最小口径：
-/// 1. 全局审核开启 → 待审；
-/// 2. 外链标签数超 `comment_max_links` 阈值 → 待审；
+/// 评论审核判定纯函数，口径按 WP `check_comment()`（项目已固定，见 docs/14 Q1）：
+/// 1. 手动审核开启 → 待审；
+/// 2. 外链标签数达 `comment_max_links` 阈值 → 待审；
 /// 3. 命中 `moderation_keys` 关键词 → 待审；
-/// 4. 豁免开启且作者有已批准历史 → 通过；其余通过；
+/// 4. 以上都不命中 → 通过；
 /// 5. 命中 `disallowed_keys` → 覆盖标记为垃圾（即使前序判定已通过）。
+///
+/// `previously_approved` / `has_approved_history` 目前**不参与判定**：WP 的「曾批准作者豁免」
+/// 生效在 `wp_allow_comment()` 的豁免优先顺序里，而本项目沿用 `check_comment()` 顺序（手动审核
+/// 开启一律待审）。两个入参保留是为了后续复核该口径时不必再动签名，故以下划线命名。
 ///
 /// 入参均已由调用方从站点选项与历史查询中取得，本函数不含 SQL / HTTP。
 #[allow(clippy::too_many_arguments)]
 pub fn decide_comment_verdict(
     moderation: bool,
-    previously_approved: bool,
-    has_approved_history: bool,
+    _previously_approved: bool,
+    _has_approved_history: bool,
     hits_moderation_key: bool,
     max_links: i64,
     link_count: usize,
     hits_disallowed: bool,
 ) -> CommentVerdict {
-    let approved = if moderation {
-        false
-    } else if max_links > 0 && (link_count as i64) >= max_links {
-        false
-    } else if hits_moderation_key {
-        false
-    } else if previously_approved && has_approved_history {
-        true
-    } else {
-        true
-    };
-    let verdict = if approved {
-        CommentVerdict::Approved
-    } else {
-        CommentVerdict::Pending
-    };
+    let needs_review =
+        moderation || (max_links > 0 && (link_count as i64) >= max_links) || hits_moderation_key;
     if hits_disallowed {
         CommentVerdict::Spam
+    } else if needs_review {
+        CommentVerdict::Pending
     } else {
-        verdict
+        CommentVerdict::Approved
     }
 }
 
@@ -956,6 +948,28 @@ mod tests {
             decide_comment_verdict(true, true, true, false, 0, 0, false),
             CommentVerdict::Pending
         );
+    }
+
+    #[test]
+    fn comment_verdict_moderation_ignores_history_exemption() {
+        // check_comment() 顺序：手动审核开启时一律待审，豁免开关与已批准历史都不改变结果。
+        for previously_approved in [true, false] {
+            for has_history in [true, false] {
+                assert_eq!(
+                    decide_comment_verdict(
+                        true,
+                        previously_approved,
+                        has_history,
+                        false,
+                        0,
+                        0,
+                        false
+                    ),
+                    CommentVerdict::Pending,
+                    "moderation=true 时必须待审（previously_approved={previously_approved}, history={has_history}）"
+                );
+            }
+        }
     }
 
     #[test]
