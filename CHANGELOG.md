@@ -42,6 +42,7 @@
 - Gitee 侧 CI 定位决策（2027-01-01）：**Gitee 只作代码镜像，必过门禁只认 GitHub Actions**。Gitee Go 定义以「待平台恢复后启用」状态留存，master 保护 `contexts` 保持为空；Gitee 侧不使用任何付费功能（不购加时包、不扩容、不升级企业版）。`.workflow/wordpress-rust-ci.yml` 由「仅 Gitee 有」改为两仓一致（GitHub 侧补入带注记版本，文件头写明非生效门禁与恢复顺序），决策、依据与风险见 `docs/16` §3.5。
 - 定时发布触发内核（#11）：新增 `src/publish_tick.rs`，按 WP 的请求触发口径（`wp-cron` 每请求顺带触发、60 秒节流）在中介件里调用 `Repo::publish_due_future_posts`，把 `post_type='post'` 且 `post_status='future'`、`post_date <= now` 的行转 `publish`（只改状态、保留原定时时刻、页面不参与，转换失败只记 warn 不影响请求）；sqlite / mysql 双侧实现，MySQL 侧 `CAST(post_date AS CHAR)` 后再比较；`Repo::now_datetime_string` 与文章写入共用同一时钟基线；单测覆盖到期转换、未到期保持、页面不转换、重复触发幂等与节流判定边界。后台「定时」状态与发布日期输入、回归脚本留待下一批（`docs/14` #11）。
 - 删除已废弃的 `.gitee/workflows/ci.yml`：`docs/16` 早已按实测改口径到 `.workflow/wordpress-rust-ci.yml` 并写明旧文件已删除，GitHub 侧此前仍保留该文件，属文档与仓库不一致，本次补齐删除。
+- 定时发布真实库回归（#11）：新增 `scripts/Invoke-FuturePublishAcceptance.ps1`，插入「已到期文章 / 未到期文章 / 已到期页面」三行样本，反复请求触发请求级 tick，断言到期文章转 `publish` 且 `post_date` 保留原定时时刻、未到期文章与页面维持 `future`、转换后前台列表仍 200，最后按 `post_name` 清理样本；样本时刻按 UTC 生成，与应用侧 `now_datetime_string()` 同一时钟基线。脚本命名符合 `Invoke-*Acceptance.ps1`，由 `Invoke-Gate.ps1 -Regression` 自动纳入 S2。
 
 ### 破坏性变更
 
