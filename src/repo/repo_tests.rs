@@ -3468,3 +3468,130 @@ async fn admin_user_filter_paginates_and_delete_reassigns_posts() {
         .await
         .expect("清理样本文章失败");
 }
+
+#[tokio::test]
+async fn trash_sweep_only_picks_expired_trash_and_clears_old_spam() {
+    let repo = sqlite_repo().await;
+
+    let make = |slug: &str, status: &str| PostWriteRequest {
+        title: format!("清理样本 {slug}"),
+        content: "正文".to_string(),
+        excerpt: String::new(),
+        slug: slug.to_string(),
+        status: status.to_string(),
+        post_type: "post".to_string(),
+        author_id: Some(1),
+        comment_status: "open".to_string(),
+        terms: vec![],
+        parent_id: None,
+        menu_order: None,
+        thumbnail_id: None,
+        scheduled_at: None,
+    };
+
+    let expired = repo
+        .upsert_post(&make("sweep-expired", "trash"))
+        .await
+        .expect("超期回收站样本新建失败");
+    let fresh = repo
+        .upsert_post(&make("sweep-fresh", "trash"))
+        .await
+        .expect("未超期回收站样本新建失败");
+    let published = repo
+        .upsert_post(&make("sweep-published", "publish"))
+        .await
+        .expect("已发布样本新建失败");
+
+    // 只有回收站文章参与判定：已发布文章的 post_modified_gmt 也改旧，仍不应被选中。
+    for (id, stamp) in [
+        (expired, "2020-01-01 00:00:00"),
+        (fresh, crate::repo::now_datetime_string().as_str()),
+        (published, "2020-01-01 00:00:00"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {posts} SET post_modified_gmt = ? WHERE ID = ?",
+            posts = repo.posts,
+        )))
+        .bind(stamp)
+        .bind(id)
+        .execute(&repo.pool)
+        .await
+        .expect("改修改时间失败");
+    }
+
+    let expired_ids = repo
+        .list_expired_trash_ids(30)
+        .await
+        .expect("回收站超期查询失败");
+    assert_eq!(expired_ids, vec![expired], "只应选中超过 30 天的回收站文章");
+
+    // 垃圾评论：一条 40 天前、一条今天，只删旧的。
+    let old_spam = repo
+        .create_comment(
+            &CommentWriteRequest {
+                post_id: published,
+                author: "旧垃圾".to_string(),
+                content: "旧垃圾评论".to_string(),
+                email: Some("old-spam@example.test".to_string()),
+                url: None,
+                comment_ip: None,
+                agent: None,
+                user_id: 0,
+                parent_id: 0,
+            },
+            CommentVerdict::Spam,
+        )
+        .await
+        .expect("旧垃圾评论新建失败");
+    let new_spam = repo
+        .create_comment(
+            &CommentWriteRequest {
+                post_id: published,
+                author: "新垃圾".to_string(),
+                content: "新垃圾评论".to_string(),
+                email: Some("new-spam@example.test".to_string()),
+                url: None,
+                comment_ip: None,
+                agent: None,
+                user_id: 0,
+                parent_id: 0,
+            },
+            CommentVerdict::Spam,
+        )
+        .await
+        .expect("新垃圾评论新建失败");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {comments} SET comment_date_gmt = ? WHERE comment_ID = ?",
+        comments = repo.comments,
+    )))
+    .bind("2020-01-01 00:00:00")
+    .bind(old_spam)
+    .execute(&repo.pool)
+    .await
+    .expect("改评论时间失败");
+
+    let removed = repo
+        .delete_expired_spam_comments(30)
+        .await
+        .expect("垃圾评论清理失败");
+    assert_eq!(removed, 1, "只应删除超过 30 天的垃圾评论");
+
+    let remaining = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT comment_ID FROM {comments} WHERE comment_ID IN (?, ?)",
+        comments = repo.comments,
+    )))
+    .bind(old_spam)
+    .bind(new_spam)
+    .fetch_all(&repo.pool)
+    .await
+    .expect("回读评论失败");
+    assert_eq!(remaining.len(), 1, "新垃圾评论应保留");
+    let kept: i64 = remaining[0]
+        .try_get("comment_ID")
+        .expect("读取评论 ID 失败");
+    assert_eq!(kept, new_spam);
+
+    for id in [expired, fresh, published] {
+        let _ = repo.delete_post_permanently(id).await;
+    }
+}

@@ -15,8 +15,8 @@ use std::path::{Path as FsPath, PathBuf};
 
 use crate::error::RepoError;
 use crate::models::{
-    AdminUser, AttachmentImageSize, AttachmentMetadata, AttachmentRecord, AttachmentSummary,
-    AttachmentUpdateRequest, AttachmentWriteRequest, MediaItem,
+    AdminUser, AttachmentImageSize, AttachmentMetadata, AttachmentRecord, AttachmentUpdateRequest,
+    AttachmentWriteRequest, MediaItem, SiteOptions,
 };
 use crate::state::AppState;
 use crate::util::html_escape;
@@ -122,6 +122,75 @@ fn upload_url(file_path: &str) -> String {
         UPLOAD_URL_PREFIX,
         file_path.trim_start_matches('/')
     )
+}
+
+/// 解析 `_wp_attachment_metadata` 的 JSON（G-18）：空值、坏 JSON、缺宽高一律视为没有元数据，
+/// 前台据此退回单张 `src`，不输出半残的 `srcset`。
+pub fn attachment_metadata_from_json(raw: &str) -> Option<AttachmentMetadata> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<AttachmentMetadata>(raw)
+        .ok()
+        .filter(|metadata| metadata.width > 0 && metadata.height > 0)
+}
+
+/// 从 `_wp_attachment_metadata` 生成 `srcset` 候选串（G-18）。
+///
+/// 口径：只取元数据里真实存在的派生档宽度 + 原图宽度，按宽度升序、同宽度去重；
+/// 少于两个候选（没有派生档、或原图宽度未知）时返回 `None`，避免输出只剩原图的 `srcset`。
+pub fn srcset_from_metadata(metadata: &AttachmentMetadata) -> Option<String> {
+    if metadata.width == 0 || metadata.file.is_empty() {
+        return None;
+    }
+    let mut entries: Vec<(u32, String)> = metadata
+        .sizes
+        .values()
+        .filter(|size| size.width > 0 && !size.file.is_empty())
+        .map(|size| (size.width, upload_url(&size.file)))
+        .collect();
+    entries.push((metadata.width, upload_url(&metadata.file)));
+    entries.sort_by_key(|(width, _)| *width);
+    entries.dedup_by_key(|(width, _)| *width);
+    if entries.len() < 2 {
+        return None;
+    }
+    Some(
+        entries
+            .iter()
+            .map(|(width, url)| format!("{url} {width}w"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
+/// `img` 的 `sizes` 提示：原图宽度即展示上限（WP 前台图片默认按容器等比缩放）。
+pub fn sizes_attr(metadata: &AttachmentMetadata) -> String {
+    format!(
+        "(max-width: {width}px) 100vw, {width}px",
+        width = metadata.width
+    )
+}
+
+/// 图片旋转角度解析：只接受 WP 图片编辑器对应的三档 90 / 180 / 270。
+pub fn parse_rotation_degrees(input: &str) -> Option<u32> {
+    match input.trim() {
+        "90" => Some(90),
+        "180" => Some(180),
+        "270" => Some(270),
+        _ => None,
+    }
+}
+
+/// 按顺时针角度旋转已解码的图（纯函数，便于单测宽高互换口径）。
+fn rotate_image(img: &DynamicImage, degrees: u32) -> Option<DynamicImage> {
+    match degrees {
+        90 => Some(img.rotate90()),
+        180 => Some(img.rotate180()),
+        270 => Some(img.rotate270()),
+        _ => None,
+    }
 }
 
 /// 取文件扩展名（大写，用于类型徽章）；无扩展名返回空串。
@@ -1053,8 +1122,11 @@ pub async fn api_admin_media_update(
 }
 
 pub async fn admin_media_edit_page(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
-    match state.repo.attachment_by_id(id).await {
-        Ok(Some(summary)) => Html(render_media_edit_page(&summary)).into_response(),
+    match state.repo.attachment_record_by_id(id).await {
+        Ok(Some(record)) => {
+            let metadata = attachment_metadata_from_json(&record.metadata);
+            Html(render_media_edit_page(&record, metadata.as_ref())).into_response()
+        }
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Html(
@@ -1114,6 +1186,162 @@ pub async fn admin_media_edit_submit(
             render_upload_error(StatusCode::INTERNAL_SERVER_ERROR, "保存附件失败")
         }
     }
+}
+
+/// 旋转附件原图并重建派生档（G-18「图片编辑」最小口径：只做 90/180/270 旋转，不裁剪）。
+///
+/// 执行顺序：解码（含 EXIF 方向转正）→ 旋转 → 在内存里编码原图与三档派生 → 全部成功后才落盘，
+/// 避免半途失败留下半套文件；落盘后删除旋转前存在、旋转后不再需要的派生文件
+/// （同名派生档由写入直接覆盖）。
+async fn rotate_attachment_image(
+    upload_dir: &FsPath,
+    record: &AttachmentRecord,
+    degrees: u32,
+    derived_sizes: DerivedSizes,
+) -> Result<AttachmentMetadata, String> {
+    let mime = record.mime_type.as_str();
+    if !matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    ) {
+        return Err("该附件不是可旋转的位图（仅支持 PNG、JPEG、GIF、WebP）".to_string());
+    }
+    let Some(relative) = sanitize_relative_path(&record.file_path) else {
+        return Err("附件文件路径非法，已停止旋转".to_string());
+    };
+    let Some(metadata) = attachment_metadata_from_json(&record.metadata) else {
+        return Err("附件缺少图片元数据（宽高未知），无法旋转".to_string());
+    };
+    let file_abs = upload_dir.join(&relative);
+    let bytes = tokio::fs::read(&file_abs)
+        .await
+        .map_err(|err| format!("读取原图失败：{err}"))?;
+    let (format, detected_mime, ext) = detect_image_type(&bytes)?;
+    if detected_mime != mime {
+        return Err(format!(
+            "附件类型记录（{mime}）与文件实际格式（{detected_mime}）不一致，已停止旋转"
+        ));
+    }
+    let (img, _, icc) = decode_normalized(&bytes, format)?;
+    let rotated = rotate_image(&img, degrees).ok_or_else(|| "不支持的旋转角度".to_string())?;
+    let width = rotated.width();
+    let height = rotated.height();
+    if width == 0 || height == 0 {
+        return Err("旋转后图片尺寸无效".to_string());
+    }
+    // 重编码会丢掉原 EXIF/XMP，方向按像素落定；ICC profile 尽量透传（与上传路径同口径）。
+    let encoded = encode_image(&rotated, mime, icc.as_deref())?;
+    let filesize = encoded.len() as u64;
+
+    let dir = file_abs
+        .parent()
+        .map(FsPath::to_path_buf)
+        .unwrap_or_else(|| upload_dir.to_path_buf());
+    let base = FsPath::new(&record.file_path)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("image")
+        .to_string();
+
+    let mut sizes = BTreeMap::new();
+    let mut derived_writes: Vec<(String, Vec<u8>)> = Vec::new();
+    for (label, max) in [
+        ("thumbnail", derived_sizes.thumbnail),
+        ("medium", derived_sizes.medium),
+        ("large", derived_sizes.large),
+    ] {
+        if width <= max && height <= max {
+            continue;
+        }
+        let resized = rotated.thumbnail(max, max);
+        let (out_ext, out_mime) = if mime == "image/webp" {
+            ("jpg", "image/jpeg")
+        } else {
+            (ext, mime)
+        };
+        let name = format!("{base}-{}x{}.{out_ext}", resized.width(), resized.height());
+        let data = encode_image(&resized, out_mime, icc.as_deref())?;
+        sizes.insert(
+            label.to_string(),
+            AttachmentImageSize {
+                file: name.clone(),
+                width: resized.width(),
+                height: resized.height(),
+                mime_type: out_mime.to_string(),
+            },
+        );
+        derived_writes.push((name, data));
+    }
+
+    tokio::fs::write(&file_abs, &encoded)
+        .await
+        .map_err(|err| format!("写回旋转后的原图失败：{err}"))?;
+    for (name, data) in &derived_writes {
+        tokio::fs::write(dir.join(name), data)
+            .await
+            .map_err(|err| format!("写回派生图失败：{err}"))?;
+    }
+    let kept: HashSet<&str> = sizes.values().map(|size| size.file.as_str()).collect();
+    for stale in metadata.sizes.values() {
+        if !kept.contains(stale.file.as_str()) {
+            let _ = tokio::fs::remove_file(dir.join(&stale.file)).await;
+        }
+    }
+
+    Ok(AttachmentMetadata {
+        file: record.file_path.clone(),
+        width,
+        height,
+        filesize,
+        sizes,
+    })
+}
+
+/// 后台旋转附件（G-18）：`POST /admin/media/{id}/rotate`，表单字段 `degrees`。
+/// 成功后回到附件编辑页；非位图、缺元数据、角度非法都按 400 报错。
+pub async fn admin_media_rotate(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let Some(degrees) = form
+        .get("degrees")
+        .and_then(|value| parse_rotation_degrees(value))
+    else {
+        return render_upload_error(StatusCode::BAD_REQUEST, "旋转角度只支持 90、180、270 度");
+    };
+    let record = match state.repo.attachment_record_by_id(id).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return render_upload_error(StatusCode::NOT_FOUND, "未找到附件"),
+        Err(err) => {
+            error!(error = %err, "读取附件失败");
+            return render_upload_error(StatusCode::INTERNAL_SERVER_ERROR, "服务器读取附件失败");
+        }
+    };
+    let derived_sizes = match state.repo.site_options().await {
+        Ok(options) => DerivedSizes::from_options(&options),
+        Err(err) => {
+            error!(error = %err, "读取站点尺寸选项失败，改用默认档");
+            DerivedSizes::defaults()
+        }
+    };
+    let metadata =
+        match rotate_attachment_image(&state.upload_dir, &record, degrees, derived_sizes).await {
+            Ok(metadata) => metadata,
+            Err(message) => return render_upload_error(StatusCode::BAD_REQUEST, &message),
+        };
+    let json = match serde_json::to_string(&metadata) {
+        Ok(json) => json,
+        Err(err) => {
+            error!(error = %err, "附件元数据序列化失败");
+            return render_upload_error(StatusCode::INTERNAL_SERVER_ERROR, "保存附件元数据失败");
+        }
+    };
+    if let Err(err) = state.repo.update_attachment_metadata(id, &json).await {
+        error!(error = %err, "回写附件元数据失败");
+        return render_upload_error(StatusCode::INTERNAL_SERVER_ERROR, "保存附件元数据失败");
+    }
+    Redirect::to(&format!("/admin/media/{id}/edit")).into_response()
 }
 
 pub async fn api_admin_media_upload(
@@ -1184,22 +1412,77 @@ fn format_file_size(size: Option<u64>) -> String {
     }
 }
 
-fn render_media_edit_page(summary: &AttachmentSummary) -> String {
-    let title = html_escape(&summary.title);
-    let alt = html_escape(&summary.alt);
-    let parent_id = summary.parent_id;
-    let file = html_escape(&summary.file_path);
-    let badge = if summary.mime_type.starts_with("image/") {
+/// 附件编辑页（G-18 增补）：除标题/替代文本/归属外，展示图片尺寸与派生档，
+/// 并提供 90/180/270 旋转入口与前台附件页链接。
+fn render_media_edit_page(
+    record: &AttachmentRecord,
+    metadata: Option<&AttachmentMetadata>,
+) -> String {
+    let title = html_escape(&record.title);
+    let alt = html_escape(&record.alt);
+    let parent_id = record.parent_id;
+    let file = html_escape(&record.file_path);
+    let is_image = record.mime_type.starts_with("image/");
+    let badge = if is_image {
         String::new()
     } else {
-        type_badge(&summary.file_path, &summary.mime_type)
+        type_badge(&record.file_path, &record.mime_type)
+    };
+    let detail = match metadata {
+        Some(metadata) => {
+            let mut size_items: Vec<String> = metadata
+                .sizes
+                .iter()
+                .map(|(label, size)| {
+                    format!(
+                        "<li>{label}：{width} × {height} 像素（{file}）</li>",
+                        label = html_escape(label),
+                        width = size.width,
+                        height = size.height,
+                        file = html_escape(&size.file),
+                    )
+                })
+                .collect();
+            if size_items.is_empty() {
+                size_items.push("<li>没有派生档（原图未超过任何尺寸档边界）</li>".to_string());
+            }
+            format!(
+                r#"<p class="meta">尺寸：{width} × {height} 像素 · 文件大小：{filesize}</p>
+<ul class="sizes">{sizes}</ul>"#,
+                width = metadata.width,
+                height = metadata.height,
+                filesize = format_file_size(Some(metadata.filesize)),
+                sizes = size_items.join(""),
+            )
+        }
+        None => String::new(),
+    };
+    let rotate_block = if is_image {
+        let button = |degrees: u32, label: &str| {
+            format!(
+                r#"<form method="post" action="/admin/media/{id}/rotate" style="display:inline-block;margin-right:8px"><input type="hidden" name="degrees" value="{degrees}"><button type="submit">{label}</button></form>"#,
+                id = record.id,
+                degrees = degrees,
+                label = label,
+            )
+        };
+        format!(
+            r#"<div class="rotate"><p class="meta">图片编辑：旋转会重编码原图并重建派生档（不裁剪）。</p>{rotate90}{rotate180}{rotate270}</div>"#,
+            rotate90 = button(90, "顺时针 90°"),
+            rotate180 = button(180, "180°"),
+            rotate270 = button(270, "顺时针 270°"),
+        )
+    } else {
+        String::new()
     };
     format!(
         r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>编辑附件</title>
-<style>body{{max-width:720px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input[type=text],input[type=number]{{width:100%}}.meta{{color:#666;font-size:14px}}.type-badge{{display:inline-block;padding:2px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#f1f5f9;color:#334155;font-size:12px;letter-spacing:.03em}}</style>
+<style>body{{max-width:720px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input[type=text],input[type=number]{{width:100%}}.meta{{color:#666;font-size:14px}}.sizes{{color:#666;font-size:14px;padding-left:20px}}.rotate{{margin:16px 0;padding-top:8px;border-top:1px solid #e2e8f0}}.type-badge{{display:inline-block;padding:2px 8px;border:1px solid #cbd5e1;border-radius:6px;background:#f1f5f9;color:#334155;font-size:12px;letter-spacing:.03em}}</style>
 <body>
 <h1>编辑附件</h1>
-<p class="meta">{badge} 文件：{file}（{mime}）</p>
+<p class="meta">{badge} 文件：{file}（{mime}） · <a href="/attachment/{id}">查看前台附件页</a></p>
+{detail}
+{rotate}
 <form method="post" action="/admin/media/{id}/edit">
   <label>标题 <input type="text" name="title" value="{title}" required></label>
   <label>替代文本 <input type="text" name="alt" value="{alt}"></label>
@@ -1210,11 +1493,83 @@ fn render_media_edit_page(summary: &AttachmentSummary) -> String {
 </body></html>"#,
         badge = badge,
         file = file,
-        mime = html_escape(&summary.mime_type),
-        id = summary.id,
+        mime = html_escape(&record.mime_type),
+        id = record.id,
+        detail = detail,
+        rotate = rotate_block,
         title = title,
         alt = alt,
         parent_id = parent_id,
+    )
+}
+
+/// 前台附件详情页（G-18）：原图 + 派生档 `srcset` + 元信息 + 归属文章。
+/// 非图片附件不输出 `img`，只给文件直链；没有派生档时退回单张 `src`。
+pub fn render_attachment_page(
+    record: &AttachmentRecord,
+    metadata: Option<&AttachmentMetadata>,
+    options: &SiteOptions,
+    parent: Option<(&str, String)>,
+) -> String {
+    let title = html_escape(&record.title);
+    let file = html_escape(&upload_url(&record.file_path));
+    let alt = html_escape(if record.alt.trim().is_empty() {
+        &record.title
+    } else {
+        &record.alt
+    });
+    let is_image = record.mime_type.starts_with("image/");
+    let srcset_attr = match metadata {
+        Some(metadata) => match srcset_from_metadata(metadata) {
+            Some(srcset) => format!(
+                r#" srcset="{}" sizes="{}""#,
+                html_escape(&srcset),
+                html_escape(&sizes_attr(metadata))
+            ),
+            None => String::new(),
+        },
+        None => String::new(),
+    };
+    let media_block = if is_image {
+        format!(r#"<figure><img src="{file}" alt="{alt}"{srcset_attr}></figure>"#)
+    } else {
+        format!(r#"<p><a href="{file}">下载 / 查看附件文件</a></p>"#)
+    };
+    let size_line = match metadata {
+        Some(metadata) => format!(
+            r#"<p class="meta">尺寸：{width} × {height} 像素 · 文件大小：{filesize}</p>"#,
+            width = metadata.width,
+            height = metadata.height,
+            filesize = format_file_size(Some(metadata.filesize)),
+        ),
+        None => String::new(),
+    };
+    let parent_line = match parent {
+        Some((parent_title, parent_url)) => format!(
+            r#"<p>归属文章：<a href="{}">{}</a></p>"#,
+            html_escape(&parent_url),
+            html_escape(parent_title)
+        ),
+        None => String::new(),
+    };
+    format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>{title} – {site}</title>
+<style>body{{max-width:860px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}figure{{margin:16px 0}}img{{max-width:100%;height:auto}}.meta{{color:#666;font-size:14px}}</style>
+<body>
+<p class="meta"><a href="/">首页</a> · 附件 ID {id} · {mime}</p>
+<h1>{title}</h1>
+{media}
+{size_line}
+{parent_line}
+<p class="meta"><a href="/admin/media/{id}/edit">在后台编辑此附件</a></p>
+</body></html>"#,
+        title = title,
+        site = html_escape(&options.title),
+        id = record.id,
+        mime = html_escape(&record.mime_type),
+        media = media_block,
+        size_line = size_line,
+        parent_line = parent_line,
     )
 }
 
@@ -1338,6 +1693,10 @@ fn render_media_page(
   <label>关键词 <input name="q" value="{keyword_escaped}" placeholder="按标题、slug、文件名搜索"></label>
   <button type="submit">筛选</button>
   {reset_link}
+</form>
+<form method="post" action="/admin/api/maintenance/sweep" style="margin:0 0 16px" onsubmit="return confirm('将永久删除超过保留期的回收站文章与垃圾评论，确认继续？')">
+  <button type="submit">立即清理回收站与垃圾评论</button>
+  <small>自动清理按 EMPTY_TRASH_DAYS 保留期每小时最多一轮；这里可立即执行一轮。</small>
 </form>
 <table>
 <thead><tr><th>预览</th><th>ID</th><th>标题</th><th>MIME</th><th>归属</th><th>文件</th><th>尺寸 / 大小</th><th>替代文本</th><th>日期</th><th>操作</th></tr></thead>
@@ -2000,5 +2359,206 @@ mod tests {
         let encoded = encode_image(&img, "image/gif", Some(sample_icc)).expect("GIF 重编码应成功");
         let (_, _, icc) = decode_normalized(&encoded, ImageFormat::Gif).expect("应能解码回读");
         assert!(icc.is_none(), "GIF 编码器不支持写回 ICC，profile 应被丢弃");
+    }
+
+    fn sample_metadata() -> AttachmentMetadata {
+        let mut sizes = BTreeMap::new();
+        sizes.insert(
+            "thumbnail".to_string(),
+            AttachmentImageSize {
+                file: "2026/12/a-150x100.png".to_string(),
+                width: 150,
+                height: 100,
+                mime_type: "image/png".to_string(),
+            },
+        );
+        sizes.insert(
+            "medium".to_string(),
+            AttachmentImageSize {
+                file: "2026/12/a-300x200.png".to_string(),
+                width: 300,
+                height: 200,
+                mime_type: "image/png".to_string(),
+            },
+        );
+        sizes.insert(
+            "large".to_string(),
+            AttachmentImageSize {
+                file: "2026/12/a-1024x683.png".to_string(),
+                width: 1024,
+                height: 683,
+                mime_type: "image/png".to_string(),
+            },
+        );
+        AttachmentMetadata {
+            file: "2026/12/a.png".to_string(),
+            width: 1600,
+            height: 1067,
+            filesize: 2048,
+            sizes,
+        }
+    }
+
+    #[test]
+    fn srcset_from_metadata_sorts_by_width_and_appends_original() {
+        let srcset = srcset_from_metadata(&sample_metadata()).expect("三档派生应生成 srcset");
+        assert_eq!(
+            srcset,
+            "/wp-content/uploads/2026/12/a-150x100.png 150w, \
+             /wp-content/uploads/2026/12/a-300x200.png 300w, \
+             /wp-content/uploads/2026/12/a-1024x683.png 1024w, \
+             /wp-content/uploads/2026/12/a.png 1600w"
+        );
+    }
+
+    #[test]
+    fn srcset_from_metadata_dedups_same_width() {
+        let mut metadata = sample_metadata();
+        // 原图宽度与 large 档相同：同宽度只保留一个候选。
+        metadata.width = 1024;
+        let srcset = srcset_from_metadata(&metadata).expect("仍应有候选");
+        assert_eq!(
+            srcset.matches("1024w").count(),
+            1,
+            "同宽度必须去重：{srcset}"
+        );
+    }
+
+    #[test]
+    fn srcset_from_metadata_requires_derivative_and_dimensions() {
+        let mut metadata = AttachmentMetadata {
+            file: "2026/12/a.png".to_string(),
+            width: 1600,
+            height: 1067,
+            filesize: 1,
+            sizes: BTreeMap::new(),
+        };
+        assert!(
+            srcset_from_metadata(&metadata).is_none(),
+            "没有派生档时不应给 srcset"
+        );
+        metadata.width = 0;
+        assert!(
+            srcset_from_metadata(&metadata).is_none(),
+            "原图宽度未知时不应给 srcset"
+        );
+    }
+
+    #[test]
+    fn attachment_metadata_from_json_rejects_blank_and_broken() {
+        assert!(attachment_metadata_from_json("").is_none());
+        assert!(attachment_metadata_from_json("   ").is_none());
+        assert!(attachment_metadata_from_json("{").is_none());
+        let parsed = attachment_metadata_from_json(
+            r#"{"file":"2026/12/a.png","width":160,"height":90,"filesize":10,"sizes":{}}"#,
+        )
+        .expect("合法元数据应解析");
+        assert_eq!(parsed.width, 160);
+        // 文档旁路写入的空宽高按「没有元数据」处理，前台不输出尺寸行。
+        assert!(
+            attachment_metadata_from_json(
+                r#"{"file":"2026/12/a.pdf","width":0,"height":0,"filesize":10,"sizes":{}}"#
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn parse_rotation_degrees_accepts_only_three_steps() {
+        assert_eq!(parse_rotation_degrees("90"), Some(90));
+        assert_eq!(parse_rotation_degrees(" 180 "), Some(180));
+        assert_eq!(parse_rotation_degrees("270"), Some(270));
+        for rejected in ["", "0", "45", "360", "-90", "90.0"] {
+            assert_eq!(
+                parse_rotation_degrees(rejected),
+                None,
+                "非法角度应拒绝：{rejected}"
+            );
+        }
+    }
+
+    #[test]
+    fn rotate_image_swaps_dimensions_for_quarter_turns() {
+        let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(4, 2, Rgb([1, 2, 3])));
+        let turned = rotate_image(&img, 90).expect("90 度应可旋转");
+        assert_eq!((turned.width(), turned.height()), (2, 4));
+        let half = rotate_image(&img, 180).expect("180 度应可旋转");
+        assert_eq!((half.width(), half.height()), (4, 2));
+        let three_quarter = rotate_image(&img, 270).expect("270 度应可旋转");
+        assert_eq!((three_quarter.width(), three_quarter.height()), (2, 4));
+        assert!(rotate_image(&img, 45).is_none(), "45 度不在支持范围内");
+    }
+
+    fn sample_attachment() -> AttachmentRecord {
+        AttachmentRecord {
+            id: 7,
+            title: "示例封面".to_string(),
+            slug: "cover".to_string(),
+            mime_type: "image/png".to_string(),
+            parent_id: 3,
+            file_path: "2026/12/a.png".to_string(),
+            alt: "封面替代文本".to_string(),
+            date: "2026-12-31 10:00:00".to_string(),
+            metadata: String::new(),
+        }
+    }
+
+    #[test]
+    fn render_attachment_page_outputs_srcset_and_parent_link() {
+        let record = sample_attachment();
+        let options = SiteOptions::default();
+        let metadata = sample_metadata();
+        let html = render_attachment_page(
+            &record,
+            Some(&metadata),
+            &options,
+            Some(("示例文章", "http://localhost:8080/sample/".to_string())),
+        );
+        assert!(
+            html.contains(r#"alt="封面替代文本" srcset=""#),
+            "应输出 srcset 属性：{html}"
+        );
+        assert!(
+            html.contains("/wp-content/uploads/2026/12/a-150x100.png 150w"),
+            "srcset 应含派生档：{html}"
+        );
+        assert!(
+            html.contains(r#"<a href="http://localhost:8080/sample/">示例文章</a>"#),
+            "应输出归属文章链接：{html}"
+        );
+        assert!(html.contains("尺寸：1600 × 1067 像素"), "应输出尺寸行");
+        assert!(
+            html.contains("文件大小：2.0 KB"),
+            "应格式化文件大小：{html}"
+        );
+
+        // 无派生档：只给单张 src，不输出 srcset。
+        let bare = AttachmentMetadata {
+            file: "2026/12/a.png".to_string(),
+            width: 100,
+            height: 80,
+            filesize: 10,
+            sizes: BTreeMap::new(),
+        };
+        let plain = render_attachment_page(&record, Some(&bare), &options, None);
+        assert!(
+            !plain.contains("srcset="),
+            "无派生档时不应有 srcset：{plain}"
+        );
+        assert!(plain.contains(r#"<img src="/wp-content/uploads/2026/12/a.png""#));
+
+        // 非图片：给文件直链，不输出 img。
+        let document = AttachmentRecord {
+            mime_type: "application/pdf".to_string(),
+            file_path: "2026/12/a.pdf".to_string(),
+            ..sample_attachment()
+        };
+        let doc_html = render_attachment_page(&document, None, &options, None);
+        assert!(
+            doc_html
+                .contains(r#"<a href="/wp-content/uploads/2026/12/a.pdf">下载 / 查看附件文件</a>"#),
+            "非图片应给文件直链：{doc_html}"
+        );
+        assert!(!doc_html.contains("<img"), "非图片不应输出 img");
     }
 }

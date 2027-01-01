@@ -2,7 +2,7 @@ use wordpress_rust::{
     auth, config, date_fmt,
     error::{RepoError, RepoResult},
     logging, mail, media, models, publish_tick, ratelimit, repo, request_trace, site_time, state,
-    util,
+    trash_sweep, util,
 };
 
 use auth::AdminAuth;
@@ -74,6 +74,7 @@ async fn main() -> anyhow::Result<()> {
         trusted_proxies: config.trusted_proxies.clone(),
         mailer,
         limiter,
+        empty_trash_days: config.empty_trash_days,
     };
 
     // 前台与登录/退出无需鉴权；后台按路由组能力分组放行（见 T-08-3 / Q8）。
@@ -142,7 +143,9 @@ async fn main() -> anyhow::Result<()> {
         Router::new()
             .route("/admin/settings", get(admin_settings_page))
             .route("/admin/api/settings", get(api_admin_settings_get))
-            .route("/admin/api/settings", post(api_admin_settings_save)),
+            .route("/admin/api/settings", post(api_admin_settings_save))
+            // 手动清理回收站与垃圾评论（G-17）：自动清理节流一小时，这里给可控触发入口。
+            .route("/admin/api/maintenance/sweep", post(api_admin_sweep)),
         &state,
         Capability::ManageSettings,
     );
@@ -186,6 +189,7 @@ async fn main() -> anyhow::Result<()> {
                 "/admin/media/{id}/edit",
                 post(media::admin_media_edit_submit),
             )
+            .route("/admin/media/{id}/rotate", post(media::admin_media_rotate))
             .route("/admin/api/media", get(media::api_admin_media_list))
             .route(
                 "/admin/api/media/{id}/delete",
@@ -265,7 +269,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/reset-password", get(public_reset_page))
         .route("/api/reset-password", post(api_reset_submit))
         .route("/wp-content/uploads/{*path}", get(media::serve_upload))
+        .route("/attachment/{id}", get(attachment_page))
         .route("/robots.txt", get(robots_txt))
+        .route("/sitemap.xml", get(sitemap_xml))
         .route("/feed", get(article_feed))
         .route("/feed/", get(article_feed))
         .merge(auth::admin_public_routes())
@@ -278,6 +284,8 @@ async fn main() -> anyhow::Result<()> {
             state.clone(),
             publish_tick::publish_future_tick,
         ))
+        // 回收站 / 垃圾评论自动清理（G-17，同样请求触发 + 节流）。
+        .layer(from_fn_with_state(state.clone(), trash_sweep::sweep_tick))
         .with_state(state.clone())
         .layer(from_fn(request_trace::request_context))
         // 最外层：安全响应头 + `blog_public` 关闭时的 robots meta 注入。
@@ -378,6 +386,144 @@ async fn article_feed(State(state): State<AppState>) -> Response {
         body,
     )
         .into_response()
+}
+
+/// 站点地图上限（只统计已发布内容；单文件 urlset，不分片）。
+const SITEMAP_MAX_URLS: i64 = 2000;
+
+/// 前台附件详情页（G-18）：`GET /attachment/{id}`，给附件一个独立可索引页面。
+/// 记录不存在或不是附件都按 404 处理；非图片附件只给文件直链，不输出 `img`。
+async fn attachment_page(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    let record = match state.repo.attachment_record_by_id(id).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return fallback_not_found().await,
+        Err(err) => {
+            tracing::error!(error = %err, "读取附件失败");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "服务器读取附件失败").into_response();
+        }
+    };
+    let options = match state.repo.site_options().await {
+        Ok(options) => options,
+        Err(err) => return repo_error_response(err),
+    };
+    let metadata = media::attachment_metadata_from_json(&record.metadata);
+    // 归属文章链接只在父文章仍存在时展示，避免指向已删除内容。
+    let parent = if record.parent_id > 0 {
+        match state.repo.get_post_by_id(record.parent_id).await {
+            Ok(Some(post)) => {
+                let terms = state.repo.terms_for_post(post.id).await.unwrap_or_default();
+                let author = state.repo.author(post.author_id).await.ok();
+                let nicename = author
+                    .as_ref()
+                    .map(|item| item.nicename.as_str())
+                    .unwrap_or_default();
+                Some((
+                    post.title.clone(),
+                    post_url(&options, &post, &terms, nicename),
+                ))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let html = media::render_attachment_page(
+        &record,
+        metadata.as_ref(),
+        &options,
+        parent
+            .as_ref()
+            .map(|(title, url)| (title.as_str(), url.clone())),
+    );
+    Html(html).into_response()
+}
+
+/// 站点地图（G-16）：`GET /sitemap.xml`，输出 `urlset`，含首页、文章、页面、分类与标签归档。
+async fn sitemap_xml(State(state): State<AppState>) -> Response {
+    match build_sitemap(&state).await {
+        Ok(body) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/xml; charset=utf-8"),
+            )],
+            body,
+        )
+            .into_response(),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+async fn build_sitemap(state: &AppState) -> RepoResult<String> {
+    let options = state.repo.site_options().await?;
+    let posts = state.repo.list_posts(SITEMAP_MAX_URLS, 0).await?;
+    let offset_minutes = site_offset_minutes(state).await;
+    let pages = state.repo.list_pages().await?;
+    let terms = state.repo.list_admin_terms(None).await?;
+
+    let post_ids: Vec<i64> = posts.iter().map(|post| post.id).collect();
+    let author_ids: Vec<i64> = posts.iter().map(|post| post.author_id).collect();
+    let authors = state.repo.authors_by_ids(&author_ids).await?;
+    let terms_map = state.repo.terms_for_posts(&post_ids).await?;
+
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let home = options.home.trim_end_matches('/').to_string();
+    entries.push((format!("{home}/"), String::new()));
+    for post in &posts {
+        let post_terms = terms_map.get(&post.id).cloned().unwrap_or_default();
+        let nicename = authors
+            .get(&post.author_id)
+            .map(|author| author.nicename.clone())
+            .unwrap_or_default();
+        entries.push((
+            post_url(&options, post, &post_terms, &nicename),
+            w3c_date(&post.modified, offset_minutes),
+        ));
+    }
+    for page in &pages {
+        entries.push((
+            format!("{home}/{}", page.slug.trim_start_matches('/')),
+            w3c_date(&page.modified, offset_minutes),
+        ));
+    }
+    for term in &terms {
+        entries.push((
+            term_url(&options, &term.taxonomy, &term.slug),
+            String::new(),
+        ));
+    }
+    Ok(render_sitemap(&entries))
+}
+
+/// 组装 `urlset`。纯函数便于单测：`lastmod` 为空时不输出该标签。
+fn render_sitemap(entries: &[(String, String)]) -> String {
+    let mut body = String::new();
+    for (loc, lastmod) in entries {
+        body.push_str("<url><loc>");
+        body.push_str(&html_escape(loc));
+        body.push_str("</loc>");
+        if !lastmod.is_empty() {
+            body.push_str("<lastmod>");
+            body.push_str(&html_escape(lastmod));
+            body.push_str("</lastmod>");
+        }
+        body.push_str("</url>");
+    }
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">{body}</urlset>"
+    )
+}
+
+/// 站点本地时间戳转 W3C `lastmod` 形态（带站点时区偏移，绝对时刻与库内一致）；
+/// 解析失败时返回空串，由调用方跳过该标签。
+fn w3c_date(stamp: &str, offset_minutes: i32) -> String {
+    let stamp = stamp.trim();
+    let Some((date, time)) = stamp.split_once(' ') else {
+        return String::new();
+    };
+    let sign = if offset_minutes < 0 { '-' } else { '+' };
+    let abs = offset_minutes.abs();
+    format!("{date}T{time}{sign}{:02}:{:02}", abs / 60, abs % 60)
 }
 
 /// 站点根地址：优先 `site_url`，回落 `home`，去掉尾部斜杠。
@@ -506,10 +652,17 @@ async fn robots_txt(State(state): State<AppState>) -> Response {
 /// `<meta name="robots" content="noindex, nofollow">`；② 现代站点常规的防嗅探 / 防嵌入头。
 /// 注入点是 `<head>` 里紧跟字符集声明之后，语义上等价于 WP 在 `wp_head` 输出的位置。
 async fn seo_layer(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let public = match state.repo.site_options().await {
-        Ok(options) => options.blog_public,
-        Err(_) => true,
-    };
+    // 记录请求路径：canonical 需要原始 URI，`next.run(req)` 之后就拿不到了。
+    let path = req.uri().path().to_string();
+    let options = state.repo.site_options().await.ok();
+    let public = options
+        .as_ref()
+        .map(|item| item.blog_public)
+        .unwrap_or(true);
+    let home = options
+        .as_ref()
+        .map(|item| item.home.clone())
+        .unwrap_or_default();
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
     headers.insert(
@@ -524,9 +677,6 @@ async fn seo_layer(State(state): State<AppState>, req: Request, next: Next) -> R
         header::REFERRER_POLICY,
         HeaderValue::from_static("strict-origin-when-cross-origin"),
     );
-    if public {
-        return response;
-    }
     let is_html = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -534,6 +684,26 @@ async fn seo_layer(State(state): State<AppState>, req: Request, next: Next) -> R
         .map(|value| value.starts_with("text/html"))
         .unwrap_or(false);
     if !is_html {
+        return response;
+    }
+    let mut injection = String::new();
+    if !public {
+        injection.push_str(r#"<meta name="robots" content="noindex, nofollow">"#);
+    }
+    // canonical（G-16）：只给前台 200 的 HTML 自指；后台与接口不做，避免把管理页
+    // 或 JSON 端点当成可索引内容。
+    if response.status() == StatusCode::OK
+        && !path.starts_with("/admin")
+        && !path.starts_with("/api")
+        && !path.starts_with("/wp-content")
+    {
+        let href = canonical_href(&home, &path);
+        injection.push_str(&format!(
+            r#"<link rel="canonical" href="{}">"#,
+            html_escape(&href)
+        ));
+    }
+    if injection.is_empty() {
         return response;
     }
     let (mut parts, body) = response.into_parts();
@@ -544,12 +714,36 @@ async fn seo_layer(State(state): State<AppState>, req: Request, next: Next) -> R
     let html = String::from_utf8_lossy(&bytes);
     let patched = html.replacen(
         r#"<meta charset="utf-8">"#,
-        r#"<meta charset="utf-8"><meta name="robots" content="noindex, nofollow">"#,
+        &format!(r#"<meta charset="utf-8">{injection}"#),
         1,
     );
     // 长度变了，交给下游按实际字节重算，避免沿用旧的 Content-Length。
     parts.headers.remove(header::CONTENT_LENGTH);
     Response::from_parts(parts, Body::from(patched))
+}
+
+/// 自指 canonical 地址：`home` + 请求路径，折叠重复斜杠、去掉尾部斜杠（根路径保留 `/`）。
+/// 查询串不进入 canonical——同一内容的分页 / 搜索参数不应各自成为一个规范地址。
+fn canonical_href(home: &str, path: &str) -> String {
+    let home = home.trim().trim_end_matches('/');
+    let mut normalized = String::new();
+    let mut last_slash = false;
+    for ch in path.chars() {
+        if ch == '/' {
+            if last_slash {
+                continue;
+            }
+            last_slash = true;
+        } else {
+            last_slash = false;
+        }
+        normalized.push(ch);
+    }
+    let trimmed = normalized.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return format!("{home}/");
+    }
+    format!("{home}{trimmed}")
 }
 
 /// 后台写请求携带 CSRF 令牌的请求头（与 WP 的 `X-WP-Nonce` 同口径）。
@@ -1082,6 +1276,53 @@ async fn admin_post_list_page(
             .into_response()
         }
         Err(err) => repo_error_response(err),
+    }
+}
+
+/// 手动触发一轮回收站 / 垃圾评论清理（G-17 的可控入口，也是自动化验收的触发点）。
+///
+/// 自动清理走请求触发的节流口径（`trash_sweep::sweep_tick`），一小时一轮，自动化里等不到；
+/// 这里提供显式触发 `POST /admin/api/maintenance/sweep`。`EMPTY_TRASH_DAYS=0`（永不清理）
+/// 时直接返回 0，不执行任何删除，与中间件口径一致。
+async fn api_admin_sweep(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let days = state.empty_trash_days;
+    let wants_json = headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.contains("application/json"))
+        .unwrap_or(false);
+    if days <= 0 {
+        return if wants_json {
+            Json(serde_json::json!({ "days": days, "posts": 0, "comments": 0, "skipped": true }))
+                .into_response()
+        } else {
+            Redirect::to("/admin/media?cleanup=skipped").into_response()
+        };
+    }
+    match trash_sweep::sweep(&state, days).await {
+        Ok((posts, comments)) => {
+            if wants_json {
+                Json(serde_json::json!({ "days": days, "posts": posts, "comments": comments }))
+                    .into_response()
+            } else {
+                Redirect::to(&format!(
+                    "/admin/media?cleanup=posts:{posts},comments:{comments}"
+                ))
+                .into_response()
+            }
+        }
+        Err(message) => {
+            tracing::error!(error = %message, "手动清理回收站失败");
+            if wants_json {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": message })),
+                )
+                    .into_response()
+            } else {
+                Redirect::to("/admin/media?cleanup=failed").into_response()
+            }
+        }
     }
 }
 
@@ -3135,6 +3376,19 @@ async fn date_archive_fallback(
         return None;
     }
     let archive = util::date_archive_from_segments(segments)?;
+    // 301 规范化（G-16）：`/2027/1` 与 `/2027/01` 语义相同，统一跳零填充形态，
+    // 避免同一归档被搜索引擎当成两个页面；已是规范形态时不跳，保持零额外往返。
+    let requested = format!("/{}", segments.join("/"));
+    let canonical = archive.canonical_path();
+    if requested != canonical {
+        // 用 301（永久移动）而不是 `Redirect::permanent` 的 308：归档只是地址规范化，
+        // 与 WP `redirect_canonical` 的 301 口径一致。
+        let mut response = StatusCode::MOVED_PERMANENTLY.into_response();
+        if let Ok(value) = HeaderValue::from_str(&canonical) {
+            response.headers_mut().insert(header::LOCATION, value);
+        }
+        return Some(response);
+    }
     match build_date_archive(state, &archive, query).await {
         Ok(Some(payload)) => {
             let offset_minutes = site_offset_minutes(state).await;
@@ -3275,6 +3529,20 @@ async fn build_detail_row(
         .comments_for_post(post.id, &options.comment_order, per_page, offset)
         .await?;
     let thumbnail = state.repo.thumbnail_for_post(post.id).await?;
+    // 封面 `srcset`（G-18）：读封面附件的 `_wp_attachment_metadata`，按真实派生档宽度生成。
+    let (thumbnail_srcset, thumbnail_sizes) = match &thumbnail {
+        Some(item) => match state.repo.attachment_record_by_id(item.id).await {
+            Ok(Some(record)) => match media::attachment_metadata_from_json(&record.metadata) {
+                Some(metadata) => match media::srcset_from_metadata(&metadata) {
+                    Some(srcset) => (Some(srcset), Some(media::sizes_attr(&metadata))),
+                    None => (None, None),
+                },
+                None => (None, None),
+            },
+            _ => (None, None),
+        },
+        None => (None, None),
+    };
     Ok(to_detail(
         options,
         &post,
@@ -3285,6 +3553,8 @@ async fn build_detail_row(
         comment_page,
         comment_total_pages,
         thumbnail,
+        thumbnail_srcset,
+        thumbnail_sizes,
     ))
 }
 
@@ -3327,6 +3597,8 @@ fn to_detail(
     comment_page: i64,
     comment_total_pages: i64,
     thumbnail: Option<models::AttachmentSummary>,
+    thumbnail_srcset: Option<String>,
+    thumbnail_sizes: Option<String>,
 ) -> PostDetail {
     let url = post_url(options, post, &terms, author_nicename);
     PostDetail {
@@ -3349,6 +3621,8 @@ fn to_detail(
         comment_page,
         comment_total_pages,
         thumbnail,
+        thumbnail_srcset,
+        thumbnail_sizes,
         url,
     }
 }
@@ -3848,12 +4122,23 @@ fn render_detail(
         &options.time_format,
     );
     let thumbnail_block = match &detail.thumbnail {
-        Some(thumbnail) => format!(
-            r#"<figure class="thumbnail"><img src="/wp-content/uploads/{}" alt="{}"><figcaption>{}</figcaption></figure>"#,
-            html_escape(&thumbnail.file_path),
-            html_escape(&thumbnail.alt),
-            html_escape(&thumbnail.title),
-        ),
+        Some(thumbnail) => {
+            // `srcset` / `sizes`（G-18）只在有真实派生档时输出，否则退回单张原图。
+            let responsive = match (&detail.thumbnail_srcset, &detail.thumbnail_sizes) {
+                (Some(srcset), Some(sizes)) => format!(
+                    r#" srcset="{}" sizes="{}""#,
+                    html_escape(srcset),
+                    html_escape(sizes)
+                ),
+                _ => String::new(),
+            };
+            format!(
+                r#"<figure class="thumbnail"><img src="/wp-content/uploads/{}" alt="{}"{responsive}><figcaption>{}</figcaption></figure>"#,
+                html_escape(&thumbnail.file_path),
+                html_escape(&thumbnail.alt),
+                html_escape(&thumbnail.title),
+            )
+        }
         None => String::new(),
     };
 
@@ -6830,5 +7115,68 @@ mod tests {
 
         let quiet = render_admin_profile(&user, false);
         assert!(!quiet.contains("资料已保存"));
+    }
+
+    #[test]
+    fn canonical_href_collapses_slashes_and_drops_trailing_slash() {
+        let home = "http://localhost:8080/";
+        assert_eq!(
+            canonical_href(home, "/category//news/"),
+            "http://localhost:8080/category/news"
+        );
+        assert_eq!(canonical_href(home, "/"), "http://localhost:8080/");
+        assert_eq!(
+            canonical_href("http://localhost:8080", "/2027/01/02"),
+            "http://localhost:8080/2027/01/02"
+        );
+        assert_eq!(
+            canonical_href("", "/hello-world"),
+            "/hello-world",
+            "home 为空时退化为纯路径"
+        );
+    }
+
+    #[test]
+    fn sitemap_renders_urlset_with_optional_lastmod() {
+        let entries = vec![
+            ("http://localhost:8080/".to_string(), String::new()),
+            (
+                "http://localhost:8080/?p=1&x=2".to_string(),
+                "2027-01-02T03:04:05+08:00".to_string(),
+            ),
+        ];
+        let xml = render_sitemap(&entries);
+        assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset"));
+        assert!(xml.ends_with("</urlset>"));
+        assert!(xml.contains("<loc>http://localhost:8080/</loc>"));
+        assert!(xml.contains("&amp;"), "loc 需做 XML 转义");
+        assert_eq!(xml.matches("<lastmod>").count(), 1, "空 lastmod 不输出标签");
+        assert!(xml.contains("<lastmod>2027-01-02T03:04:05+08:00</lastmod>"));
+    }
+
+    #[test]
+    fn w3c_date_carries_site_offset() {
+        assert_eq!(
+            w3c_date("2027-01-02 03:04:05", 480),
+            "2027-01-02T03:04:05+08:00"
+        );
+        assert_eq!(
+            w3c_date("2027-01-02 03:04:05", -300),
+            "2027-01-02T03:04:05-05:00"
+        );
+        assert_eq!(w3c_date("", 0), "", "解析失败返回空串");
+    }
+
+    #[test]
+    fn date_archive_canonical_path_zero_pads_month_and_day() {
+        let year = util::date_archive_from_segments(&["2027"]).unwrap();
+        assert_eq!(year.base_path(), "/2027");
+        assert_eq!(year.canonical_path(), "/2027");
+        let month = util::date_archive_from_segments(&["2027", "1"]).unwrap();
+        assert_eq!(month.base_path(), "/2027/1");
+        assert_eq!(month.canonical_path(), "/2027/01");
+        let day = util::date_archive_from_segments(&["2027", "1", "2"]).unwrap();
+        assert_eq!(day.base_path(), "/2027/1/2");
+        assert_eq!(day.canonical_path(), "/2027/01/02");
     }
 }

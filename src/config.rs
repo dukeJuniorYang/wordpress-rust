@@ -9,6 +9,8 @@ const DEFAULT_COMMENT_FLOOD_INTERVAL_SECS: u64 = 15;
 const DEFAULT_REGISTER_RATE_LIMIT: Quota = Quota::new(600, 5);
 /// 找回密码请求的缺省配额：同一 IP 10 分钟 3 次。
 const DEFAULT_FORGOT_RATE_LIMIT: Quota = Quota::new(600, 3);
+/// 回收站 / 垃圾评论的保留天数，对齐 WP `EMPTY_TRASH_DAYS`（默认 30 天，0 表示永不清理）。
+const DEFAULT_EMPTY_TRASH_DAYS: i64 = 30;
 
 /// 数据库后端类型。SQLite 样例库与 MySQL/MariaDB 双侧适配器均已接通，由配置识别后端。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +68,8 @@ pub struct AppConfig {
     pub register_rate_limit: Quota,
     /// 找回密码请求限流配额，`FORGOT_RATE_LIMIT="次数/窗口秒"` 可覆盖。
     pub forgot_rate_limit: Quota,
+    /// 回收站文章与垃圾评论的保留天数，`EMPTY_TRASH_DAYS` 可覆盖；0 表示永不自动清理。
+    pub empty_trash_days: i64,
 }
 
 impl AppConfig {
@@ -148,6 +152,11 @@ impl AppConfig {
             .ok()
             .and_then(|value| Quota::parse(&value))
             .unwrap_or(DEFAULT_FORGOT_RATE_LIMIT);
+        let empty_trash_days = env::var("EMPTY_TRASH_DAYS")
+            .ok()
+            .and_then(|value| value.trim().parse::<i64>().ok())
+            .unwrap_or(DEFAULT_EMPTY_TRASH_DAYS)
+            .max(0);
 
         Ok(Self {
             backend,
@@ -166,6 +175,7 @@ impl AppConfig {
             comment_flood_interval_secs,
             register_rate_limit,
             forgot_rate_limit,
+            empty_trash_days,
         })
     }
 
@@ -261,6 +271,7 @@ mod tests {
             comment_flood_interval_secs: DEFAULT_COMMENT_FLOOD_INTERVAL_SECS,
             register_rate_limit: DEFAULT_REGISTER_RATE_LIMIT,
             forgot_rate_limit: DEFAULT_FORGOT_RATE_LIMIT,
+            empty_trash_days: DEFAULT_EMPTY_TRASH_DAYS,
         };
 
         assert_eq!(config.table("posts"), "wp_posts");
@@ -303,6 +314,7 @@ mod tests {
             comment_flood_interval_secs: DEFAULT_COMMENT_FLOOD_INTERVAL_SECS,
             register_rate_limit: DEFAULT_REGISTER_RATE_LIMIT,
             forgot_rate_limit: DEFAULT_FORGOT_RATE_LIMIT,
+            empty_trash_days: DEFAULT_EMPTY_TRASH_DAYS,
         };
         assert_eq!(
             config.mysql_url(),
@@ -326,6 +338,7 @@ mod tests {
             comment_flood_interval_secs: DEFAULT_COMMENT_FLOOD_INTERVAL_SECS,
             register_rate_limit: DEFAULT_REGISTER_RATE_LIMIT,
             forgot_rate_limit: DEFAULT_FORGOT_RATE_LIMIT,
+            empty_trash_days: DEFAULT_EMPTY_TRASH_DAYS,
         };
         assert_eq!(
             sharded.mysql_url(),

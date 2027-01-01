@@ -20,4 +20,6 @@ pub struct AppState {
     pub mailer: Arc<dyn Mailer>,
     /// 前台表单限流（评论 / 注册 / 找回密码），进程内固定窗口计数。
     pub limiter: Arc<RateLimiter>,
+    /// 回收站文章与垃圾评论的保留天数（`EMPTY_TRASH_DAYS`，0 表示永不自动清理）。
+    pub empty_trash_days: i64,
 }

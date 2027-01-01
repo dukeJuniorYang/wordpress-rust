@@ -6,6 +6,10 @@
 
 ### 新增
 
+- 对外可索引能力（`docs/17` G-16，§1.5 C1）：① `seo_layer` 重构为「先取请求路径 → 统一注入」，对前台 200 的 `text/html`（排除 `/admin`、`/api`、`/wp-content`）注入自指 `<link rel="canonical">`，`canonical_href()` 折叠重复斜杠、去尾斜杠（根路径保留 `/`）、丢弃查询串；② `DateArchive::canonical_path()` 输出零填充路径，`date_archive_fallback` 形态不符时 301 到规范地址（`/2027/1/2` → `/2027/01/02`）；③ 新增 `GET /sitemap.xml`（首页 + 最新 2000 篇文章 + 页面 + 分类/标签，`lastmod` 为带站点偏移的 W3C 时间，空值不输出）。
+- 回收站与垃圾评论自动清理（G-17，§1.5 C2）：新增 `trash_sweep` 模块，请求级中间件 `sweep_tick` 按 1 小时节流触发（复用 `publish_tick` 口径），`sweep()` 先逐条永久删除超期回收站文章（单条失败记 warn 继续）再清超期垃圾评论；新增配置 `EMPTY_TRASH_DAYS`（默认 30，`0` = 永不清理）。repo 双侧新增 `list_expired_trash_ids` / `delete_expired_spam_comments`（均带 `> '1971-01-01'` 保护，MySQL 侧 `CAST(ID AS SIGNED)` 适配 BIGINT UNSIGNED），并新增手动入口 `POST /admin/api/maintenance/sweep`（`ManageSettings` + nonce，返回 `{days, posts, comments}`），媒体库页带「立即清理」按钮。
+- 附件详情页、响应式 `srcset` 与图片旋转（G-18，§1.5 C3）：① 新增 `GET /attachment/{id}`（图片给原图 + `srcset` + `sizes` + 尺寸/大小 + 归属文章链接，非图片只给文件直链，不存在 404）；② `media::srcset_from_metadata` 按 `_wp_attachment_metadata` 的派生档宽度 + 原图宽度升序去重生成候选，少于两个候选或元数据缺失时退回单张 `src`，文章详情页封面 `figure > img` 同步输出 `srcset` / `sizes`；③ 媒体编辑页展示原图尺寸与派生档清单并提供 90° / 180° / 270° 旋转，`POST /admin/media/{id}/rotate` 在内存里完成「解码转正 → 旋转 → 重编码原图与三档派生」后一次性落盘、删除不再需要的旧派生文件，回写元数据（新增 `update_attachment_metadata` 双侧实现），非位图 / 缺元数据 / 非法角度均 400。
+- 两条真实库验收脚本：`Invoke-PublicMediaAcceptance.ps1`（canonical / sitemap / 日期归档 301 / 附件页 / srcset / 封面 srcset / 旋转宽高互换与派生重建 / 非法角度）、`Invoke-TrashSweepAcceptance.ps1`（只删超期、当天与已发布保留、只按保留期判 spam、第二轮幂等、`EMPTY_TRASH_DAYS=0` 分支）。
 - 后台文章列表筛选与批量操作（`docs/17` G-09 / G-10，§1.4 B1 / B2）：repo 侧新增 `AdminPostFilter` 与 `admin_post_filter_clause`（状态 / 关键词 title+content 带 `ESCAPE '!'` / 作者 / 分类 `EXISTS term_relationships` / 起止日期），`list_admin_posts_filtered` 与 `count_admin_posts_filtered` 双侧同文本实现、列表与计数同口径；后台列表页新增筛选面板（关键词 / 作者 / 分类 / 状态 / 起止日期），翻页与批量回跳都带回筛选串。新增 `POST /admin/api/posts/bulk`（trash / restore / delete / sticky / unsticky，`ids` 逗号分隔，逐条执行并统计 `processed` / `failed`，单条失败不影响其余，`return_to` 只接受 `/admin/posts` 前缀），列表页每行勾选框由脚本收集进 hidden `ids`。
 - 后台用户列表分页 / 搜索 / 角色筛选 / 删除与个人资料自助页（G-11 / G-12，§1.4 B3 / B4）：repo 侧新增 `AdminUserFilter` 与 `admin_user_filter_clause`（登录名 / 邮箱 / 显示名三列 LIKE + capabilities 角色匹配）、`list_users_filtered` / `count_users_filtered`，以及单事务 `delete_user(id, reassign_to)`（接收者为空时内容 `post_author` 归 0 保留为无主、清 usermeta 缺表容忍、删用户）；用户页每页 20 条带搜索与角色筛选，每行删除表单带接收者下拉，ID=1 只显示「主管理员」。新增 `/admin/profile`（get + post，只要求登录、不走 `ManageUsers`）：显示名 / 邮箱 / 昵称 / 名 / 姓 / 简介可改，邮箱查重排除自己，改密须校验当前密码且两次一致。
 - 两条真实库验收脚本：`Invoke-AdminPostBatchAcceptance.ps1`（45 项，覆盖五项筛选与计数同口径、五种批量动作、混入非法 ID 的失败隔离、未知 action 400，粘性选项与文章数回退基线）、`Invoke-AdminUserManageAcceptance.ps1`（41 项，覆盖用户分页 / 搜索 / 角色筛选、删除并转移内容、删除保留无主、当前登录账号 400、不存在 404、资料页保存 / 邮箱占用 / 空显示名 / 当前密码错误 / 改密后新口令登录）。
@@ -24,6 +28,7 @@
 
 ### 变更
 
+- 日期归档的非零填充路径由「按 slug 命中即渲染、不纠正」改为 301 跳到零填充规范形态（`/2027/1/2` → `/2027/01/02`）；状态码取 `301 Moved Permanently`（不走 `Redirect::permanent` 的 308），与 WP `redirect_canonical` 口径一致。
 - 固定链接补齐 `%tag%` 生成与 `%post_id%` 解析（G-06）：`build_post_permalink` 增第 8 参 `tag`（空值回退 `tag`）并展开 `%tag%`；`post_url` 重构为 `post_url(options, post, terms, author_nicename)`，内部经 `primary_category_slug` / `primary_tag_slug` 取值；新增 `permalink_post_id_from_segments`（要求结构含 `%post_id%`、位于末段、不与 `%postname%` / `%pagename%` 混排、纯数字且 >0）；`%category%` / `%author%` / `%tag%` 共用非空段校验。
 - 搜索总数改为全量口径（G-05）：`build_list` 搜索分支由 `total = posts.len()`（本页条数）改为 `count_search_posts`，`total` / `total_pages` 与翻页链接恢复正确。
 - 前台归档与固定链接补带尾斜杠的别名路由（`/category/{slug}/`、`/tag/{slug}/`、`/{base}/{slug}/`、三段至五段路径、`/author/{nicename}/`、`/{slug}/`），与 WordPress 生成链接的实际形态一致。
