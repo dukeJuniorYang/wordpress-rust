@@ -100,6 +100,7 @@ struct UserNameRow {
     id: i64,
     display_name: String,
     user_login: String,
+    user_nicename: String,
 }
 
 /// 文章-术语关联原始行：批量取术语时带出 `post_id` 用于分组。
@@ -1390,7 +1391,7 @@ impl Repo for MysqlRepo {
 
     async fn author(&self, author_id: i64) -> RepoResult<Author> {
         let row = sqlx::query_as::<_, UserNameRow>(sqlx::AssertSqlSafe(format!(
-            "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login FROM {users} WHERE ID = ?",
+            "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login, user_nicename FROM {users} WHERE ID = ?",
             users = self.users,
         )))
         .bind(author_id)
@@ -1400,6 +1401,7 @@ impl Repo for MysqlRepo {
             return Ok(Author {
                 id: author_id,
                 display_name: "未命名作者".to_string(),
+                nicename: String::new(),
             });
         };
         let meta = self.author_display_meta(row.id).await?;
@@ -1417,6 +1419,7 @@ impl Repo for MysqlRepo {
         Ok(Author {
             id: row.id,
             display_name: display,
+            nicename: row.user_nicename.clone(),
         })
     }
 
@@ -1431,7 +1434,7 @@ impl Repo for MysqlRepo {
             .collect::<Vec<_>>()
             .join(", ");
         let users_sql = format!(
-            "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login FROM {users} WHERE ID IN ({placeholders})",
+            "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login, user_nicename FROM {users} WHERE ID IN ({placeholders})",
             users = self.users,
         );
         let mut user_query = sqlx::query_as::<_, UserNameRow>(sqlx::AssertSqlSafe(users_sql));
@@ -1481,6 +1484,7 @@ impl Repo for MysqlRepo {
                 Author {
                     id: row.id,
                     display_name: display,
+                    nicename: row.user_nicename.clone(),
                 },
             );
         }
@@ -1488,6 +1492,7 @@ impl Repo for MysqlRepo {
             map.entry(*id).or_insert_with(|| Author {
                 id: *id,
                 display_name: "未命名作者".to_string(),
+                nicename: String::new(),
             });
         }
         Ok(map)
@@ -1495,7 +1500,7 @@ impl Repo for MysqlRepo {
 
     async fn author_by_nicename(&self, nicename: &str) -> RepoResult<Option<Author>> {
         let row = sqlx::query_as::<_, UserNameRow>(sqlx::AssertSqlSafe(format!(
-            "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login FROM {users} WHERE user_nicename = ? LIMIT 1",
+            "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login, user_nicename FROM {users} WHERE user_nicename = ? LIMIT 1",
             users = self.users,
         )))
         .bind(nicename)
@@ -1519,6 +1524,7 @@ impl Repo for MysqlRepo {
         Ok(Some(Author {
             id: row.id,
             display_name: display,
+            nicename: row.user_nicename.clone(),
         }))
     }
 
@@ -3890,7 +3896,7 @@ impl Repo for SqliteRepo {
 
     async fn author(&self, author_id: i64) -> RepoResult<Author> {
         let row = sqlx::query_as::<_, UserNameRow>(sqlx::AssertSqlSafe(format!(
-            "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login FROM {users} WHERE ID = ?",
+            "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login, user_nicename FROM {users} WHERE ID = ?",
             users = self.users,
         )))
         .bind(author_id)
@@ -3900,6 +3906,7 @@ impl Repo for SqliteRepo {
             return Ok(Author {
                 id: author_id,
                 display_name: "未命名作者".to_string(),
+                nicename: String::new(),
             });
         };
         let meta = self.author_display_meta(row.id).await?;
@@ -3917,6 +3924,7 @@ impl Repo for SqliteRepo {
         Ok(Author {
             id: row.id,
             display_name: display,
+            nicename: row.user_nicename.clone(),
         })
     }
 
@@ -3931,7 +3939,7 @@ impl Repo for SqliteRepo {
             .collect::<Vec<_>>()
             .join(", ");
         let users_sql = format!(
-            "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login FROM {users} WHERE ID IN ({placeholders})",
+            "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login, user_nicename FROM {users} WHERE ID IN ({placeholders})",
             users = self.users,
         );
         let mut user_query = sqlx::query_as::<_, UserNameRow>(sqlx::AssertSqlSafe(users_sql));
@@ -3981,6 +3989,7 @@ impl Repo for SqliteRepo {
                 Author {
                     id: row.id,
                     display_name: display,
+                    nicename: row.user_nicename.clone(),
                 },
             );
         }
@@ -3988,6 +3997,7 @@ impl Repo for SqliteRepo {
             map.entry(*id).or_insert_with(|| Author {
                 id: *id,
                 display_name: "未命名作者".to_string(),
+                nicename: String::new(),
             });
         }
         Ok(map)
@@ -3995,7 +4005,7 @@ impl Repo for SqliteRepo {
 
     async fn author_by_nicename(&self, nicename: &str) -> RepoResult<Option<Author>> {
         let row = sqlx::query_as::<_, UserNameRow>(sqlx::AssertSqlSafe(format!(
-            "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login FROM {users} WHERE user_nicename = ? LIMIT 1",
+            "SELECT CAST(ID AS SIGNED) AS id, display_name, user_login, user_nicename FROM {users} WHERE user_nicename = ? LIMIT 1",
             users = self.users,
         )))
         .bind(nicename)
@@ -4019,6 +4029,7 @@ impl Repo for SqliteRepo {
         Ok(Some(Author {
             id: row.id,
             display_name: display,
+            nicename: row.user_nicename.clone(),
         }))
     }
 

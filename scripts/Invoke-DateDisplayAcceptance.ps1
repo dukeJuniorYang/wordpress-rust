@@ -37,6 +37,8 @@ $failures = New-Object System.Collections.Generic.List[string]
 $sessionCookie = $null
 $originalHash = $null
 $originalOffset = $null
+$catTaxonomyId = ""
+$script:addedRelationship = $false
 
 function Assert-True([bool]$condition, [string]$message) {
     if ($condition) {
@@ -63,6 +65,15 @@ function Get-ResponseHeader($response, [string]$name) {
 
 function Get-Page([string]$path) {
     return Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 "$BaseUrl$path" -Headers @{ Cookie = $sessionCookie }
+}
+
+function Get-PageStatus([string]$path) {
+    try {
+        $response = Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 "$BaseUrl$path" -Headers @{ Cookie = $sessionCookie }
+        return $response.StatusCode
+    } catch {
+        return $_.Exception.Response.StatusCode.value__
+    }
 }
 
 try {
@@ -145,6 +156,53 @@ try {
         Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='$restorePermalink' WHERE option_name='permalink_structure';" | Out-Null
     }
 
+    # 分类型 / 作者型固定链接：%category% / %author% 的生成侧与访问侧都要通。
+    # 取库中第一个分类项挂到样本上，作者段取 ID=1 的 user_nicename。
+    $catTermId = "$(Invoke-MysqlSql "SELECT term_id FROM ${TablePrefix}term_taxonomy WHERE taxonomy='category' ORDER BY term_id LIMIT 1;" | Select-Object -Last 1)".Trim()
+    Assert-True (-not [string]::IsNullOrWhiteSpace($catTermId)) "库中存在分类项（term_id=$catTermId）"
+    $catSlug = "$(Invoke-MysqlSql "SELECT slug FROM ${TablePrefix}terms WHERE term_id=$catTermId LIMIT 1;" | Select-Object -Last 1)".Trim()
+    $catTaxonomyId = "$(Invoke-MysqlSql "SELECT term_taxonomy_id FROM ${TablePrefix}term_taxonomy WHERE term_id=$catTermId LIMIT 1;" | Select-Object -Last 1)".Trim()
+    $authorNicename = "$(Invoke-MysqlSql "SELECT user_nicename FROM ${TablePrefix}users WHERE ID=1 LIMIT 1;" | Select-Object -Last 1)".Trim()
+    Assert-True (-not [string]::IsNullOrWhiteSpace($authorNicename)) "作者 ID=1 有 user_nicename（$authorNicename）"
+    $categoryBase = "$(Invoke-MysqlSql "SELECT option_value FROM ${TablePrefix}options WHERE option_name='category_base' LIMIT 1;" | Select-Object -Last 1)".Trim()
+    if ([string]::IsNullOrWhiteSpace($categoryBase)) { $categoryBase = "category" }
+    $relationCount = "$(Invoke-MysqlSql "SELECT COUNT(*) FROM ${TablePrefix}term_relationships WHERE object_id=$sampleId AND term_taxonomy_id=$catTaxonomyId;" | Select-Object -Last 1)".Trim()
+    if ([int]$relationCount -eq 0) {
+        Invoke-MysqlSql "INSERT INTO ${TablePrefix}term_relationships (object_id, term_taxonomy_id, term_order) VALUES ($sampleId, $catTaxonomyId, 0);" | Out-Null
+        $script:addedRelationship = $true
+    }
+    Invoke-MysqlSql "UPDATE ${TablePrefix}term_taxonomy SET count = (SELECT COUNT(*) FROM ${TablePrefix}term_relationships WHERE term_taxonomy_id=$catTaxonomyId) WHERE term_taxonomy_id=$catTaxonomyId;" | Out-Null
+
+    # /%category%/%postname%/：链接带分类段，且两段路径命中文章
+    Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='/%category%/%postname%/' WHERE option_name='permalink_structure';" | Out-Null
+    $catFront = Get-Page "/"
+    Assert-True ($catFront.Content.Contains("/$catSlug/$MarkerSlug")) "分类型结构前台链接带分类段（/$catSlug/$MarkerSlug）"
+    $catDetail = Get-Page "/$catSlug/$MarkerSlug"
+    Assert-True ($catDetail.StatusCode -eq 200) "分类型固定链接可访问（200）"
+    Assert-True ($catDetail.Content.Contains("展示时区样本 2027")) "分类型链接命中文章标题"
+    $catArchive = Get-Page "/$categoryBase/$catSlug"
+    Assert-True ($catArchive.StatusCode -eq 200) "同一结构下分类归档仍可访问（/$categoryBase/$catSlug）"
+    Assert-True ($catArchive.Content.Contains("展示时区样本 2027")) "分类归档页包含该分类下的样本文章"
+
+    # /%author%/%postname%/：链接带作者 nicename 段，且两段路径命中文章
+    Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='/%author%/%postname%/' WHERE option_name='permalink_structure';" | Out-Null
+    $authorFront = Get-Page "/"
+    Assert-True ($authorFront.Content.Contains("/$authorNicename/$MarkerSlug")) "作者型结构前台链接带作者段（/$authorNicename/$MarkerSlug）"
+    $authorDetail = Get-Page "/$authorNicename/$MarkerSlug"
+    Assert-True ($authorDetail.StatusCode -eq 200) "作者型固定链接可访问（200）"
+    Assert-True ($authorDetail.Content.Contains("展示时区样本 2027")) "作者型链接命中文章标题"
+
+    # /%year%/%monthnum%/%day%/%category%/%postname%/：五段结构走 /{a}/{b}/{c}/{d}/{e} 路由
+    Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='/%year%/%monthnum%/%day%/%category%/%postname%/' WHERE option_name='permalink_structure';" | Out-Null
+    $fiveSeg = Get-Page "/2027/1/2/$catSlug/$MarkerSlug"
+    Assert-True ($fiveSeg.StatusCode -eq 200) "五段结构（年/月/日/分类/slug）可访问（200）"
+    Assert-True ($fiveSeg.Content.Contains("展示时区样本 2027")) "五段结构命中文章标题"
+    Assert-True ((Get-PageStatus "/2027/1/2/$catSlug/$MarkerSlug-missing") -eq 404) "五段结构下不存在的 slug 返回 404"
+    if ($null -ne $originalPermalink -and $originalPermalink -ne "") {
+        $restorePermalink = $originalPermalink.Replace("'", "''")
+        Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='$restorePermalink' WHERE option_name='permalink_structure';" | Out-Null
+    }
+
     # gmt_offset = 0：同一页面应回到 UTC 原值，证明由站点偏移驱动
     Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='0' WHERE option_name='gmt_offset';" | Out-Null
     $frontUtc = Get-Page "/"
@@ -167,6 +225,12 @@ try {
     Invoke-MysqlSql "DELETE FROM ${TablePrefix}posts WHERE post_name='$MarkerSlug';" | Out-Null
     $remaining = Invoke-MysqlSql "SELECT COUNT(*) FROM ${TablePrefix}posts WHERE post_name='$MarkerSlug';" | Select-Object -Last 1
     Assert-True ([string]$remaining.Trim() -eq "0") "展示时区样本已清理"
+    # 分类型断言里给样本新挂的术语关系要一并删掉，并重算该术语的 count。
+    if ($script:addedRelationship -and -not [string]::IsNullOrWhiteSpace($catTaxonomyId)) {
+        Invoke-MysqlSql "DELETE FROM ${TablePrefix}term_relationships WHERE object_id=$sampleId AND term_taxonomy_id=$catTaxonomyId;" | Out-Null
+        Invoke-MysqlSql "UPDATE ${TablePrefix}term_taxonomy SET count = (SELECT COUNT(*) FROM ${TablePrefix}term_relationships WHERE term_taxonomy_id=$catTaxonomyId) WHERE term_taxonomy_id=$catTaxonomyId;" | Out-Null
+        $script:addedRelationship = $false
+    }
     if ($null -ne $originalOffset -and $originalOffset -ne "") {
         $restoreOffset = $originalOffset.Replace("'", "''")
         Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='$restoreOffset' WHERE option_name='gmt_offset';" | Out-Null

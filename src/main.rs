@@ -223,6 +223,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/{base}/{slug}", get(term_archive_by_base))
         .route("/{a}/{b}/{c}", get(permalink_post_page_3))
         .route("/{a}/{b}/{c}/{d}", get(permalink_post_page_4))
+        .route("/{a}/{b}/{c}/{d}/{e}", get(permalink_post_page_5))
         .route("/api/category/{slug}", get(api_category))
         .route("/api/tag/{slug}", get(api_tag))
         .route("/api/{base}/{slug}", get(api_term_by_base))
@@ -2078,6 +2079,7 @@ async fn build_author_list(
             &options,
             &post,
             author.display_name.clone(),
+            &author.nicename,
             terms,
             thumbnail,
         ))?);
@@ -2128,6 +2130,7 @@ async fn build_term_list(
         let author = authors.get(&post.author_id).cloned().unwrap_or(Author {
             id: post.author_id,
             display_name: "未命名作者".to_string(),
+            nicename: String::new(),
         });
         let terms = terms_map.get(&post.id).cloned().unwrap_or_default();
         let thumbnail = thumbs.get(&post.id).cloned().unwrap_or(None);
@@ -2135,6 +2138,7 @@ async fn build_term_list(
             &options,
             &post,
             author.display_name,
+            &author.nicename,
             terms,
             thumbnail,
         ))?);
@@ -2187,10 +2191,18 @@ async fn build_list(state: &AppState, query: ListQuery) -> RepoResult<serde_json
         let author = authors.get(&post.author_id).cloned().unwrap_or(Author {
             id: post.author_id,
             display_name: "未命名作者".to_string(),
+            nicename: String::new(),
         });
         let terms = terms_map.get(&post.id).cloned().unwrap_or_default();
         let thumbnail = thumbs.get(&post.id).cloned().unwrap_or(None);
-        let item = to_list_item(&options, &post, author.display_name, terms, thumbnail);
+        let item = to_list_item(
+            &options,
+            &post,
+            author.display_name,
+            &author.nicename,
+            terms,
+            thumbnail,
+        );
         items.push(serde_json::to_value(item)?);
     }
 
@@ -2231,6 +2243,7 @@ async fn build_detail(
         &options,
         &post,
         author.display_name,
+        &author.nicename,
         terms,
         comments,
         comment_page,
@@ -2244,11 +2257,18 @@ fn to_list_item(
     options: &SiteOptions,
     post: &PostRow,
     author: String,
+    author_nicename: &str,
     terms: Vec<TermSummary>,
     thumbnail: Option<models::AttachmentSummary>,
 ) -> PostListItem {
     // 对齐 WP REST：`date` / `modified` 给站点本地时间，`*_gmt` 给库内 UTC 原值。
     let offset_minutes = site_time::offset_minutes(options.gmt_offset);
+    let url = post_url(
+        options,
+        post,
+        primary_category_slug(&terms),
+        author_nicename,
+    );
     PostListItem {
         id: post.id,
         title: post.title.clone(),
@@ -2260,7 +2280,7 @@ fn to_list_item(
         comment_count: post.comment_count,
         modified: date_fmt::to_local(&post.modified, offset_minutes),
         modified_gmt: post.modified.clone(),
-        url: post_url(options, post),
+        url,
         terms,
         thumbnail,
     }
@@ -2271,12 +2291,19 @@ fn to_detail(
     options: &SiteOptions,
     post: &PostRow,
     author: String,
+    author_nicename: &str,
     terms: Vec<TermSummary>,
     comments: Vec<models::CommentRow>,
     comment_page: i64,
     comment_total_pages: i64,
     thumbnail: Option<models::AttachmentSummary>,
 ) -> PostDetail {
+    let url = post_url(
+        options,
+        post,
+        primary_category_slug(&terms),
+        author_nicename,
+    );
     PostDetail {
         id: post.id,
         title: post.title.clone(),
@@ -2297,7 +2324,7 @@ fn to_detail(
         comment_page,
         comment_total_pages,
         thumbnail,
-        url: post_url(options, post),
+        url,
     }
 }
 
@@ -2434,7 +2461,13 @@ async fn tag_page(
     }
 }
 
-/// 按配置的 `category_base` / `tag_base` 解析归档前缀；自定义基数下的前台归档入口。
+/// 两段路径的兜底入口：先按固定链接结构解析成文章，命中即渲染文章详情；解析不出或文章
+/// 不存在时再按配置的 `category_base` / `tag_base` 分发归档，最后才 404。
+///
+/// 这样 `/%category%/%postname%/`、`/%author%/%postname%/`、`/%year%/%postname%/` 等两段结构
+/// 真正可用。已知差异（见 docs/03 P-08）：文章优先于归档，即 `/category/{slug}` 请求在结构为
+/// `/%category%/%postname%/` 且存在同 slug 文章时渲染文章而非归档，WP 由 rewrite 规则顺序决定，
+/// 这里等价于「文章规则优先」。
 async fn term_archive_by_base(
     State(state): State<AppState>,
     Path((base, slug)): Path<(String, String)>,
@@ -2444,18 +2477,25 @@ async fn term_archive_by_base(
         Ok(options) => options,
         Err(err) => return repo_error_response(err),
     };
-    // 两段结构（如 /%year%/%postname%/）先按固定链接解析成文章；首段必须是数字日期，
-    // 否则仍按分类/标签基数分发，避免抢占归档路径。
-    let date_segment_slug = if base.chars().all(|c| c.is_ascii_digit()) {
-        util::permalink_slug_from_segments(
-            &options.permalink_structure,
-            &[base.as_str(), slug.as_str()],
-        )
-    } else {
-        None
-    };
-    if let Some(article_slug) = date_segment_slug {
-        return render_permalink_article(&state, &article_slug).await;
+    if let Some(article_slug) = util::permalink_slug_from_segments(
+        &options.permalink_structure,
+        &[base.as_str(), slug.as_str()],
+    ) {
+        match build_detail(&state, &article_slug, 1).await {
+            Ok((detail_options, Some(detail))) => {
+                let offset_minutes = site_offset_minutes(&state).await;
+                return Html(render_detail(
+                    &detail_options,
+                    &detail,
+                    false,
+                    None,
+                    offset_minutes,
+                ))
+                .into_response();
+            }
+            Ok((_, None)) => {}
+            Err(err) => return repo_error_response(err),
+        }
     }
     let taxonomy = if base == options.category_base {
         "category"
@@ -2492,6 +2532,15 @@ async fn permalink_post_page_4(
     permalink_post_page_inner(state, &[a, b, c, d], notice).await
 }
 
+/// 五段固定链接（如 `/%year%/%monthnum%/%day%/%category%/%postname%/`）。
+async fn permalink_post_page_5(
+    State(state): State<AppState>,
+    Path((a, b, c, d, e)): Path<(String, String, String, String, String)>,
+    Query(notice): Query<CommentNoticeQuery>,
+) -> Response {
+    permalink_post_page_inner(state, &[a, b, c, d, e], notice).await
+}
+
 async fn permalink_post_page_inner(
     state: AppState,
     segments: &[String],
@@ -2525,25 +2574,6 @@ async fn permalink_post_page_inner(
     }
 }
 
-/// 日期型固定链接命中的文章详情（评论提示参数走默认，仅用于 `/{base}/{slug}` 两段结构）。
-async fn render_permalink_article(state: &AppState, slug: &str) -> Response {
-    match build_detail(state, slug, 1).await {
-        Ok((options, Some(detail))) => {
-            let offset_minutes = site_offset_minutes(state).await;
-            Html(render_detail(
-                &options,
-                &detail,
-                false,
-                None,
-                offset_minutes,
-            ))
-            .into_response()
-        }
-        Ok((_, None)) => not_found_html("未找到文章"),
-        Err(err) => repo_error_response(err),
-    }
-}
-
 /// 按配置基数解析的归档 JSON 入口。
 async fn api_term_by_base(
     State(state): State<AppState>,
@@ -2568,7 +2598,12 @@ async fn api_term_by_base(
     }
 }
 
-fn post_url(options: &SiteOptions, post: &PostRow) -> String {
+fn post_url(
+    options: &SiteOptions,
+    post: &PostRow,
+    category: &str,
+    author_nicename: &str,
+) -> String {
     // 固定链接里的 %year%/%monthnum%/%day% 取站点本地日期：文章按本地日期归档，
     // 与页面展示、WP 用 post_date（本地）展开链接的口径一致。
     let local_date = date_fmt::to_local(&post.date, site_time::offset_minutes(options.gmt_offset));
@@ -2578,7 +2613,20 @@ fn post_url(options: &SiteOptions, post: &PostRow) -> String {
         post.id,
         &post.slug,
         &local_date,
+        category,
+        author_nicename,
     )
+}
+
+/// 固定链接 `%category%` 段的取值：按 `terms_for_post` 的排序取第一个分类项，
+/// 近似 WP `get_the_category()[0]`（WP 默认按名称排序）；无分类时返回空串，由
+/// `build_post_permalink` 回退默认分类 slug。
+fn primary_category_slug(terms: &[models::TermSummary]) -> &str {
+    terms
+        .iter()
+        .find(|term| term.taxonomy == "category")
+        .map(|term| term.slug.as_str())
+        .unwrap_or("")
 }
 
 fn term_url(options: &SiteOptions, taxonomy: &str, slug: &str) -> String {
@@ -4678,7 +4726,14 @@ mod tests {
             menu_order: 0,
             mime_type: String::new(),
         };
-        let item = to_list_item(&options, &post, "作者".to_string(), Vec::new(), None);
+        let item = to_list_item(
+            &options,
+            &post,
+            "作者".to_string(),
+            "duke",
+            Vec::new(),
+            None,
+        );
         assert_eq!(item.date, "2027-01-02 04:00:00", "date 应是站点本地时间");
         assert_eq!(
             item.date_gmt, "2027-01-01 20:00:00",
@@ -4692,7 +4747,14 @@ mod tests {
             gmt_offset: 0.0,
             ..Default::default()
         };
-        let utc_item = to_list_item(&utc_options, &post, "作者".to_string(), Vec::new(), None);
+        let utc_item = to_list_item(
+            &utc_options,
+            &post,
+            "作者".to_string(),
+            "duke",
+            Vec::new(),
+            None,
+        );
         assert_eq!(utc_item.date, utc_item.date_gmt);
     }
 
@@ -4723,7 +4785,7 @@ mod tests {
             mime_type: String::new(),
         };
         assert_eq!(
-            post_url(&options, &post),
+            post_url(&options, &post, "news", "duke"),
             "http://localhost/2027/1/2/permalink-tz-sample",
             "日期段应使用站点本地日期（月/日不补零）"
         );
@@ -4733,7 +4795,7 @@ mod tests {
             ..options.clone()
         };
         assert_eq!(
-            post_url(&utc_options, &post),
+            post_url(&utc_options, &post, "news", "duke"),
             "http://localhost/2027/1/1/permalink-tz-sample"
         );
         // 生成后的链接能被同一套结构解析回 slug，保证日期型结构可访问。
@@ -4743,6 +4805,68 @@ mod tests {
                 &["2027", "1", "2", "permalink-tz-sample"]
             ),
             Some("permalink-tz-sample".to_string())
+        );
+    }
+
+    #[test]
+    fn post_url_expands_category_and_author_tags() {
+        let options = SiteOptions {
+            home: "http://localhost".to_string(),
+            permalink_structure: "/%year%/%category%/%author%/%postname%/".to_string(),
+            gmt_offset: 8.0,
+            ..Default::default()
+        };
+        let post = PostRow {
+            id: 13,
+            author_id: 1,
+            date: "2027-01-01 20:00:00".to_string(),
+            title: "分类作者链接样本".to_string(),
+            excerpt: String::new(),
+            slug: "term-permalink-sample".to_string(),
+            status: "publish".to_string(),
+            post_type: "post".to_string(),
+            comment_count: 0,
+            modified: "2027-01-01 20:00:00".to_string(),
+            content: "正文".to_string(),
+            comment_status: "open".to_string(),
+            parent_id: 0,
+            menu_order: 0,
+            mime_type: String::new(),
+        };
+        let terms = vec![
+            TermSummary {
+                id: 3,
+                name: "技术".to_string(),
+                slug: "tech".to_string(),
+                taxonomy: "post_tag".to_string(),
+                description: String::new(),
+                parent_id: 0,
+                count: 1,
+            },
+            TermSummary {
+                id: 2,
+                name: "新闻".to_string(),
+                slug: "news".to_string(),
+                taxonomy: "category".to_string(),
+                description: String::new(),
+                parent_id: 0,
+                count: 1,
+            },
+        ];
+        // 主分类取 terms 里第一个 category 项，作者段取 user_nicename。
+        assert_eq!(primary_category_slug(&terms), "news");
+        let item = to_list_item(&options, &post, "作者".to_string(), "duke", terms, None);
+        assert_eq!(
+            item.url,
+            "http://localhost/2027/news/duke/term-permalink-sample"
+        );
+        // 同一套结构能把生成的链接解析回 slug（四段路由 /{a}/{b}/{c}/{d} 负责）。
+        assert_eq!(
+            util::permalink_slug_from_segments(
+                &options.permalink_structure,
+                &["2027", "news", "duke", "term-permalink-sample"]
+            ),
+            Some("term-permalink-sample".to_string())
         );
     }
 
