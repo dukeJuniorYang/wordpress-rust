@@ -319,14 +319,20 @@ fn split_post_date(date: &str) -> (String, String, String) {
 /// 按 `permalink_structure` 展开文章固定链接。
 ///
 /// 支持标签：`%postname%` / `%pagename%`（slug，空 slug 回退文章 ID）、`%post_id%`、
-/// `%year%`、`%monthnum%`、`%day%`。结构为空或不含标签时按 Plain 模式生成 `?p=ID`。
+/// `%year%`、`%monthnum%`、`%day%`、`%category%`（主分类 slug）、`%author%`（作者
+/// `user_nicename`）。结构为空或不含标签时按 Plain 模式生成 `?p=ID`。
 /// 对齐 WP `get_permalink()` / `get_post_format_link()` 的标签展开口径。
+///
+/// `category` 为空时回退 WP 默认分类 slug `uncategorized`；`author_nicename` 为空时回退
+/// `author`，避免展开出空段把路径打断（两者只在作者 / 分类数据缺失时出现）。
 pub fn build_post_permalink(
     structure: &str,
     home: &str,
     post_id: i64,
     slug: &str,
     date: &str,
+    category: &str,
+    author_nicename: &str,
 ) -> String {
     let home = home.trim_end_matches('/');
     let structure = structure.trim();
@@ -339,13 +345,23 @@ pub fn build_post_permalink(
     } else {
         slug.to_string()
     };
+    let category = match category.trim() {
+        "" => "uncategorized",
+        value => value,
+    };
+    let author_nicename = match author_nicename.trim() {
+        "" => "author",
+        value => value,
+    };
     let path = structure
         .replace("%postname%", &postname)
         .replace("%pagename%", &postname)
         .replace("%post_id%", &post_id.to_string())
         .replace("%year%", &year)
         .replace("%monthnum%", &month)
-        .replace("%day%", &day);
+        .replace("%day%", &day)
+        .replace("%category%", category)
+        .replace("%author%", author_nicename);
     let path = path.trim_matches('/');
     if path.is_empty() {
         format!("{home}?p={post_id}")
@@ -354,15 +370,17 @@ pub fn build_post_permalink(
     }
 }
 
-/// 按 `permalink_structure` 把请求路径段解析回文章 slug，用于服务日期型 / 自定义结构。
+/// 按 `permalink_structure` 把请求路径段解析回文章 slug，用于服务日期型 / 分类型 /
+/// 作者型自定义结构。
 ///
 /// 支持结构与生成侧一致的标签：`%year%`（4 位数字）、`%monthnum%` / `%day%`（1–2 位数字）、
-/// `%postname%` / `%pagename%`（必须是最后一段）。出现未支持标签（`%category%` / `%author%` /
-/// `%post_id%`）、单段里混排标签与字面量、日期段不是数字、段数与结构不一致时返回 `None`，
-/// 由调用方继续走归档匹配或 404。
+/// `%category%` / `%author%`（非空单段，只做形态校验，不校验术语 / 作者是否存在）、
+/// `%postname%` / `%pagename%`（必须是最后一段）。出现未支持标签（如 `%post_id%`）、
+/// 单段里混排标签与字面量、日期段不是数字、段数与结构不一致时返回 `None`，由调用方继续
+/// 走归档匹配或 404。
 ///
-/// 与 WP 的差异：WP 会校验日期段是否与文章日期一致并对错误链接做 301 规范化；这里只按 slug
-/// 定位文章，日期段仅作形态校验（避免历史链接失效）。
+/// 与 WP 的差异：WP 会校验日期段是否与文章日期一致、分类 / 作者段是否与文章归属一致，
+/// 并对错误链接做 301 规范化；这里只按 slug 定位文章，形态段仅作形态校验（避免历史链接失效）。
 pub fn permalink_slug_from_segments(structure: &str, segments: &[&str]) -> Option<String> {
     let structure = structure.trim();
     if structure.is_empty() || !structure.contains('%') {
@@ -391,6 +409,11 @@ pub fn permalink_slug_from_segments(structure: &str, segments: &[&str]) -> Optio
                     || segment.len() > 2
                     || !segment.chars().all(|c| c.is_ascii_digit())
                 {
+                    return None;
+                }
+            }
+            "%category%" | "%author%" => {
+                if segment.is_empty() {
                     return None;
                 }
             }
@@ -878,6 +901,8 @@ mod slug_tests {
             7,
             "hello-world",
             "2026-01-05 10:00:00",
+            "news",
+            "duke",
         );
         assert_eq!(url, "http://localhost/hello-world");
     }
@@ -890,7 +915,9 @@ mod slug_tests {
                 "http://localhost",
                 7,
                 "hello-world",
-                "2026-01-05 10:00:00"
+                "2026-01-05 10:00:00",
+                "news",
+                "duke"
             ),
             "http://localhost?p=7"
         );
@@ -900,7 +927,9 @@ mod slug_tests {
                 "http://localhost",
                 7,
                 "hello-world",
-                "2026-01-05 10:00:00"
+                "2026-01-05 10:00:00",
+                "news",
+                "duke"
             ),
             "http://localhost?p=7"
         );
@@ -914,6 +943,8 @@ mod slug_tests {
             7,
             "hello-world",
             "2026-01-05 10:00:00",
+            "news",
+            "duke",
         );
         assert_eq!(url, "http://localhost/2026/1/5/hello-world");
     }
@@ -926,6 +957,8 @@ mod slug_tests {
             9,
             "",
             "2026-01-05 10:00:00",
+            "news",
+            "duke",
         );
         assert_eq!(url, "http://localhost/9");
     }
@@ -938,8 +971,81 @@ mod slug_tests {
             3,
             "foo-bar",
             "2026-12-20 09:30:00",
+            "news",
+            "duke",
         );
         assert_eq!(url, "http://localhost/2026/foo-bar");
+    }
+
+    #[test]
+    fn permalink_category_and_author_tags_expand() {
+        // 单标签结构：/news/hello-world、/duke/hello-world。
+        assert_eq!(
+            build_post_permalink(
+                "/%category%/%postname%/",
+                "http://localhost",
+                7,
+                "hello-world",
+                "2026-01-05 10:00:00",
+                "news",
+                "duke",
+            ),
+            "http://localhost/news/hello-world"
+        );
+        assert_eq!(
+            build_post_permalink(
+                "/%author%/%postname%/",
+                "http://localhost",
+                7,
+                "hello-world",
+                "2026-01-05 10:00:00",
+                "news",
+                "duke",
+            ),
+            "http://localhost/duke/hello-world"
+        );
+        // 日期 + 分类 + slug，以及四段全标签混排。
+        assert_eq!(
+            build_post_permalink(
+                "/%year%/%category%/%postname%/",
+                "http://localhost",
+                7,
+                "hello-world",
+                "2026-01-05 10:00:00",
+                "news",
+                "duke",
+            ),
+            "http://localhost/2026/news/hello-world"
+        );
+        assert_eq!(
+            build_post_permalink(
+                "/%year%/%monthnum%/%author%/%postname%/",
+                "http://localhost",
+                7,
+                "hello-world",
+                "2026-01-05 10:00:00",
+                "news",
+                "duke",
+            ),
+            "http://localhost/2026/1/duke/hello-world"
+        );
+    }
+
+    #[test]
+    fn permalink_category_and_author_fall_back_when_missing() {
+        // 分类为空回退 WP 默认分类 slug，作者为空回退占位，避免展开出空段。
+        assert_eq!(
+            build_post_permalink(
+                "/%category%/%author%/%postname%/",
+                "http://localhost",
+                7,
+                "hello-world",
+                "2026-01-05 10:00:00",
+                "",
+                "   ",
+            ),
+            "http://localhost/uncategorized/author/hello-world"
+        );
     }
 
     #[test]
@@ -972,6 +1078,41 @@ mod slug_tests {
     }
 
     #[test]
+    fn permalink_slug_parses_category_and_author_segments() {
+        // 分类 / 作者段只做非空校验，与生成侧对称。
+        assert_eq!(
+            permalink_slug_from_segments("/%category%/%postname%/", &["news", "hello-rust"]),
+            Some("hello-rust".to_string())
+        );
+        assert_eq!(
+            permalink_slug_from_segments("/%author%/%postname%/", &["duke", "hello-rust"]),
+            Some("hello-rust".to_string())
+        );
+        assert_eq!(
+            permalink_slug_from_segments(
+                "/%year%/%category%/%postname%/",
+                &["2027", "news", "hello-rust"]
+            ),
+            Some("hello-rust".to_string())
+        );
+        assert_eq!(
+            permalink_slug_from_segments(
+                "/%year%/%monthnum%/%author%/%postname%/",
+                &["2027", "1", "duke", "hello-rust"]
+            ),
+            Some("hello-rust".to_string())
+        );
+        // 五段结构（年 / 月 / 日 / 分类 / slug）同样可解析。
+        assert_eq!(
+            permalink_slug_from_segments(
+                "/%year%/%monthnum%/%day%/%category%/%postname%/",
+                &["2027", "1", "2", "news", "hello-rust"]
+            ),
+            Some("hello-rust".to_string())
+        );
+    }
+
+    #[test]
     fn permalink_slug_rejects_mismatched_paths() {
         let structure = "/%year%/%monthnum%/%day%/%postname%/";
         // 日期段不是数字。
@@ -989,10 +1130,19 @@ mod slug_tests {
             permalink_slug_from_segments("/blog/%postname%/", &["news", "hello"]),
             None
         );
-        // 未支持标签（%post_id% / %category%）与 tag 混排一律不解。
+        // 未支持标签（%post_id%）与 tag 混排一律不解。
         assert_eq!(permalink_slug_from_segments("/%post_id%/", &["12"]), None);
+        // 分类 / 作者段不接受空段；postname 仍必须在末段。
         assert_eq!(
-            permalink_slug_from_segments("/%category%/%postname%/", &["news", "hello"]),
+            permalink_slug_from_segments("/%category%/%postname%/", &["", "hello"]),
+            None
+        );
+        assert_eq!(
+            permalink_slug_from_segments("/%author%/%postname%/", &["duke", ""]),
+            None
+        );
+        assert_eq!(
+            permalink_slug_from_segments("/%category%/%postname%/", &["news"]),
             None
         );
         // Post name 结构与 Plain 结构不走这条解析（分别由 /{slug} 与 ?p=ID 负责）。

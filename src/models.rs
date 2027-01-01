@@ -72,6 +72,8 @@ pub struct SiteOptions {
 pub struct Author {
     pub id: i64,
     pub display_name: String,
+    /// `wp_users.user_nicename`，固定链接 `%author%` 段取此值（对齐 WP `get_author_posts_url()`）。
+    pub nicename: String,
 }
 
 /// 作者显示名回退链（读取侧等价 WP `the_author()` 口径）：

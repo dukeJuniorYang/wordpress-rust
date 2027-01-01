@@ -12,6 +12,8 @@
 
 ### 变更
 
+- 固定链接标签补齐 `%category%` / `%author%`（口径 #34 后续切片）：`build_post_permalink` 增 `category` / `author_nicename` 两参并展开两标签（空值分别回退 WP 默认分类 slug `uncategorized` 与占位 `author`），`Author` 结构与 repo 双侧 `author` / `author_by_nicename` / `authors_by_ids` 补 `user_nicename` 列，主分类取 `terms` 中首个 `category` 项（近似 `get_the_category()[0]`）；`permalink_slug_from_segments` 支持两标签的形态校验（不校验术语 / 作者归属），两段路径 `/{base}/{slug}` 改为「先按结构解析、命中文章即渲染，否则回落分类 / 标签归档」，新增五段路由 `/{a}/{b}/{c}/{d}/{e}` 服务 `/%year%/%monthnum%/%day%/%category%/%postname%/` 一类结构。补单测（两标签展开、空值回退、两标签解析、五段解析、`post_url` 端到端）与 `Invoke-DateDisplayAcceptance.ps1` 13 项真实库断言（分类型 / 作者型 / 五段链接生成与访问、归档回落、五段 404）。`%tag%` 与 `%post_id%` 的访问解析仍未支持，各形态段不做 301 规范化。
+
 - 评论审核判定按 WP `check_comment()` 源码收口（口径 #33 后续切片）：`decide_comment_verdict` 新增 `has_author_and_email` 入参，「曾批准作者豁免」开关（`comment_previously_approved`）正式接入判定——WP 默认开启时无已批准历史的新访客入待审、有关键词命中或手动审核开启时豁免不生效、author 或 email 缺一即待审；修复此前该开关完全不参与判定导致「新访客一律直过」的偏差。补 3 组单测（新访客待审、缺邮箱待审、关键词覆盖豁免），`Invoke-CommentExemptionAcceptance.ps1` 扩至 15 项断言；直过通路脚本显式关闭该开关并在 finally 恢复。
 
 - 评论豁免历史查询对齐 WP `check_comment()`（#7）：邮箱命中注册用户后按 `user_id` 查已批准评论，未命中按 `author+email` 组合，邮箱为空回退作者名单列；双侧 repo 补 `user_id_by_email` / `has_approved_comment_history`，`CommentWriteRequest` 预留 `user_id` 落库字段（登录态落库随 F8）；新增 `Invoke-CommentExemptionAcceptance.ps1` 真实库回归与三分支 sqlite 单测。
