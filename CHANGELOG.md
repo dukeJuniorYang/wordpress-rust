@@ -6,11 +6,20 @@
 
 ### 新增
 
+- 日期归档页（`docs/17` G-04，决策 Q15 方案③「结构优先、仅形态不匹配时日期兜底」）：`util::DateArchive`（年月日三段解析、本地化标题「2027 年 / 2027 年 1 月 / 2027 年 1 月 2 日」、`base_path` 与左闭右闭时间区间，月上界按 `days_in_month` 避免非法日期字面量，含闰年判定）+ `date_archive_from_segments`（4 位年、月 1–12、日 ≤ 当月天数）；repo 双侧新增 `list_posts_by_date_range` / `count_posts_by_date_range`；`main::build_date_archive` 复用 `render_term_list` 的 `term{name,description}` 形状，空归档不渲染（404）。两段 / 三段路径仅在固定链接结构形态不匹配时兜底，一段路径不兜底（`/%postname%/` 下 `/2027/` 与 WP 一致按 slug 处理并 404）。
+- 搜索引擎可见性开关生效（G-02）：新增 `GET /robots.txt`（允许收录时仅挡 `/admin`，`blog_public=0` 时整站 `Disallow: /`）与最外层中间件 `seo_layer`（关闭收录时对 `text/html` 注入 `<meta name="robots" content="noindex, nofollow">`，JSON 与 404 不注入）。
+- 全站安全响应头（G-07）：`X-Content-Type-Options: nosniff`、`X-Frame-Options: SAMEORIGIN`、`Referrer-Policy: strict-origin-when-cross-origin`，HTML 与 JSON 一致。
+- 私密文章可见性（G-03，决策 Q17 方案①）：能力模型新增 `Capability::ReadPrivatePosts`（位 `1 << 7`，仅 administrator 与 editor 持有）；`auth::session_user(headers)` 供前台 handler 取当前访问者；`build_detail_visible` 先 publish 再 private 判定，作者本人或持该能力者渲染，其余 404 不泄露存在性；前台详情、详情接口、术语归档、固定链接四个入口统一接入。
+- 三条真实库验收脚本：`Invoke-DateArchiveAcceptance.ps1`（39 项）、`Invoke-SearchEngineVisibilityAcceptance.ps1`（18 项）、`Invoke-PostVisibilityAcceptance.ps1`（19 项），均自清理且可复跑。
 - 仓库元文件与治理基线：`LICENSE`（源码可见、保留所有权利的专有许可）、`CONTRIBUTING.md` 贡献指南（含贡献者授权条款）、`.github/CODEOWNERS` 代码所有权、`.github/dependabot.yml`（cargo 与 github-actions 每周依赖更新）。
 - `deny.toml` 许可证白名单与来源校验：仅放行 OSI/FSF 宽松许可，封禁 GPL/LGPL/AGPL/MPL 强 copyleft 与未知 git 源；`NOTICE.md` 第三方直接依赖署名与许可证归属清单。
 - `.gitattributes` 换行符与二进制口径（源码 LF、`*.ps1` CRLF、图像二进制标记）。
 
 ### 变更
+
+- 固定链接补齐 `%tag%` 生成与 `%post_id%` 解析（G-06）：`build_post_permalink` 增第 8 参 `tag`（空值回退 `tag`）并展开 `%tag%`；`post_url` 重构为 `post_url(options, post, terms, author_nicename)`，内部经 `primary_category_slug` / `primary_tag_slug` 取值；新增 `permalink_post_id_from_segments`（要求结构含 `%post_id%`、位于末段、不与 `%postname%` / `%pagename%` 混排、纯数字且 >0）；`%category%` / `%author%` / `%tag%` 共用非空段校验。
+- 搜索总数改为全量口径（G-05）：`build_list` 搜索分支由 `total = posts.len()`（本页条数）改为 `count_search_posts`，`total` / `total_pages` 与翻页链接恢复正确。
+- 前台归档与固定链接补带尾斜杠的别名路由（`/category/{slug}/`、`/tag/{slug}/`、`/{base}/{slug}/`、三段至五段路径、`/author/{nicename}/`、`/{slug}/`），与 WordPress 生成链接的实际形态一致。
 
 - 固定链接标签补齐 `%category%` / `%author%`（口径 #34 后续切片）：`build_post_permalink` 增 `category` / `author_nicename` 两参并展开两标签（空值分别回退 WP 默认分类 slug `uncategorized` 与占位 `author`），`Author` 结构与 repo 双侧 `author` / `author_by_nicename` / `authors_by_ids` 补 `user_nicename` 列，主分类取 `terms` 中首个 `category` 项（近似 `get_the_category()[0]`）；`permalink_slug_from_segments` 支持两标签的形态校验（不校验术语 / 作者归属），两段路径 `/{base}/{slug}` 改为「先按结构解析、命中文章即渲染，否则回落分类 / 标签归档」，新增五段路由 `/{a}/{b}/{c}/{d}/{e}` 服务 `/%year%/%monthnum%/%day%/%category%/%postname%/` 一类结构。补单测（两标签展开、空值回退、两标签解析、五段解析、`post_url` 端到端）与 `Invoke-DateDisplayAcceptance.ps1` 13 项真实库断言（分类型 / 作者型 / 五段链接生成与访问、归档回落、五段 404）。`%tag%` 与 `%post_id%` 的访问解析仍未支持，各形态段不做 301 规范化。
 
@@ -21,6 +30,11 @@
 - 评论 IP 采集支持可信代理 XFF 解析（#8）：`util::resolve_client_ip` 按 `TRUSTED_PROXIES` 清单从代理链右向左提取首个非可信地址；清单为空或直连不可信时忽略 XFF 防伪造；补 6 项纯函数单测与作者信息回归的伪造 XFF 忽略断言。
 - `Cargo.toml` 标记 `publish = false`（专有仓不发布到 crates.io），并补 `description`、`license`、`repository`、`authors` 元数据。
 - `.gitignore` 补全环境变量、密钥、崩溃转储、IDE 目录与系统垃圾排项。
+
+### 修复
+
+- 未匹配路由的请求被后台兜底吞掉并重定向登录页：`admin_home` 的 `.layer(require_admin)` 把默认 fallback 一并包裹，merge 后全站未匹配请求（如 `/2027/01/`、`/foo/bar/`、`/archive/x/`）在未登录时返回 `303 /admin/login` 而非 404。改为在 `merge(admin_protected)` 之后显式 `.fallback(fallback_not_found)`，返回前台「未找到页面」404。
+- 验收脚本读取响应头在 PowerShell 7 下的兼容问题：成功响应的 `Headers` 是字典（只有 `Keys`），异常路径的 `HttpResponseMessage.Headers` 才有 `GetValues`，现按两种对象分别取值。
 
 ### 依赖升级
 

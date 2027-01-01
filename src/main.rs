@@ -7,8 +7,9 @@ use wordpress_rust::{
 use auth::AdminAuth;
 use axum::{
     Router,
+    body::Body,
     extract::{ConnectInfo, DefaultBodyLimit, Form, Path, Query, Request, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{Next, from_fn, from_fn_with_state},
     response::{Html, IntoResponse, Json, Redirect, Response},
     routing::{get, post},
@@ -219,17 +220,26 @@ async fn main() -> anyhow::Result<()> {
         .route("/posts/{slug}", get(article_detail_page))
         .route("/posts/{slug}/comments", post(comment_submit))
         .route("/category/{slug}", get(category_page))
+        .route("/category/{slug}/", get(category_page))
         .route("/tag/{slug}", get(tag_page))
+        .route("/tag/{slug}/", get(tag_page))
         .route("/{base}/{slug}", get(term_archive_by_base))
+        .route("/{base}/{slug}/", get(term_archive_by_base))
         .route("/{a}/{b}/{c}", get(permalink_post_page_3))
+        .route("/{a}/{b}/{c}/", get(permalink_post_page_3))
         .route("/{a}/{b}/{c}/{d}", get(permalink_post_page_4))
+        .route("/{a}/{b}/{c}/{d}/", get(permalink_post_page_4))
         .route("/{a}/{b}/{c}/{d}/{e}", get(permalink_post_page_5))
+        .route("/{a}/{b}/{c}/{d}/{e}/", get(permalink_post_page_5))
         .route("/api/category/{slug}", get(api_category))
         .route("/api/tag/{slug}", get(api_tag))
         .route("/api/{base}/{slug}", get(api_term_by_base))
         .route("/author/{nicename}", get(author_page))
+        .route("/author/{nicename}/", get(author_page))
         .route("/api/author/{nicename}", get(api_author))
         .route("/{slug}", get(page_page))
+        // 归档与固定链接在 WP 里都以 `/` 结尾，这里给同一处理器补带尾斜杠的别名路由。
+        .route("/{slug}/", get(page_page))
         .route("/api/page/{slug}", get(api_page))
         .route("/api/distribution", get(api_distribution))
         .route("/register", get(public_register_page))
@@ -239,15 +249,21 @@ async fn main() -> anyhow::Result<()> {
         .route("/reset-password", get(public_reset_page))
         .route("/api/reset-password", post(api_reset_submit))
         .route("/wp-content/uploads/{*path}", get(media::serve_upload))
+        .route("/robots.txt", get(robots_txt))
         .merge(auth::admin_public_routes())
         .merge(admin_protected)
+        // 显式 404 兜底：否则没匹配到任何路由的请求会落进后台路由组带出来的兜底，
+        // 未登录时被重定向到登录页（历史缺陷，见 docs/17）。
+        .fallback(fallback_not_found)
         // 到点发布 tick（WP 请求触发口径）：先于 trace 之外，节流通过时才查库转换。
         .layer(from_fn_with_state(
             state.clone(),
             publish_tick::publish_future_tick,
         ))
-        .with_state(state)
-        .layer(from_fn(request_trace::request_context));
+        .with_state(state.clone())
+        .layer(from_fn(request_trace::request_context))
+        // 最外层：安全响应头 + `blog_public` 关闭时的 robots meta 注入。
+        .layer(from_fn_with_state(state, seo_layer));
 
     let listener = tokio::net::TcpListener::bind(&config.bind_addr).await?;
     info!(
@@ -264,6 +280,83 @@ async fn main() -> anyhow::Result<()> {
 
 async fn health() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok" }))
+}
+
+/// 全站 404 兜底：任何没匹配到路由的路径都返回前台 404 页，
+/// 不再落进后台路由组带来的登录跳转。
+async fn fallback_not_found() -> Response {
+    not_found_html("未找到页面")
+}
+
+/// `/robots.txt`：对齐 WP `do_robots()` 的两种形态——站点允许收录时只挡后台，
+/// 关闭收录（`blog_public=0`）时整站 `Disallow: /`。
+async fn robots_txt(State(state): State<AppState>) -> Response {
+    let public = match state.repo.site_options().await {
+        Ok(options) => options.blog_public,
+        Err(err) => return repo_error_response(err),
+    };
+    let body = if public {
+        "User-agent: *\nDisallow: /admin\n"
+    } else {
+        "User-agent: *\nDisallow: /\n"
+    };
+    (
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
+/// 站点层响应头：基础安全头 + `blog_public` 关闭时给 HTML 页面注入 `noindex`。
+///
+/// 对齐 WP 的两条行为：① `blog_public=0` 时 `wp_robots()` 输出
+/// `<meta name="robots" content="noindex, nofollow">`；② 现代站点常规的防嗅探 / 防嵌入头。
+/// 注入点是 `<head>` 里紧跟字符集声明之后，语义上等价于 WP 在 `wp_head` 输出的位置。
+async fn seo_layer(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let public = match state.repo.site_options().await {
+        Ok(options) => options.blog_public,
+        Err(_) => true,
+    };
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    if public {
+        return response;
+    }
+    let is_html = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.starts_with("text/html"))
+        .unwrap_or(false);
+    if !is_html {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    // 4 MiB 足以覆盖任何页面；超限时放弃注入而不是截断响应。
+    let Ok(bytes) = axum::body::to_bytes(body, 4 * 1024 * 1024).await else {
+        return Response::from_parts(parts, Body::empty());
+    };
+    let html = String::from_utf8_lossy(&bytes);
+    let patched = html.replacen(
+        r#"<meta charset="utf-8">"#,
+        r#"<meta charset="utf-8"><meta name="robots" content="noindex, nofollow">"#,
+        1,
+    );
+    // 长度变了，交给下游按实际字节重算，避免沿用旧的 Content-Length。
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, Body::from(patched))
 }
 
 /// 把一组后台路由挂到指定细分能力的保护中间件下；状态随 `AppState` 克隆传递。
@@ -1796,8 +1889,27 @@ async fn article_list_page(
     }
 }
 
-async fn api_post_detail(State(state): State<AppState>, Path(slug): Path<String>) -> Response {
-    match build_detail(&state, &slug, 1).await {
+/// 文章详情入口：先按 `publish` 解析，未命中再看私密文章（作者本人 / 编辑及以上可见）。
+async fn build_detail_visible(
+    state: &AppState,
+    slug: &str,
+    comment_page: i64,
+    viewer: Option<&models::AdminUser>,
+) -> RepoResult<(SiteOptions, Option<PostDetail>)> {
+    let (options, detail) = build_detail(state, slug, comment_page).await?;
+    if detail.is_some() {
+        return Ok((options, detail));
+    }
+    build_private_detail(state, slug, comment_page, viewer).await
+}
+
+async fn api_post_detail(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let viewer = state.auth.session_user(&headers);
+    match build_detail_visible(&state, &slug, 1, viewer.as_ref()).await {
         Ok((_, Some(detail))) => Json(detail).into_response(),
         Ok((_, None)) => not_found_json("未找到文章"),
         Err(err) => repo_error_response(err),
@@ -1808,9 +1920,11 @@ async fn article_detail_page(
     State(state): State<AppState>,
     Path(slug): Path<String>,
     Query(notice): Query<CommentNoticeQuery>,
+    headers: HeaderMap,
 ) -> Response {
     let comment_page = notice.comment_page.unwrap_or(1);
-    match build_detail(&state, &slug, comment_page).await {
+    let viewer = state.auth.session_user(&headers);
+    match build_detail_visible(&state, &slug, comment_page, viewer.as_ref()).await {
         Ok((options, Some(detail))) => {
             let offset_minutes = site_offset_minutes(&state).await;
             Html(render_detail(
@@ -2164,6 +2278,96 @@ async fn build_term_list(
     })))
 }
 
+/// 日期归档列表（`/2027/`、`/2027/01/`、`/2027/01/02/`）。
+///
+/// 区间按 `post_date`（站点本地时间）闭区间取已发布文章；区间内没有文章时返回 `None`，
+/// 由调用方给 404——与 WP 的日期归档行为一致（空日期归档不渲染空页）。
+async fn build_date_archive(
+    state: &AppState,
+    archive: &util::DateArchive,
+    query: ListQuery,
+) -> RepoResult<Option<serde_json::Value>> {
+    let options = state.repo.site_options().await?;
+    let per_page = options.posts_per_page.max(1);
+    let page = query.page.unwrap_or(1).max(1);
+    let offset = (page - 1) * per_page;
+    let (from, to) = archive.bounds();
+    let total = state.repo.count_posts_by_date_range(&from, &to).await?;
+    if total <= 0 {
+        return Ok(None);
+    }
+    let posts = state
+        .repo
+        .list_posts_by_date_range(&from, &to, per_page, offset)
+        .await?;
+    let total_pages = (total + per_page - 1) / per_page.max(1);
+    let mut items = Vec::with_capacity(posts.len());
+
+    let post_ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
+    let author_ids: Vec<i64> = posts.iter().map(|p| p.author_id).collect();
+    let authors = state.repo.authors_by_ids(&author_ids).await?;
+    let terms_map = state.repo.terms_for_posts(&post_ids).await?;
+    let thumbs = state.repo.thumbnails_for_posts(&post_ids).await?;
+
+    for post in posts {
+        let author = authors.get(&post.author_id).cloned().unwrap_or(Author {
+            id: post.author_id,
+            display_name: "未命名作者".to_string(),
+            nicename: String::new(),
+        });
+        let terms = terms_map.get(&post.id).cloned().unwrap_or_default();
+        let thumbnail = thumbs.get(&post.id).cloned().unwrap_or(None);
+        items.push(serde_json::to_value(to_list_item(
+            &options,
+            &post,
+            author.display_name,
+            &author.nicename,
+            terms,
+            thumbnail,
+        ))?);
+    }
+
+    Ok(Some(serde_json::json!({
+        // 复用术语归档的渲染口径：`term` 承载标题与副标题。
+        "term": { "name": archive.title(), "description": "按日期归档的已发布文章。" },
+        "archive": { "year": archive.year, "month": archive.month, "day": archive.day },
+        "count": items.len(),
+        "total": total,
+        "page": page,
+        "per_page": per_page,
+        "total_pages": total_pages,
+        "base_path": archive.base_path(),
+        "date_format": options.date_format,
+        "time_format": options.time_format,
+        "posts": items
+    })))
+}
+
+/// 路由侧的日期归档兜底：只在固定链接结构「形态不匹配」时调用。
+///
+/// 结构为空（Plain）时不启用——Plain 模式下 `/2027/01/` 不是 WP 的归档入口。
+/// 段数口径：`/%postname%/` 这类一段结构下，`/2027/` 会被当成 slug（404，与 WP 一致），
+/// 因此这里只接 2 段（年+月）与 3 段（年+月+日）；1 段不启用日期归档。
+async fn date_archive_fallback(
+    state: &AppState,
+    options: &SiteOptions,
+    segments: &[&str],
+    query: ListQuery,
+) -> Option<Response> {
+    if options.permalink_structure.trim().is_empty() || !(2..=3).contains(&segments.len()) {
+        return None;
+    }
+    let archive = util::date_archive_from_segments(segments)?;
+    match build_date_archive(state, &archive, query).await {
+        Ok(Some(payload)) => {
+            let offset_minutes = site_offset_minutes(state).await;
+            Some(Html(render_term_list(&payload, offset_minutes)).into_response())
+        }
+        Ok(None) => None,
+        Err(err) => Some(repo_error_response(err)),
+    }
+}
+
 async fn build_list(state: &AppState, query: ListQuery) -> RepoResult<serde_json::Value> {
     let options = state.repo.site_options().await?;
     let per_page = options.posts_per_page.max(1);
@@ -2175,8 +2379,9 @@ async fn build_list(state: &AppState, query: ListQuery) -> RepoResult<serde_json
         let posts = state.repo.list_posts(per_page, offset).await?;
         (total, posts)
     } else {
+        let total = state.repo.count_search_posts(&keyword).await?;
         let posts = state.repo.search_posts(&keyword, per_page, offset).await?;
-        (posts.len() as i64, posts)
+        (total, posts)
     };
     let total_pages = (total + per_page - 1) / per_page.max(1);
     let mut items = Vec::with_capacity(posts.len());
@@ -2227,6 +2432,60 @@ async fn build_detail(
     let Some(post) = state.repo.get_post_by_slug(slug).await? else {
         return Ok((options, None));
     };
+    let detail = build_detail_row(state, &options, post, comment_page).await?;
+    Ok((options, Some(detail)))
+}
+
+/// 按 ID 取文章详情，供含 `%post_id%` 的固定链接结构；只有已发布的文章可见。
+async fn build_detail_by_id(
+    state: &AppState,
+    post_id: i64,
+    comment_page: i64,
+) -> RepoResult<(SiteOptions, Option<PostDetail>)> {
+    let options = state.repo.site_options().await?;
+    let Some(post) = state.repo.get_post_by_id(post_id).await? else {
+        return Ok((options, None));
+    };
+    if post.post_type != "post" || post.status != "publish" {
+        return Ok((options, None));
+    }
+    let detail = build_detail_row(state, &options, post, comment_page).await?;
+    Ok((options, Some(detail)))
+}
+
+/// 私密文章详情：口径对齐 WP `read_private_posts`——作者本人可读自己的私密文章，
+/// 编辑及以上（`ReadPrivatePosts`）可读全部；其余访问者一律当作文章不存在（404 不泄露存在性）。
+async fn build_private_detail(
+    state: &AppState,
+    slug: &str,
+    comment_page: i64,
+    viewer: Option<&models::AdminUser>,
+) -> RepoResult<(SiteOptions, Option<PostDetail>)> {
+    let options = state.repo.site_options().await?;
+    let Some(viewer) = viewer else {
+        return Ok((options, None));
+    };
+    let Some(post) = state.repo.get_private_post_by_slug(slug).await? else {
+        return Ok((options, None));
+    };
+    let visible = viewer.id == post.author_id
+        || viewer
+            .capabilities
+            .has(models::Capability::ReadPrivatePosts);
+    if !visible {
+        return Ok((options, None));
+    }
+    let detail = build_detail_row(state, &options, post, comment_page).await?;
+    Ok((options, Some(detail)))
+}
+
+/// 把一篇文章装配成详情载荷（正文、作者、术语、分页评论、特色封面）。
+async fn build_detail_row(
+    state: &AppState,
+    options: &SiteOptions,
+    post: PostRow,
+    comment_page: i64,
+) -> RepoResult<PostDetail> {
     let author = state.repo.author(post.author_id).await?;
     let terms = state.repo.terms_for_post(post.id).await?;
     let comment_total = state.repo.count_public_comments(post.id).await?;
@@ -2239,8 +2498,8 @@ async fn build_detail(
         .comments_for_post(post.id, &options.comment_order, per_page, offset)
         .await?;
     let thumbnail = state.repo.thumbnail_for_post(post.id).await?;
-    let detail = to_detail(
-        &options,
+    Ok(to_detail(
+        options,
         &post,
         author.display_name,
         &author.nicename,
@@ -2249,8 +2508,7 @@ async fn build_detail(
         comment_page,
         comment_total_pages,
         thumbnail,
-    );
-    Ok((options, Some(detail)))
+    ))
 }
 
 fn to_list_item(
@@ -2263,12 +2521,7 @@ fn to_list_item(
 ) -> PostListItem {
     // 对齐 WP REST：`date` / `modified` 给站点本地时间，`*_gmt` 给库内 UTC 原值。
     let offset_minutes = site_time::offset_minutes(options.gmt_offset);
-    let url = post_url(
-        options,
-        post,
-        primary_category_slug(&terms),
-        author_nicename,
-    );
+    let url = post_url(options, post, &terms, author_nicename);
     PostListItem {
         id: post.id,
         title: post.title.clone(),
@@ -2298,12 +2551,7 @@ fn to_detail(
     comment_total_pages: i64,
     thumbnail: Option<models::AttachmentSummary>,
 ) -> PostDetail {
-    let url = post_url(
-        options,
-        post,
-        primary_category_slug(&terms),
-        author_nicename,
-    );
+    let url = post_url(options, post, &terms, author_nicename);
     PostDetail {
         id: post.id,
         title: post.title.clone(),
@@ -2472,16 +2720,18 @@ async fn term_archive_by_base(
     State(state): State<AppState>,
     Path((base, slug)): Path<(String, String)>,
     Query(page): Query<ListQuery>,
+    headers: HeaderMap,
 ) -> Response {
     let options = match state.repo.site_options().await {
         Ok(options) => options,
         Err(err) => return repo_error_response(err),
     };
-    if let Some(article_slug) = util::permalink_slug_from_segments(
+    let viewer = state.auth.session_user(&headers);
+    if let Some(post_id) = util::permalink_post_id_from_segments(
         &options.permalink_structure,
         &[base.as_str(), slug.as_str()],
     ) {
-        match build_detail(&state, &article_slug, 1).await {
+        match build_detail_by_id(&state, post_id, 1).await {
             Ok((detail_options, Some(detail))) => {
                 let offset_minutes = site_offset_minutes(&state).await;
                 return Html(render_detail(
@@ -2496,6 +2746,35 @@ async fn term_archive_by_base(
             Ok((_, None)) => {}
             Err(err) => return repo_error_response(err),
         }
+    }
+    if let Some(article_slug) = util::permalink_slug_from_segments(
+        &options.permalink_structure,
+        &[base.as_str(), slug.as_str()],
+    ) {
+        match build_detail_visible(&state, &article_slug, 1, viewer.as_ref()).await {
+            Ok((detail_options, Some(detail))) => {
+                let offset_minutes = site_offset_minutes(&state).await;
+                return Html(render_detail(
+                    &detail_options,
+                    &detail,
+                    false,
+                    None,
+                    offset_minutes,
+                ))
+                .into_response();
+            }
+            Ok((_, None)) => {}
+            Err(err) => return repo_error_response(err),
+        }
+    } else if let Some(response) = date_archive_fallback(
+        &state,
+        &options,
+        &[base.as_str(), slug.as_str()],
+        page.clone(),
+    )
+    .await
+    {
+        return response;
     }
     let taxonomy = if base == options.category_base {
         "category"
@@ -2519,8 +2798,9 @@ async fn permalink_post_page_3(
     State(state): State<AppState>,
     Path((a, b, c)): Path<(String, String, String)>,
     Query(notice): Query<CommentNoticeQuery>,
+    headers: HeaderMap,
 ) -> Response {
-    permalink_post_page_inner(state, &[a, b, c], notice).await
+    permalink_post_page_inner(state, &[a, b, c], notice, headers).await
 }
 
 /// 四段固定链接（如 `/%year%/%monthnum%/%day%/%postname%/`）。
@@ -2528,8 +2808,9 @@ async fn permalink_post_page_4(
     State(state): State<AppState>,
     Path((a, b, c, d)): Path<(String, String, String, String)>,
     Query(notice): Query<CommentNoticeQuery>,
+    headers: HeaderMap,
 ) -> Response {
-    permalink_post_page_inner(state, &[a, b, c, d], notice).await
+    permalink_post_page_inner(state, &[a, b, c, d], notice, headers).await
 }
 
 /// 五段固定链接（如 `/%year%/%monthnum%/%day%/%category%/%postname%/`）。
@@ -2537,28 +2818,50 @@ async fn permalink_post_page_5(
     State(state): State<AppState>,
     Path((a, b, c, d, e)): Path<(String, String, String, String, String)>,
     Query(notice): Query<CommentNoticeQuery>,
+    headers: HeaderMap,
 ) -> Response {
-    permalink_post_page_inner(state, &[a, b, c, d, e], notice).await
+    permalink_post_page_inner(state, &[a, b, c, d, e], notice, headers).await
 }
 
 async fn permalink_post_page_inner(
     state: AppState,
     segments: &[String],
     notice: CommentNoticeQuery,
+    headers: HeaderMap,
 ) -> Response {
     let options = match state.repo.site_options().await {
         Ok(options) => options,
         Err(err) => return repo_error_response(err),
     };
     let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let viewer = state.auth.session_user(&headers);
+    let comment_page = notice.comment_page.unwrap_or(1);
+    if let Some(post_id) =
+        util::permalink_post_id_from_segments(&options.permalink_structure, &refs)
+    {
+        return match build_detail_by_id(&state, post_id, comment_page).await {
+            Ok((detail_options, Some(detail))) => {
+                let offset_minutes = site_offset_minutes(&state).await;
+                Html(render_detail(
+                    &detail_options,
+                    &detail,
+                    notice.is_awaiting(),
+                    notice.replyto,
+                    offset_minutes,
+                ))
+                .into_response()
+            }
+            Ok((_, None)) => not_found_html("未找到文章"),
+            Err(err) => repo_error_response(err),
+        };
+    }
     match util::permalink_slug_from_segments(&options.permalink_structure, &refs) {
         Some(slug) => {
-            let page = notice.comment_page.unwrap_or(1);
-            match build_detail(&state, &slug, page).await {
-                Ok((options, Some(detail))) => {
+            match build_detail_visible(&state, &slug, comment_page, viewer.as_ref()).await {
+                Ok((detail_options, Some(detail))) => {
                     let offset_minutes = site_offset_minutes(&state).await;
                     Html(render_detail(
-                        &options,
+                        &detail_options,
                         &detail,
                         notice.is_awaiting(),
                         notice.replyto,
@@ -2570,7 +2873,10 @@ async fn permalink_post_page_inner(
                 Err(err) => repo_error_response(err),
             }
         }
-        None => not_found_html("未找到文章"),
+        None => match date_archive_fallback(&state, &options, &refs, ListQuery::default()).await {
+            Some(response) => response,
+            None => not_found_html("未找到文章"),
+        },
     }
 }
 
@@ -2601,7 +2907,7 @@ async fn api_term_by_base(
 fn post_url(
     options: &SiteOptions,
     post: &PostRow,
-    category: &str,
+    terms: &[models::TermSummary],
     author_nicename: &str,
 ) -> String {
     // 固定链接里的 %year%/%monthnum%/%day% 取站点本地日期：文章按本地日期归档，
@@ -2613,9 +2919,20 @@ fn post_url(
         post.id,
         &post.slug,
         &local_date,
-        category,
+        primary_category_slug(terms),
         author_nicename,
+        primary_tag_slug(terms),
     )
+}
+
+/// 固定链接 `%tag%` 段的取值：按 `terms_for_post` 的排序取第一个标签项（近似 WP
+/// `get_the_tags()[0]`）；无标签时返回空串，由 `build_post_permalink` 回退 `tag`。
+fn primary_tag_slug(terms: &[models::TermSummary]) -> &str {
+    terms
+        .iter()
+        .find(|term| term.taxonomy == "post_tag")
+        .map(|term| term.slug.as_str())
+        .unwrap_or("")
 }
 
 /// 固定链接 `%category%` 段的取值：按 `terms_for_post` 的排序取第一个分类项，
@@ -4385,6 +4702,19 @@ fn repo_error_response(err: RepoError) -> Response {
 mod tests {
     use super::*;
 
+    /// 单分类术语样本，供 `post_url` 的 `%category%` 段断言使用。
+    fn category_terms() -> Vec<TermSummary> {
+        vec![TermSummary {
+            id: 2,
+            name: "新闻".to_string(),
+            slug: "news".to_string(),
+            taxonomy: "category".to_string(),
+            description: String::new(),
+            parent_id: 0,
+            count: 1,
+        }]
+    }
+
     fn record(id: i64, mime: &str, file: &str, title: &str) -> AttachmentRecord {
         AttachmentRecord {
             id,
@@ -4785,7 +5115,7 @@ mod tests {
             mime_type: String::new(),
         };
         assert_eq!(
-            post_url(&options, &post, "news", "duke"),
+            post_url(&options, &post, &category_terms(), "duke"),
             "http://localhost/2027/1/2/permalink-tz-sample",
             "日期段应使用站点本地日期（月/日不补零）"
         );
@@ -4795,7 +5125,7 @@ mod tests {
             ..options.clone()
         };
         assert_eq!(
-            post_url(&utc_options, &post, "news", "duke"),
+            post_url(&utc_options, &post, &category_terms(), "duke"),
             "http://localhost/2027/1/1/permalink-tz-sample"
         );
         // 生成后的链接能被同一套结构解析回 slug，保证日期型结构可访问。

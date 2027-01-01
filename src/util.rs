@@ -320,11 +320,12 @@ fn split_post_date(date: &str) -> (String, String, String) {
 ///
 /// 支持标签：`%postname%` / `%pagename%`（slug，空 slug 回退文章 ID）、`%post_id%`、
 /// `%year%`、`%monthnum%`、`%day%`、`%category%`（主分类 slug）、`%author%`（作者
-/// `user_nicename`）。结构为空或不含标签时按 Plain 模式生成 `?p=ID`。
-/// 对齐 WP `get_permalink()` / `get_post_format_link()` 的标签展开口径。
+/// `user_nicename`）、`%tag%`（第一个标签 slug）。结构为空或不含标签时按 Plain 模式生成
+/// `?p=ID`。对齐 WP `get_permalink()` / `get_post_format_link()` 的标签展开口径。
 ///
 /// `category` 为空时回退 WP 默认分类 slug `uncategorized`；`author_nicename` 为空时回退
-/// `author`，避免展开出空段把路径打断（两者只在作者 / 分类数据缺失时出现）。
+/// `author`；`tag` 为空时回退 `tag`——三者只在归属数据缺失时出现，避免展开出空段把路径打断。
+#[allow(clippy::too_many_arguments)]
 pub fn build_post_permalink(
     structure: &str,
     home: &str,
@@ -333,6 +334,7 @@ pub fn build_post_permalink(
     date: &str,
     category: &str,
     author_nicename: &str,
+    tag: &str,
 ) -> String {
     let home = home.trim_end_matches('/');
     let structure = structure.trim();
@@ -353,6 +355,10 @@ pub fn build_post_permalink(
         "" => "author",
         value => value,
     };
+    let tag = match tag.trim() {
+        "" => "tag",
+        value => value,
+    };
     let path = structure
         .replace("%postname%", &postname)
         .replace("%pagename%", &postname)
@@ -361,13 +367,121 @@ pub fn build_post_permalink(
         .replace("%monthnum%", &month)
         .replace("%day%", &day)
         .replace("%category%", category)
-        .replace("%author%", author_nicename);
+        .replace("%author%", author_nicename)
+        .replace("%tag%", tag);
     let path = path.trim_matches('/');
     if path.is_empty() {
         format!("{home}?p={post_id}")
     } else {
         format!("{home}/{path}")
     }
+}
+
+/// 日期归档目标：年 / 年+月 / 年+月+日，对应 WP 的 `is_year()` / `is_month()` / `is_day()`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DateArchive {
+    pub year: u32,
+    pub month: Option<u32>,
+    pub day: Option<u32>,
+}
+
+impl DateArchive {
+    /// 归档页标题，形如「2027 年」「2027 年 1 月」「2027 年 1 月 2 日」（对齐 WP 的日期归档标题）。
+    pub fn title(&self) -> String {
+        match (self.month, self.day) {
+            (Some(month), Some(day)) => format!("{} 年 {} 月 {} 日", self.year, month, day),
+            (Some(month), None) => format!("{} 年 {} 月", self.year, month),
+            _ => format!("{} 年", self.year),
+        }
+    }
+
+    /// 归档页自身的路径（不含 `home`），用于分页链接拼接。
+    pub fn base_path(&self) -> String {
+        match (self.month, self.day) {
+            (Some(month), Some(day)) => format!("/{}/{}/{}", self.year, month, day),
+            (Some(month), None) => format!("/{}/{}", self.year, month),
+            _ => format!("/{}", self.year),
+        }
+    }
+
+    /// 左闭右闭的本地时间区间（`post_date` 存的就是站点本地时间，直接按字符串比较）。
+    pub fn bounds(&self) -> (String, String) {
+        let month = self.month.unwrap_or(1);
+        let day = self.day.unwrap_or(1);
+        let last_month = self.month.unwrap_or(12);
+        let last_day = match self.day {
+            Some(day) => day,
+            None => days_in_month(self.year, last_month),
+        };
+        (
+            format!("{:04}-{:02}-{:02} 00:00:00", self.year, month, day),
+            format!(
+                "{:04}-{:02}-{:02} 23:59:59",
+                self.year, last_month, last_day
+            ),
+        )
+    }
+}
+
+/// 闰年判定（格里高利历规则），只用于按月的末日照界。
+fn is_leap_year(year: u32) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+/// 当月天数；用于月归档的上界，避免出现 `2027-02-31` 这类非法日期字面量。
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 31,
+    }
+}
+
+/// 把 1–3 段纯数字路径解析成日期归档目标；不匹配返回 `None`。
+///
+/// 形态校验口径：年份必须 4 位数字，月 / 日 1–2 位数字，月 1–12，日 1–当月天数。
+/// 只做形态与日历合法性校验，不校验该日期下是否真有文章（由调用方查库后决定 404）。
+///
+/// 与 WP 的关系：WP 的 rewrite 规则里 `permalink` 结构先于 `date` 规则注册，因此本函数只在
+/// 调用方确认「结构形态不匹配」后使用——结构匹配但文章不存在时仍应 404，不回溯到日期归档。
+pub fn date_archive_from_segments(segments: &[&str]) -> Option<DateArchive> {
+    if segments.is_empty() || segments.len() > 3 {
+        return None;
+    }
+    let digits = |value: &str, max_len: usize| -> Option<u32> {
+        if value.is_empty() || value.len() > max_len || !value.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        value.parse::<u32>().ok()
+    };
+    let year = digits(segments[0], 4)?;
+    if segments[0].len() != 4 {
+        return None;
+    }
+    let month = match segments.get(1) {
+        Some(value) => {
+            let month = digits(value, 2)?;
+            if !(1..=12).contains(&month) {
+                return None;
+            }
+            Some(month)
+        }
+        None => None,
+    };
+    let day = match segments.get(2) {
+        Some(value) => {
+            let day = digits(value, 2)?;
+            let limit = days_in_month(year, month.unwrap_or(1));
+            if day < 1 || day > limit {
+                return None;
+            }
+            Some(day)
+        }
+        None => None,
+    };
+    Some(DateArchive { year, month, day })
 }
 
 /// 按 `permalink_structure` 把请求路径段解析回文章 slug，用于服务日期型 / 分类型 /
@@ -412,7 +526,7 @@ pub fn permalink_slug_from_segments(structure: &str, segments: &[&str]) -> Optio
                     return None;
                 }
             }
-            "%category%" | "%author%" => {
+            "%category%" | "%author%" | "%tag%" => {
                 if segment.is_empty() {
                     return None;
                 }
@@ -432,6 +546,71 @@ pub fn permalink_slug_from_segments(structure: &str, segments: &[&str]) -> Optio
         }
     }
     slug
+}
+
+/// 按 `permalink_structure` 把请求路径段解析回文章 ID，用于服务含 `%post_id%` 的自定义结构
+/// （形如 `/archives/%post_id%/`）。
+///
+/// 结构与 `permalink_slug_from_segments` 共用同一套形态校验，区别只有落点：这里取
+/// `%post_id%` 段的十进制 ID。以下情况返回 `None`：结构不含 `%post_id%`、`%post_id%` 不在
+/// 最后一段、结构同时含 `%postname%` / `%pagename%`（WP 允许混排，这里明确不支持）、
+/// 段数不一致、日期段不是数字、字面量段不匹配。
+pub fn permalink_post_id_from_segments(structure: &str, segments: &[&str]) -> Option<i64> {
+    let structure = structure.trim();
+    if structure.is_empty() || !structure.contains("%post_id%") {
+        return None;
+    }
+    if structure.contains("%postname%") || structure.contains("%pagename%") {
+        return None;
+    }
+    let parts: Vec<&str> = structure
+        .split('/')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() != segments.len() {
+        return None;
+    }
+    let mut post_id: Option<i64> = None;
+    for (index, part) in parts.iter().enumerate() {
+        let segment = segments[index];
+        let is_last = index + 1 == parts.len();
+        match *part {
+            "%year%" => {
+                if segment.len() != 4 || !segment.chars().all(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+            }
+            "%monthnum%" | "%day%" => {
+                if segment.is_empty()
+                    || segment.len() > 2
+                    || !segment.chars().all(|c| c.is_ascii_digit())
+                {
+                    return None;
+                }
+            }
+            "%category%" | "%author%" | "%tag%" => {
+                if segment.is_empty() {
+                    return None;
+                }
+            }
+            "%post_id%" => {
+                if !is_last || segment.is_empty() || !segment.chars().all(|c| c.is_ascii_digit()) {
+                    return None;
+                }
+                post_id = segment.parse::<i64>().ok().filter(|id| *id > 0);
+                // 纯数字但为 0 或超出 i64 的段不视为文章 ID。
+                post_id?;
+            }
+            tag if tag.contains('%') => return None,
+            literal => {
+                if segment != literal {
+                    return None;
+                }
+            }
+        }
+    }
+    post_id
 }
 
 /// 列表分页导航；仅一页时返回空串。`base_path` 为分页链接前缀（不含查询串），`query_key` 为筛选关键词参数名。
@@ -903,6 +1082,7 @@ mod slug_tests {
             "2026-01-05 10:00:00",
             "news",
             "duke",
+            "topic",
         );
         assert_eq!(url, "http://localhost/hello-world");
     }
@@ -917,7 +1097,8 @@ mod slug_tests {
                 "hello-world",
                 "2026-01-05 10:00:00",
                 "news",
-                "duke"
+                "duke",
+                "topic",
             ),
             "http://localhost?p=7"
         );
@@ -929,7 +1110,8 @@ mod slug_tests {
                 "hello-world",
                 "2026-01-05 10:00:00",
                 "news",
-                "duke"
+                "duke",
+                "topic",
             ),
             "http://localhost?p=7"
         );
@@ -945,6 +1127,7 @@ mod slug_tests {
             "2026-01-05 10:00:00",
             "news",
             "duke",
+            "topic",
         );
         assert_eq!(url, "http://localhost/2026/1/5/hello-world");
     }
@@ -959,6 +1142,7 @@ mod slug_tests {
             "2026-01-05 10:00:00",
             "news",
             "duke",
+            "topic",
         );
         assert_eq!(url, "http://localhost/9");
     }
@@ -973,6 +1157,7 @@ mod slug_tests {
             "2026-12-20 09:30:00",
             "news",
             "duke",
+            "topic",
         );
         assert_eq!(url, "http://localhost/2026/foo-bar");
     }
@@ -989,6 +1174,7 @@ mod slug_tests {
                 "2026-01-05 10:00:00",
                 "news",
                 "duke",
+                "topic",
             ),
             "http://localhost/news/hello-world"
         );
@@ -1001,6 +1187,7 @@ mod slug_tests {
                 "2026-01-05 10:00:00",
                 "news",
                 "duke",
+                "topic",
             ),
             "http://localhost/duke/hello-world"
         );
@@ -1014,6 +1201,7 @@ mod slug_tests {
                 "2026-01-05 10:00:00",
                 "news",
                 "duke",
+                "topic",
             ),
             "http://localhost/2026/news/hello-world"
         );
@@ -1026,6 +1214,7 @@ mod slug_tests {
                 "2026-01-05 10:00:00",
                 "news",
                 "duke",
+                "topic",
             ),
             "http://localhost/2026/1/duke/hello-world"
         );
@@ -1043,6 +1232,7 @@ mod slug_tests {
                 "2026-01-05 10:00:00",
                 "",
                 "   ",
+                "topic",
             ),
             "http://localhost/uncategorized/author/hello-world"
         );
@@ -1330,5 +1520,201 @@ mod gravatar_tests {
         assert_eq!(normalize_avatar_default("robohash"), "robohash");
         assert_eq!(normalize_avatar_default(""), "mp");
         assert_eq!(normalize_avatar_default("custom-local"), "mp");
+    }
+}
+
+#[cfg(test)]
+mod permalink_archive_tests {
+    use super::*;
+
+    #[test]
+    fn permalink_tag_structure_expands_first_tag_slug() {
+        assert_eq!(
+            build_post_permalink(
+                "/%tag%/%postname%/",
+                "http://localhost",
+                7,
+                "hello-world",
+                "2026-01-05 10:00:00",
+                "news",
+                "duke",
+                "rust-lang",
+            ),
+            "http://localhost/rust-lang/hello-world"
+        );
+        assert_eq!(
+            build_post_permalink(
+                "/%tag%/%postname%/",
+                "http://localhost",
+                7,
+                "hello-world",
+                "2026-01-05 10:00:00",
+                "news",
+                "duke",
+                "",
+            ),
+            "http://localhost/tag/hello-world"
+        );
+    }
+
+    #[test]
+    fn permalink_tag_segment_accepts_any_non_empty_value() {
+        assert_eq!(
+            permalink_slug_from_segments("/%tag%/%postname%/", &["rust-lang", "hello"]),
+            Some("hello".to_string())
+        );
+        assert_eq!(
+            permalink_slug_from_segments("/%tag%/%postname%/", &["", "hello"]),
+            None
+        );
+    }
+
+    #[test]
+    fn permalink_post_id_structure_resolves_numeric_id() {
+        assert_eq!(
+            permalink_post_id_from_segments("/archives/%post_id%/", &["archives", "42"]),
+            Some(42)
+        );
+        assert_eq!(
+            permalink_post_id_from_segments("/%year%/%post_id%/", &["2027", "42"]),
+            Some(42)
+        );
+        assert_eq!(
+            permalink_slug_from_segments("/archives/%post_id%/", &["archives", "42"]),
+            None
+        );
+    }
+
+    #[test]
+    fn permalink_post_id_structure_rejects_bad_shapes() {
+        assert_eq!(
+            permalink_post_id_from_segments("/archives/%post_id%/", &["archives", "x42"]),
+            None
+        );
+        assert_eq!(
+            permalink_post_id_from_segments("/archives/%post_id%/", &["archives", "0"]),
+            None
+        );
+        assert_eq!(
+            permalink_post_id_from_segments("/archives/%post_id%/", &["wrong", "42"]),
+            None
+        );
+        // `%post_id%` 只在最后一段生效；中间段一律不解析。
+        assert_eq!(
+            permalink_post_id_from_segments("/%post_id%/archives/", &["42", "archives"]),
+            None
+        );
+        // 与 `%postname%` 混排明确不支持。
+        assert_eq!(
+            permalink_post_id_from_segments("/%post_id%/%postname%/", &["42", "hello"]),
+            None
+        );
+        assert_eq!(
+            permalink_post_id_from_segments("/%postname%/", &["hello"]),
+            None
+        );
+    }
+
+    #[test]
+    fn date_archive_parses_year_month_day() {
+        assert_eq!(
+            date_archive_from_segments(&["2027"]),
+            Some(DateArchive {
+                year: 2027,
+                month: None,
+                day: None
+            })
+        );
+        assert_eq!(
+            date_archive_from_segments(&["2027", "1"]),
+            Some(DateArchive {
+                year: 2027,
+                month: Some(1),
+                day: None
+            })
+        );
+        assert_eq!(
+            date_archive_from_segments(&["2027", "01", "02"]),
+            Some(DateArchive {
+                year: 2027,
+                month: Some(1),
+                day: Some(2)
+            })
+        );
+    }
+
+    #[test]
+    fn date_archive_rejects_invalid_shapes() {
+        // 年份必须 4 位；段数超过 3 不视为日期归档。
+        assert_eq!(date_archive_from_segments(&["27"]), None);
+        assert_eq!(date_archive_from_segments(&["20271"]), None);
+        assert_eq!(date_archive_from_segments(&["20x7"]), None);
+        assert_eq!(date_archive_from_segments(&[]), None);
+        assert_eq!(
+            date_archive_from_segments(&["2027", "1", "2", "hello"]),
+            None
+        );
+        // 月 / 日取值越界，以及非闰年 2 月 29 日。
+        assert_eq!(date_archive_from_segments(&["2027", "13"]), None);
+        assert_eq!(date_archive_from_segments(&["2027", "0"]), None);
+        assert_eq!(date_archive_from_segments(&["2027", "2", "30"]), None);
+        assert_eq!(date_archive_from_segments(&["2026", "2", "29"]), None);
+        assert!(date_archive_from_segments(&["2028", "2", "29"]).is_some());
+        assert_eq!(date_archive_from_segments(&["2027", "4", "31"]), None);
+    }
+
+    #[test]
+    fn date_archive_title_base_path_and_bounds() {
+        let year = DateArchive {
+            year: 2027,
+            month: None,
+            day: None,
+        };
+        assert_eq!(year.title(), "2027 年");
+        assert_eq!(year.base_path(), "/2027");
+        assert_eq!(
+            year.bounds(),
+            (
+                "2027-01-01 00:00:00".to_string(),
+                "2027-12-31 23:59:59".to_string()
+            )
+        );
+
+        let month = DateArchive {
+            year: 2027,
+            month: Some(2),
+            day: None,
+        };
+        assert_eq!(month.title(), "2027 年 2 月");
+        assert_eq!(month.base_path(), "/2027/2");
+        assert_eq!(
+            month.bounds(),
+            (
+                "2027-02-01 00:00:00".to_string(),
+                "2027-02-28 23:59:59".to_string()
+            )
+        );
+
+        let leap = DateArchive {
+            year: 2028,
+            month: Some(2),
+            day: None,
+        };
+        assert_eq!(leap.bounds().1, "2028-02-29 23:59:59");
+
+        let day = DateArchive {
+            year: 2027,
+            month: Some(1),
+            day: Some(2),
+        };
+        assert_eq!(day.title(), "2027 年 1 月 2 日");
+        assert_eq!(day.base_path(), "/2027/1/2");
+        assert_eq!(
+            day.bounds(),
+            (
+                "2027-01-02 00:00:00".to_string(),
+                "2027-01-02 23:59:59".to_string()
+            )
+        );
     }
 }
