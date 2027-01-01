@@ -541,10 +541,16 @@ pub struct PostListItem {
     pub title: String,
     pub excerpt: String,
     pub author: String,
+    /// 站点本地时间（`YYYY-MM-DD HH:MM:SS`），对齐 WP REST 的 `date`。
     pub date: String,
+    /// 库内 UTC 原值，对齐 WP REST 的 `date_gmt`。
+    pub date_gmt: String,
     pub slug: String,
     pub comment_count: i64,
+    /// 站点本地时间，对齐 WP REST 的 `modified`。
     pub modified: String,
+    /// 库内 UTC 原值，对齐 WP REST 的 `modified_gmt`。
+    pub modified_gmt: String,
     pub url: String,
     pub terms: Vec<TermSummary>,
     pub thumbnail: Option<AttachmentSummary>,
@@ -686,8 +692,14 @@ pub struct PostDetail {
     pub content: String,
     pub excerpt: String,
     pub author: String,
+    /// 站点本地时间（`YYYY-MM-DD HH:MM:SS`），对齐 WP REST 的 `date`。
     pub date: String,
+    /// 库内 UTC 原值，对齐 WP REST 的 `date_gmt`。
+    pub date_gmt: String,
+    /// 站点本地时间，对齐 WP REST 的 `modified`。
     pub modified: String,
+    /// 库内 UTC 原值，对齐 WP REST 的 `modified_gmt`。
+    pub modified_gmt: String,
     pub slug: String,
     pub comment_status: String,
     pub terms: Vec<TermSummary>,

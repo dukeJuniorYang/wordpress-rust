@@ -1729,7 +1729,8 @@ async fn article_list_page(
                 let title = post["title"].as_str().unwrap_or_default();
                 let excerpt = post["excerpt"].as_str().unwrap_or_default();
                 let author = post["author"].as_str().unwrap_or_default();
-                let date = post["date"].as_str().unwrap_or_default();
+                // payload 的 date 已是站点本地时间；页面统一从 date_gmt（UTC）换算，避免二次偏移。
+                let date = post["date_gmt"].as_str().unwrap_or_default();
                 let formatted_date =
                     date_fmt::format_datetime(date, offset_minutes, date_format, time_format);
                 let url = post["url"].as_str().unwrap_or_default();
@@ -2235,15 +2236,19 @@ fn to_list_item(
     terms: Vec<TermSummary>,
     thumbnail: Option<models::AttachmentSummary>,
 ) -> PostListItem {
+    // 对齐 WP REST：`date` / `modified` 给站点本地时间，`*_gmt` 给库内 UTC 原值。
+    let offset_minutes = site_time::offset_minutes(options.gmt_offset);
     PostListItem {
         id: post.id,
         title: post.title.clone(),
         excerpt: util::excerpt_text(&post.excerpt, &post.content, util::EXCERPT_MAX_CHARS),
         author,
-        date: post.date.clone(),
+        date: date_fmt::to_local(&post.date, offset_minutes),
+        date_gmt: post.date.clone(),
         slug: post.slug.clone(),
         comment_count: post.comment_count,
-        modified: post.modified.clone(),
+        modified: date_fmt::to_local(&post.modified, offset_minutes),
+        modified_gmt: post.modified.clone(),
         url: post_url(options, post),
         terms,
         thumbnail,
@@ -2267,8 +2272,13 @@ fn to_detail(
         content: post.content.clone(),
         excerpt: post.excerpt.clone(),
         author,
-        date: post.date.clone(),
-        modified: post.modified.clone(),
+        date: date_fmt::to_local(&post.date, site_time::offset_minutes(options.gmt_offset)),
+        date_gmt: post.date.clone(),
+        modified: date_fmt::to_local(
+            &post.modified,
+            site_time::offset_minutes(options.gmt_offset),
+        ),
+        modified_gmt: post.modified.clone(),
         slug: post.slug.clone(),
         comment_status: post.comment_status.clone(),
         terms,
@@ -2521,7 +2531,8 @@ fn render_term_list(payload: &serde_json::Value, offset_minutes: i32) -> String 
         let title = post["title"].as_str().unwrap_or_default();
         let excerpt = post["excerpt"].as_str().unwrap_or_default();
         let author = post["author"].as_str().unwrap_or_default();
-        let date = post["date"].as_str().unwrap_or_default();
+        // payload 的 date 已是站点本地时间；页面统一从 date_gmt（UTC）换算，避免二次偏移。
+        let date = post["date_gmt"].as_str().unwrap_or_default();
         let formatted_date =
             date_fmt::format_datetime(date, offset_minutes, date_format, time_format);
         let url = post["url"].as_str().unwrap_or_default();
@@ -2555,14 +2566,15 @@ fn render_detail(
     replyto: Option<i64>,
     offset_minutes: i32,
 ) -> String {
+    // PostDetail 的 date / modified 已是站点本地时间；页面统一从 *_gmt 换算，避免二次偏移。
     let formatted_date = date_fmt::format_datetime(
-        &detail.date,
+        &detail.date_gmt,
         offset_minutes,
         &options.date_format,
         &options.time_format,
     );
     let formatted_modified = date_fmt::format_datetime(
-        &detail.modified,
+        &detail.modified_gmt,
         offset_minutes,
         &options.date_format,
         &options.time_format,
@@ -4544,6 +4556,47 @@ mod tests {
             date_fmt::to_local("2027-01-01 20:00:00", 480),
             "2027-01-02 04:00:00"
         );
+    }
+
+    #[test]
+    fn list_item_carries_local_date_and_gmt_original() {
+        let options = SiteOptions {
+            gmt_offset: 8.0,
+            ..Default::default()
+        };
+        let post = PostRow {
+            id: 11,
+            author_id: 1,
+            date: "2027-01-01 20:00:00".to_string(),
+            title: "API 时区样本".to_string(),
+            excerpt: String::new(),
+            slug: "api-tz-sample".to_string(),
+            status: "publish".to_string(),
+            post_type: "post".to_string(),
+            comment_count: 0,
+            modified: "2027-01-01 20:00:00".to_string(),
+            content: "正文".to_string(),
+            comment_status: "open".to_string(),
+            parent_id: 0,
+            menu_order: 0,
+            mime_type: String::new(),
+        };
+        let item = to_list_item(&options, &post, "作者".to_string(), Vec::new(), None);
+        assert_eq!(item.date, "2027-01-02 04:00:00", "date 应是站点本地时间");
+        assert_eq!(
+            item.date_gmt, "2027-01-01 20:00:00",
+            "date_gmt 应是库内 UTC 原值"
+        );
+        assert_eq!(item.modified, "2027-01-02 04:00:00");
+        assert_eq!(item.modified_gmt, "2027-01-01 20:00:00");
+
+        // 站点偏移为 0 时两者一致。
+        let utc_options = SiteOptions {
+            gmt_offset: 0.0,
+            ..Default::default()
+        };
+        let utc_item = to_list_item(&utc_options, &post, "作者".to_string(), Vec::new(), None);
+        assert_eq!(utc_item.date, utc_item.date_gmt);
     }
 
     #[test]
