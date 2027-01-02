@@ -158,7 +158,7 @@ try {
     Assert-True ($page1.posts.Count -eq [Math]::Min(10, $expectedTotal)) "第一页条目数=$([Math]::Min(10, $expectedTotal))（实际 $($page1.posts.Count)）"
 
     # 8. 第二页：剩余条目，且与第一页 ID 不重叠
-    $page2Url = "$BaseUrl/admin/api/posts?page=2"
+    $page2Url = "$BaseUrl/admin/api/posts?paged=2"
     $page2 = Invoke-RestMethod -UseBasicParsing $page2Url -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($page2.total -eq $expectedTotal) "第二页 total 与第一页一致（$($page2.total) / $expectedTotal）"
     Assert-True ($page2.page -eq 2) "第二页 page=2（实际 $($page2.page)）"
@@ -181,13 +181,25 @@ try {
     $htmlPage = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/posts" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($htmlPage.StatusCode -eq 200) "后台文章页面 200"
     Assert-True ($htmlPage.Content -match "共 $expectedTotal 条") "后台页面展示总数（共 $expectedTotal 条）"
-    Assert-True ($htmlPage.Content -match '/admin/posts\?page=2') "第一页页面含第二页翻页链接"
+    Assert-True ($htmlPage.Content -match '/admin/posts\?paged=2') "第一页页面含第二页翻页链接"
 
-    $htmlPage2 = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/posts?page=2" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
+    $htmlPage2 = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/posts?paged=2" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
     Assert-True ($htmlPage2.StatusCode -eq 200) "后台文章第二页 200"
-    Assert-True ($htmlPage2.Content -match '/admin/posts\?page=1') "第二页页面含上一页链接"
+    Assert-True ($htmlPage2.Content -match '/admin/posts\?paged=1') "第二页页面含上一页链接"
+
+    # 11. 页码越界：WP `set_pagination_args()` 的 302 回末页（筛选条件随行）
+    $overflowStatus = $null
+    $overflowLocation = $null
+    try {
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -MaximumRedirection 0 "$BaseUrl/admin/posts?paged=99&status=draft" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) | Out-Null
+    } catch {
+        $overflowStatus = $_.Exception.Response.StatusCode.value__
+        $overflowLocation = "$($_.Exception.Response.Headers.Location)"
+    }
+    Assert-True ($overflowStatus -eq 302) "越界页码返回 302（实际 $overflowStatus）"
+    Assert-True ($overflowLocation -match '^/admin/posts\?paged=\d+&status=draft$') "越界跳转到末页并保留筛选（实际 $overflowLocation）"
 } finally {
-    # 11. 清理：回收站后永久删除临时文章，兜底 SQL 清除残留
+    # 12. 清理：回收站后永久删除临时文章，兜底 SQL 清除残留
     foreach ($id in $createdPostIds) {
         try {
             Post-Json "/admin/api/posts/$id/trash" @{} | Out-Null
@@ -208,7 +220,7 @@ try {
     }
 }
 
-# 12. 基线回退核验
+# 13. 基线回退核验
 $postsAfter = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}posts WHERE post_type='post';"
 Assert-True ($postsAfter -eq $baselineAll) "文章数量回退基线（基线 $baselineAll，当前 $postsAfter）"
 

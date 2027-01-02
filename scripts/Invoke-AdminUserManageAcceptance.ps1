@@ -227,7 +227,7 @@ try {
     $expectedPages = [math]::Ceiling($expectedUsers / 20)
     Assert-True ($userPage1.total_pages -eq $expectedPages) "总页数=$expectedPages（实际 $($userPage1.total_pages)）"
     if ($expectedUsers -gt 20) {
-        $userPage2 = Get-UserList "/admin/api/users?page=2"
+        $userPage2 = Get-UserList "/admin/api/users?paged=2"
         Assert-True ($userPage2.page -eq 2) "第二页 page=2（实际 $($userPage2.page)）"
         $ids1 = @($userPage1.users | ForEach-Object { $_.id })
         $overlap = @($userPage2.users | Where-Object { $ids1 -contains $_.id })

@@ -1015,6 +1015,9 @@ fn gated(routes: Router<AppState>, state: &AppState, required: Capability) -> Ro
 struct AdminPostQuery {
     post_type: Option<String>,
     status: Option<String>,
+    /// 页码，参数名对齐 WP 后台 `paged`（`WP_List_Table::get_pagenum()` 只读 `paged`）；
+    /// `page` 保留为兼容别名，旧书签仍可用。
+    #[serde(rename = "paged", alias = "page")]
     page: Option<i64>,
     /// 关键词（标题 / 正文 LIKE），对齐 WP `edit.php?s=`。
     q: Option<String>,
@@ -1083,6 +1086,8 @@ const USER_PER_PAGE: i64 = 20;
 struct AdminUserQuery {
     q: Option<String>,
     role: Option<String>,
+    /// 页码，参数名对齐 WP 后台 `paged`；`page` 为兼容别名。
+    #[serde(rename = "paged", alias = "page")]
     page: Option<i64>,
 }
 
@@ -1126,6 +1131,8 @@ const ADMIN_ROLE_CHOICES: [(&str, &str); 5] = [
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 struct CoverQuery {
     q: Option<String>,
+    /// 页码，参数名对齐 WP 后台 `paged`；`page` 为兼容别名。
+    #[serde(rename = "paged", alias = "page")]
     page: Option<i64>,
 }
 
@@ -1144,6 +1151,8 @@ struct CoverPickerState {
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 struct CommentQuery {
     status: Option<String>,
+    /// 页码，参数名对齐 WP 后台 `paged`；`page` 为兼容别名。
+    #[serde(rename = "paged", alias = "page")]
     page: Option<i64>,
 }
 
@@ -1338,6 +1347,11 @@ async fn admin_post_list_page(
     {
         Ok(posts) => {
             let total_pages = (total + POST_PER_PAGE - 1) / POST_PER_PAGE.max(1);
+            if let Some(response) =
+                admin_page_overflow_redirect("/admin/posts", page, total_pages, &suffix)
+            {
+                return response;
+            }
             let offset_minutes = site_offset_minutes(&state).await;
             // 筛选下拉数据取不到时降级为空表，不让筛选面板坏掉整个列表。
             let authors = state.repo.list_admin_users().await.unwrap_or_default();
@@ -1519,6 +1533,15 @@ async fn admin_comment_list_page(
     {
         Ok(records) => {
             let total_pages = (total + COMMENT_PER_PAGE - 1) / COMMENT_PER_PAGE.max(1);
+            let suffix = match status.as_deref().map(str::trim) {
+                Some(s) if !s.is_empty() => format!("&status={}", util::url_encode(s)),
+                _ => String::new(),
+            };
+            if let Some(response) =
+                admin_page_overflow_redirect("/admin/comments", page, total_pages, &suffix)
+            {
+                return response;
+            }
             Html(render_admin_comment_list(
                 &records,
                 None,
@@ -2175,6 +2198,11 @@ async fn admin_user_list_page(
     {
         Ok(users) => {
             let total_pages = (total + USER_PER_PAGE - 1) / USER_PER_PAGE.max(1);
+            if let Some(response) =
+                admin_page_overflow_redirect("/admin/users", page, total_pages, &suffix)
+            {
+                return response;
+            }
             // 内容接收者候选：全部用户（含当前页之外的），供删除表单选择归属。
             let all_users = state.repo.list_admin_users().await.unwrap_or_default();
             Html(render_admin_user_list(
@@ -2970,6 +2998,12 @@ async fn front_page(State(state): State<AppState>, Query(search): Query<ListQuer
         Err(err) => return repo_error_response(err),
     };
     if options.show_on_front == "page" && options.page_on_front > 0 {
+        // WP `WP_Query::parse_query()` 在静态首页把 `paged` 改写成 `page`（页面自身
+        // `<!--nextpage-->` 分页），`redirect_canonical()` 再据此把 `?page=N` 规范化到
+        // `/page/N/`；这里保持同一跳转，再由 [`front_paged_page`] 判定内容是否存在。
+        if search.has_page_query() && search.resolved_page() > 1 {
+            return moved_permanently(&util::page_path("/", search.resolved_page()));
+        }
         match state.repo.get_post_by_id(options.page_on_front).await {
             Ok(Some(page)) if util::is_published_page(&page.post_type, &page.status) => {
                 return Html(render_page(&page)).into_response();
@@ -2996,6 +3030,10 @@ async fn article_list_page(
 async fn render_article_list(state: &AppState, search: ListQuery) -> Response {
     match build_list(state, search).await {
         Ok(payload) => {
+            // WP `handle_404()`：分页请求没命中文章即 404（首屏空结果仍 200）。
+            if paged_out_of_range(&payload) {
+                return not_found_html("这一页没有文章");
+            }
             let site = payload["site"].as_object().cloned().unwrap_or_default();
             let title = site
                 .get("title")
@@ -3085,6 +3123,45 @@ async fn render_article_list(state: &AppState, search: ListQuery) -> Response {
     }
 }
 
+/// 302 临时跳转（WP 后台 `wp_redirect()` 默认状态码）。
+fn found(location: &str) -> Response {
+    let mut response = StatusCode::FOUND.into_response();
+    if let Ok(value) = HeaderValue::from_str(location) {
+        response.headers_mut().insert(header::LOCATION, value);
+    }
+    response
+}
+
+/// 后台列表页码越界时的兜底：WP `WP_List_Table::set_pagination_args()` 会
+/// `wp_redirect( add_query_arg( 'paged', $total_pages ) )`，即 302 回最后一页。
+/// `suffix` 是已编码的筛选串（带前导 `&`），保证跳转后筛选条件不丢。
+fn admin_page_overflow_redirect(
+    base: &str,
+    page: i64,
+    total_pages: i64,
+    suffix: &str,
+) -> Option<Response> {
+    util::admin_paged_overflow_location(base, page, total_pages, suffix)
+        .map(|location| found(&location))
+}
+
+/// WP `handle_404()` 的口径：**只有首屏**的空结果才放行 200（首页、搜索、空归档）；
+/// 分页请求（`is_paged()`）没命中任何文章一律 404 —— 注释原文
+/// “We will 404 for paged queries, as no posts were found.”
+fn paged_out_of_range(payload: &serde_json::Value) -> bool {
+    let page = payload["page"].as_i64().unwrap_or(1).max(1);
+    let total_pages = payload["total_pages"].as_i64().unwrap_or(1).max(1);
+    page > total_pages
+}
+
+/// 术语 / 作者 / 日期归档列表的统一出口：越界页 404，其余渲染列表。
+fn term_list_response(payload: &serde_json::Value, offset_minutes: i32) -> Response {
+    if paged_out_of_range(payload) {
+        return not_found_html("这一页没有文章");
+    }
+    Html(render_term_list(payload, offset_minutes)).into_response()
+}
+
 /// 301 永久移动。前台地址规范化统一走这个（与 WP `redirect_canonical` 的 301 同口径）。
 fn moved_permanently(location: &str) -> Response {
     let mut response = StatusCode::MOVED_PERMANENTLY.into_response();
@@ -3119,6 +3196,16 @@ async fn front_paged_page(
 ) -> Response {
     if n <= 1 {
         return moved_permanently("/");
+    }
+    let options = match state.repo.site_options().await {
+        Ok(options) => options,
+        Err(err) => return repo_error_response(err),
+    };
+    // WP：静态首页的 `/page/N/` 归为「该页面自身分页」（`paged` 被改写成 `page`），
+    // `handle_404()` 判定正文没有 `<!--nextpage-->` 时直接 404。本项目未实现多页文章
+    // （`<!--nextpage-->`），因此这条路径一律 404，而不是渲染文章列表。
+    if options.show_on_front == "page" && options.page_on_front > 0 {
+        return not_found_html("这一页没有内容");
     }
     search.page = None;
     search.paged = Some(n);
@@ -3165,7 +3252,7 @@ async fn render_archive_page(
         return match build_author_list(state, slug, paged).await {
             Ok(Some(payload)) => {
                 let offset_minutes = site_offset_minutes(state).await;
-                Html(render_term_list(&payload, offset_minutes)).into_response()
+                term_list_response(&payload, offset_minutes)
             }
             Ok(None) => not_found_html("未找到作者"),
             Err(err) => repo_error_response(err),
@@ -3185,7 +3272,7 @@ async fn render_archive_page(
     match build_term_list(state, taxonomy, slug, paged).await {
         Ok(Some(payload)) => {
             let offset_minutes = site_offset_minutes(state).await;
-            Html(render_term_list(&payload, offset_minutes)).into_response()
+            term_list_response(&payload, offset_minutes)
         }
         Ok(None) => not_found_html("未找到分类或标签"),
         Err(err) => repo_error_response(err),
@@ -3755,7 +3842,7 @@ async fn date_archive_fallback(
     match build_date_archive(state, &archive, query).await {
         Ok(Some(payload)) => {
             let offset_minutes = site_offset_minutes(state).await;
-            Some(Html(render_term_list(&payload, offset_minutes)).into_response())
+            Some(term_list_response(&payload, offset_minutes))
         }
         Ok(None) => None,
         Err(err) => Some(repo_error_response(err)),
@@ -4094,7 +4181,7 @@ async fn author_page(
     match build_author_list(&state, &nicename, page).await {
         Ok(Some(payload)) => {
             let offset_minutes = site_offset_minutes(&state).await;
-            Html(render_term_list(&payload, offset_minutes)).into_response()
+            term_list_response(&payload, offset_minutes)
         }
         Ok(None) => not_found_html("未找到作者"),
         Err(err) => repo_error_response(err),
@@ -4140,7 +4227,7 @@ async fn category_page(
     match build_term_list(&state, "category", &slug, page).await {
         Ok(Some(payload)) => {
             let offset_minutes = site_offset_minutes(&state).await;
-            Html(render_term_list(&payload, offset_minutes)).into_response()
+            term_list_response(&payload, offset_minutes)
         }
         Ok(None) => not_found_html("未找到分类"),
         Err(err) => repo_error_response(err),
@@ -4162,7 +4249,7 @@ async fn tag_page(
     match build_term_list(&state, "post_tag", &slug, page).await {
         Ok(Some(payload)) => {
             let offset_minutes = site_offset_minutes(&state).await;
-            Html(render_term_list(&payload, offset_minutes)).into_response()
+            term_list_response(&payload, offset_minutes)
         }
         Ok(None) => not_found_html("未找到标签"),
         Err(err) => repo_error_response(err),
@@ -4258,7 +4345,7 @@ async fn term_archive_by_base(
     match build_term_list(&state, taxonomy, &slug, page).await {
         Ok(Some(payload)) => {
             let offset_minutes = site_offset_minutes(&state).await;
-            Html(render_term_list(&payload, offset_minutes)).into_response()
+            term_list_response(&payload, offset_minutes)
         }
         Ok(None) => not_found_html("未找到分类或标签"),
         Err(err) => repo_error_response(err),
@@ -5555,7 +5642,7 @@ return confirm('确认对勾选的 '+v.length+' 篇文章执行批量操作？')
     <option value="unsticky">取消置顶</option>
   </select>
   <input type="hidden" name="ids" id="bulk-ids" value="">
-  <input type="hidden" name="return_to" value="/admin/posts?page=1{suffix}">
+  <input type="hidden" name="return_to" value="/admin/posts?paged=1{suffix}">
   <button type="submit">执行</button>
   <small>先在上表勾选目标文章</small>
 </form>"#,
@@ -5659,7 +5746,7 @@ fn comment_pagination_links(
     let mut links = Vec::new();
     if page > 1 {
         links.push(format!(
-            r#"<a href="{base}?page={prev}{status}">上一页</a>"#,
+            r#"<a href="{base}?paged={prev}{status}">上一页</a>"#,
             base = html_escape(base),
             prev = page - 1,
             status = status_part
@@ -5667,7 +5754,7 @@ fn comment_pagination_links(
     }
     if page < total_pages {
         links.push(format!(
-            r#"<a href="{base}?page={next}{status}">下一页</a>"#,
+            r#"<a href="{base}?paged={next}{status}">下一页</a>"#,
             base = html_escape(base),
             next = page + 1,
             status = status_part
@@ -5690,7 +5777,7 @@ fn post_pagination_links(base: &str, page: i64, total_pages: i64, suffix: &str) 
     let mut links = Vec::new();
     if page > 1 {
         links.push(format!(
-            r#"<a href="{base}?page={prev}{suffix}">上一页</a>"#,
+            r#"<a href="{base}?paged={prev}{suffix}">上一页</a>"#,
             base = html_escape(base),
             prev = page - 1,
             suffix = suffix,
@@ -5698,7 +5785,7 @@ fn post_pagination_links(base: &str, page: i64, total_pages: i64, suffix: &str) 
     }
     if page < total_pages {
         links.push(format!(
-            r#"<a href="{base}?page={next}{suffix}">下一页</a>"#,
+            r#"<a href="{base}?paged={next}{suffix}">下一页</a>"#,
             base = html_escape(base),
             next = page + 1,
             suffix = suffix,
@@ -5893,13 +5980,19 @@ async fn list_cover_candidates(state: &AppState, query: &CoverQuery) -> CoverPic
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let page = query.page.unwrap_or(1).max(1);
-    let offset = (page - 1) * COVER_PER_PAGE;
     let total = state
         .repo
         .count_attachments(keyword.as_deref())
         .await
         .unwrap_or(0);
     let total_pages = (total + COVER_PER_PAGE - 1) / COVER_PER_PAGE.max(1);
+    // 封面候选是编辑页内的内嵌网格，越界时钳到末页（WP 媒体弹窗同样钳页，不在弹窗里跳转）。
+    let page = if total_pages > 0 {
+        page.min(total_pages)
+    } else {
+        1
+    };
+    let offset = (page - 1) * COVER_PER_PAGE;
     let records = state
         .repo
         .list_attachments(keyword.as_deref(), COVER_PER_PAGE, offset)
@@ -5927,7 +6020,7 @@ fn cover_pagination_links(base: &str, page: i64, total_pages: i64, q: &str) -> S
     let mut links = Vec::new();
     if page > 1 {
         links.push(format!(
-            r#"<a href="{base}?page={prev}{q}">上一页</a>"#,
+            r#"<a href="{base}?paged={prev}{q}">上一页</a>"#,
             base = html_escape(base),
             prev = page - 1,
             q = q_part
@@ -5935,7 +6028,7 @@ fn cover_pagination_links(base: &str, page: i64, total_pages: i64, q: &str) -> S
     }
     if page < total_pages {
         links.push(format!(
-            r#"<a href="{base}?page={next}{q}">下一页</a>"#,
+            r#"<a href="{base}?paged={next}{q}">下一页</a>"#,
             base = html_escape(base),
             next = page + 1,
             q = q_part
@@ -6487,6 +6580,65 @@ mod tests {
     use super::*;
     use crate::repo::AdminUserFilter;
 
+    /// 后台分页参数对齐 WP：请求认 `paged`，`page` 退为兼容别名。
+    #[test]
+    fn admin_pagination_query_accepts_wp_paged_and_legacy_page() {
+        let posts: AdminPostQuery = serde_json::from_str(r#"{"paged":3}"#).expect("paged 可解析");
+        assert_eq!(posts.page, Some(3));
+        let legacy: AdminPostQuery =
+            serde_json::from_str(r#"{"page":2}"#).expect("page 作为兼容别名仍可解析");
+        assert_eq!(legacy.page, Some(2));
+        let users: AdminUserQuery =
+            serde_json::from_str(r#"{"paged":4}"#).expect("用户列表认 paged");
+        assert_eq!(users.page, Some(4));
+        let comments: CommentQuery =
+            serde_json::from_str(r#"{"paged":5,"status":"pending"}"#).expect("评论列表认 paged");
+        assert_eq!(comments.page, Some(5));
+    }
+
+    /// 后台越界页：WP `set_pagination_args()` 的 302 回末页，筛选条件随行。
+    #[test]
+    fn admin_page_overflow_redirects_to_last_page_with_filters() {
+        assert!(admin_page_overflow_redirect("/admin/posts", 1, 1, "").is_none());
+        assert!(
+            admin_page_overflow_redirect("/admin/comments", 3, 0, "").is_none(),
+            "零条数据不跳转"
+        );
+        let response = admin_page_overflow_redirect("/admin/posts", 5, 2, "&status=draft")
+            .expect("越界应跳转");
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "/admin/posts?paged=2&status=draft"
+        );
+    }
+
+    /// 前台越界页 404 口径：对齐 WP `handle_404()` 的「paged 且无文章 → 404」。
+    #[test]
+    fn paged_out_of_range_follows_wp_handle_404() {
+        let payload =
+            |page: i64, total: i64| serde_json::json!({ "page": page, "total_pages": total });
+        assert!(!paged_out_of_range(&payload(1, 0)), "首屏空结果仍 200");
+        assert!(!paged_out_of_range(&payload(2, 2)));
+        assert!(paged_out_of_range(&payload(3, 2)), "越界页 404");
+        assert!(
+            paged_out_of_range(&payload(2, 0)),
+            "零结果也不能翻到第 2 页"
+        );
+    }
+
+    /// 后台分页链接统一带 `paged`，不再输出 WP 后台不认的 `page`。
+    #[test]
+    fn admin_pagination_links_use_paged_parameter() {
+        let posts = post_pagination_links("/admin/posts", 2, 3, "&status=draft");
+        assert!(posts.contains("?paged=1&status=draft"));
+        assert!(posts.contains("?paged=3&status=draft"));
+        let comments = comment_pagination_links("/admin/comments", 2, 3, Some("pending"));
+        assert!(comments.contains("?paged=1&status=pending"));
+        let media = util::render_pagination(2, 3, "旅行", "/admin/media", "q");
+        assert!(media.contains("?paged=1&q="));
+    }
+
     /// 单分类术语样本，供 `post_url` 的 `%category%` 段断言使用。
     fn category_terms() -> Vec<TermSummary> {
         vec![TermSummary {
@@ -6694,8 +6846,8 @@ mod tests {
         let html = cover_pagination_links("/admin/posts/1/edit", 2, 4, "旅行");
         assert!(html.contains("上一页"));
         assert!(html.contains("下一页"));
-        assert!(html.contains("?page=1&q="));
-        assert!(html.contains("?page=3&q="));
+        assert!(html.contains("?paged=1&q="));
+        assert!(html.contains("?paged=3&q="));
     }
 
     #[test]
@@ -7016,8 +7168,8 @@ mod tests {
         let html = comment_pagination_links("/admin/comments", 2, 4, Some("pending"));
         assert!(html.contains("上一页"));
         assert!(html.contains("下一页"));
-        assert!(html.contains("?page=1&status=pending"));
-        assert!(html.contains("?page=3&status=pending"));
+        assert!(html.contains("?paged=1&status=pending"));
+        assert!(html.contains("?paged=3&status=pending"));
     }
 
     #[test]

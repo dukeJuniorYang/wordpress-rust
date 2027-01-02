@@ -139,6 +139,27 @@ INSERT INTO ${TablePrefix}posts (
     $frontIsList = $front.Content -match 'article class="post"'
     Assert-True ($front.StatusCode -eq 200) "首页状态 200（实际 $($front.StatusCode)）"
     Assert-True (-not $frontIsList) "静态首页渲染既有页面，不渲染文章列表"
+
+    # 7b. 静态首页的 /page/N/：WP 把 `paged` 改写成页面自身 `page`（<!--nextpage--> 分页），
+    # 正文没有分页标记时 `handle_404()` 判 404；本项目未实现多页文章，故一律 404。
+    $frontPagedStatus = $null
+    try {
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -MaximumRedirection 0 "$BaseUrl/page/2/" | Out-Null
+    } catch {
+        $frontPagedStatus = $_.Exception.Response.StatusCode.value__
+    }
+    Assert-True ($frontPagedStatus -eq 404) "静态首页 /page/2/ 返回 404（实际 $frontPagedStatus）"
+    # 7c. 旧查询串形态先规范化到路径形态（WP `redirect_canonical` 的 post paging 分支）
+    $frontLegacyStatus = $null
+    $frontLegacyLocation = $null
+    try {
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -MaximumRedirection 0 "$BaseUrl/?page=2" | Out-Null
+    } catch {
+        $frontLegacyStatus = $_.Exception.Response.StatusCode.value__
+        $frontLegacyLocation = "$($_.Exception.Response.Headers.Location)"
+    }
+    Assert-True ($frontLegacyStatus -eq 301) "静态首页 /?page=2 返回 301（实际 $frontLegacyStatus）"
+    Assert-True ($frontLegacyLocation -eq "/page/2/") "301 指向 /page/2/（实际 $frontLegacyLocation）"
 } finally {
     # 8. 清理：按 ID 删除临时页面（兜底按 slug 删除），回退三个站点选项
     if ($tempPageId -gt 0) {
