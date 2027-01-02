@@ -663,6 +663,16 @@ pub trait Repo: Send + Sync {
     /// `None` 不动既有封面；`Some(0)` 解绑；`Some(n>0)` 须对应存在的 attachment 附件，否则报 InvalidInput。
     async fn set_thumbnail(&self, post_id: i64, thumbnail_id: Option<i64>) -> RepoResult<()>;
 
+    /// 读取文章全部 postmeta（含 `_` 前缀内部键），按 `meta_key`、`meta_id` 排序。
+    /// 展示层过滤（Q22：内部键不展示、不可编辑）由调用方负责，见 `util::is_protected_meta_key`。
+    async fn list_post_meta(&self, post_id: i64) -> RepoResult<Vec<(String, String)>>;
+
+    /// 对齐 WP `update_post_meta()`：键已存在则改该键第一条的值，否则插入一条。
+    async fn set_post_meta(&self, post_id: i64, key: &str, value: &str) -> RepoResult<()>;
+
+    /// 对齐 WP `delete_post_meta( $id, $key )`：删除该键的全部行。
+    async fn delete_post_meta(&self, post_id: i64, key: &str) -> RepoResult<()>;
+
     /// 对齐 WP `wp_unique_post_slug`：基础 slug 被同类型其他文章占用时，按 -2、-3 递增编号。
     /// 优先采用提交 slug，为空则按标题生成；清洗后仍为空时兜底为 `post`。
     async fn unique_post_slug(
@@ -3181,6 +3191,54 @@ impl Repo for MysqlRepo {
                 Ok(())
             }
         }
+    }
+
+    async fn list_post_meta(&self, post_id: i64) -> RepoResult<Vec<(String, String)>> {
+        let rows = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(format!(
+            "SELECT meta_key, meta_value FROM {postmeta} WHERE post_id = ? ORDER BY meta_key, meta_id",
+            postmeta = self.postmeta,
+        )))
+        .bind(post_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    async fn set_post_meta(&self, post_id: i64, key: &str, value: &str) -> RepoResult<()> {
+        let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {postmeta} SET meta_value = ? WHERE post_id = ? AND meta_key = ?",
+            postmeta = self.postmeta,
+        )))
+        .bind(value)
+        .bind(post_id)
+        .bind(key)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if updated == 0 {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO {postmeta} (post_id, meta_key, meta_value) VALUES (?, ?, ?)",
+                postmeta = self.postmeta,
+            )))
+            .bind(post_id)
+            .bind(key)
+            .bind(value)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn delete_post_meta(&self, post_id: i64, key: &str) -> RepoResult<()> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {postmeta} WHERE post_id = ? AND meta_key = ?",
+            postmeta = self.postmeta,
+        )))
+        .bind(post_id)
+        .bind(key)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     async fn terms_for_post(&self, post_id: i64) -> RepoResult<Vec<TermSummary>> {
@@ -6076,6 +6134,54 @@ impl Repo for SqliteRepo {
 
         tx.commit().await?;
         self.recompute_term_counts().await?;
+        Ok(())
+    }
+
+    async fn list_post_meta(&self, post_id: i64) -> RepoResult<Vec<(String, String)>> {
+        let rows = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(format!(
+            "SELECT meta_key, meta_value FROM {postmeta} WHERE post_id = ? ORDER BY meta_key, meta_id",
+            postmeta = self.postmeta,
+        )))
+        .bind(post_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    async fn set_post_meta(&self, post_id: i64, key: &str, value: &str) -> RepoResult<()> {
+        let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {postmeta} SET meta_value = ? WHERE post_id = ? AND meta_key = ?",
+            postmeta = self.postmeta,
+        )))
+        .bind(value)
+        .bind(post_id)
+        .bind(key)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if updated == 0 {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO {postmeta} (post_id, meta_key, meta_value) VALUES (?, ?, ?)",
+                postmeta = self.postmeta,
+            )))
+            .bind(post_id)
+            .bind(key)
+            .bind(value)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn delete_post_meta(&self, post_id: i64, key: &str) -> RepoResult<()> {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {postmeta} WHERE post_id = ? AND meta_key = ?",
+            postmeta = self.postmeta,
+        )))
+        .bind(post_id)
+        .bind(key)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 

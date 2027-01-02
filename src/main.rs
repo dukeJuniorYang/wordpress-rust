@@ -104,6 +104,7 @@ async fn main() -> anyhow::Result<()> {
             .route("/admin/api/posts/bulk", post(api_admin_posts_bulk))
             .route("/admin/api/posts/new", post(api_admin_post_create))
             .route("/admin/api/posts/{id}/edit", post(api_admin_post_update))
+            .route("/admin/api/posts/{id}/meta", post(api_admin_post_meta))
             .route("/admin/api/posts/{id}/trash", post(api_admin_post_trash))
             .route(
                 "/admin/api/posts/{id}/restore",
@@ -1728,6 +1729,7 @@ async fn admin_post_new_page(
         &[],
         &[],
         offset_minutes,
+        &[],
     ))
     .into_response()
 }
@@ -1763,6 +1765,9 @@ async fn admin_post_edit_page(
                 .collect();
             let cover = list_cover_candidates(&state, &query).await;
             let offset_minutes = site_offset_minutes(&state).await;
+            // 只展示非 `_` 前缀键：内部键归代码维护（Q22 / `is_protected_meta()`）。
+            let custom_fields =
+                visible_custom_fields(state.repo.list_post_meta(post.id).await.unwrap_or_default());
             Html(render_admin_post_form(
                 Some(&post),
                 Some(terms),
@@ -1771,6 +1776,7 @@ async fn admin_post_edit_page(
                 &revisions,
                 &revision_authors,
                 offset_minutes,
+                &custom_fields,
             ))
             .into_response()
         }
@@ -1863,6 +1869,52 @@ async fn api_admin_post_update(
             Err(err) => repo_error_response(err),
         },
         Ok(None) => not_found_json("未找到文章"),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+/// 自定义字段提交入参（表单编码，来自文章编辑页的字段表单）。
+#[derive(serde::Deserialize)]
+struct PostMetaForm {
+    /// `add`（键不存在则新建）/ `update`（覆盖值）/ `delete`。
+    action: String,
+    #[serde(default)]
+    meta_key: String,
+    #[serde(default)]
+    meta_value: String,
+}
+
+/// 后台自定义字段编辑（G-19 / Q22）：`add` / `update` / `delete` 三种动作。
+///
+/// 口径对齐 WP 自定义字段框：只允许非 `_` 前缀键（`is_protected_meta()`），键名不能为空、
+/// 不能带空白、上限 191 字符（见 [`util::validate_custom_meta_key`]）。成功后 303 回编辑页，
+/// 与 WP 后台表单提交后的回跳一致。
+async fn api_admin_post_meta(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Form(form): Form<PostMetaForm>,
+) -> Response {
+    match state.repo.get_post_by_id(id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return not_found_html("未找到文章"),
+        Err(err) => return repo_error_response(err),
+    }
+    let key = match util::validate_custom_meta_key(&form.meta_key) {
+        Ok(key) => key,
+        Err(message) => return bad_request_html(message),
+    };
+    let result = match form.action.trim() {
+        "add" | "update" => {
+            state
+                .repo
+                .set_post_meta(id, &key, form.meta_value.as_str())
+                .await
+        }
+        "delete" => state.repo.delete_post_meta(id, &key).await,
+        _ => return bad_request_html("未知的自定义字段操作"),
+    };
+    match result {
+        Ok(()) => Redirect::to(&format!("/admin/posts/{id}/edit")).into_response(),
         Err(err) => repo_error_response(err),
     }
 }
@@ -6279,6 +6331,11 @@ fn render_admin_revision_compare(
     )
 }
 
+/// 文章编辑页（新建与编辑共用）：正文表单 + 封面选择器 + 修订历史 + 自定义字段区块。
+///
+/// 参数偏多但都是渲染所需的独立数据块（文章、术语、封面、修订、时区、自定义字段），
+/// 拆结构体只会把同一份数据搬两次，故按仓库既有口径就地允许。
+#[allow(clippy::too_many_arguments)]
 fn render_admin_post_form(
     post: Option<&PostRow>,
     terms: Option<Vec<TermSummary>>,
@@ -6287,6 +6344,7 @@ fn render_admin_post_form(
     revisions: &[PostRow],
     revision_authors: &[String],
     offset_minutes: i32,
+    custom_fields: &[(String, String)],
 ) -> String {
     let is_new = post.is_none();
     let id = post.map(|p| p.id).unwrap_or_default();
@@ -6409,9 +6467,10 @@ fn render_admin_post_form(
             items = revision_items,
         )
     };
+    let custom_fields_section = render_custom_fields_section(id, is_new, custom_fields);
     format!(
         r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>文章编辑</title>
-<style>body{{max-width:760px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input,textarea{{width:100%}}textarea{{min-height:160px}}button{{margin-top:16px}}.cover-picker{{margin:12px 0;border:1px solid #ddd;border-radius:8px;padding:12px}}.cover-preview{{display:flex;align-items:center;gap:8px;margin:8px 0;min-height:80px}}.cover-preview img{{max-width:96px;max-height:80px;border-radius:4px}}.cover-empty{{color:#888}}.cover-title{{font-size:13px}}.cover-actions{{margin:8px 0}}.cover-candidates{{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}}.cover-candidate{{border:2px solid #eee;background:#fff;border-radius:6px;padding:4px;cursor:pointer;margin:0}}.cover-candidate img{{max-width:72px;max-height:60px;display:block}}.cover-candidate span{{display:block;font-size:11px;color:#555;max-width:72px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.cover-candidate.active{{border-color:#2563eb}}.cover-search{{display:flex;gap:8px;align-items:center;margin-bottom:8px}}.cover-search input{{flex:1;margin-top:0}}.cover-search button{{margin-top:0}}.cover-clear{{margin-left:8px}}.cover-clear-filter{{font-size:12px}}.cover-pagination{{margin-top:8px}}.cover-pagination a{{margin-right:12px}}</style>
+<style>body{{max-width:760px;margin:32px auto;padding:0 16px;font-family:system-ui,sans-serif}}label{{display:block;margin:12px 0}}input,textarea{{width:100%}}textarea{{min-height:160px}}button{{margin-top:16px}}.cover-picker{{margin:12px 0;border:1px solid #ddd;border-radius:8px;padding:12px}}.cover-preview{{display:flex;align-items:center;gap:8px;margin:8px 0;min-height:80px}}.cover-preview img{{max-width:96px;max-height:80px;border-radius:4px}}.cover-empty{{color:#888}}.cover-title{{font-size:13px}}.cover-actions{{margin:8px 0}}.cover-candidates{{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}}.cover-candidate{{border:2px solid #eee;background:#fff;border-radius:6px;padding:4px;cursor:pointer;margin:0}}.cover-candidate img{{max-width:72px;max-height:60px;display:block}}.cover-candidate span{{display:block;font-size:11px;color:#555;max-width:72px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.cover-candidate.active{{border-color:#2563eb}}.cover-search{{display:flex;gap:8px;align-items:center;margin-bottom:8px}}.cover-search input{{flex:1;margin-top:0}}.cover-search button{{margin-top:0}}.cover-clear{{margin-left:8px}}.cover-clear-filter{{font-size:12px}}.cover-pagination{{margin-top:8px}}.cover-pagination a{{margin-right:12px}}.meta-table{{width:100%;border-collapse:collapse}}.meta-table td{{padding:4px 6px;vertical-align:middle;border-bottom:1px solid #f0f0f0}}.meta-table code{{font-size:12px;color:#555}}.meta-table form{{display:flex;gap:6px;margin:0}}.meta-table button{{margin:0}}.meta-add{{display:flex;gap:8px;align-items:center;margin-top:8px}}.meta-add input{{margin:0}}.meta-add button{{margin:0}}</style>
 <body>
 <h1>{title}</h1>
 <p>最小后台骨架：当前保存标题、正文、摘要、slug、状态、类型、评论开关、关联分类标签与特色封面。</p>
@@ -6438,6 +6497,7 @@ fn render_admin_post_form(
   <button type="submit">保存</button>
 </form>
 {revision_section}
+{custom_fields_section}
 <fieldset class="cover-picker">
   <form method="get" action="{page_path}" class="cover-search">
     <input type="text" name="q" value="{cover_keyword}" placeholder="搜索封面图片">
@@ -6518,12 +6578,71 @@ fn render_admin_post_form(
         cover_keyword = cover_keyword,
         cover_clear_link = cover_clear_link,
         revision_section = revision_section,
+        custom_fields_section = custom_fields_section,
         cover_pagination = cover_pagination,
         publish = selected(status == "publish"),
         draft = selected(status == "draft"),
         pending = selected(status == "pending"),
         future = selected(status == "future"),
         scheduled_local = html_escape(&scheduled_local),
+    )
+}
+
+/// 过滤出可编辑的自定义字段（Q22）：`_` 前缀内部键不展示、不可编辑，只由代码维护。
+fn visible_custom_fields(pairs: Vec<(String, String)>) -> Vec<(String, String)> {
+    pairs
+        .into_iter()
+        .filter(|(key, _)| !util::is_protected_meta_key(key))
+        .collect()
+}
+
+/// 文章编辑页的「自定义字段」区块（G-19 / Q22）：列出非 `_` 前缀键，支持逐行改值、删除与新增。
+///
+/// 每个字段行都是独立表单（不与正文表单嵌套）；新建文章尚未落库，只给提示，保存后再添加。
+fn render_custom_fields_section(
+    id: i64,
+    is_new: bool,
+    custom_fields: &[(String, String)],
+) -> String {
+    if is_new {
+        return r#"<fieldset class="cover-picker"><legend>自定义字段</legend><p>保存文章后可添加自定义字段。</p></fieldset>"#
+            .to_string();
+    }
+    let action = html_escape(&format!("/admin/api/posts/{id}/meta"));
+    let rows = custom_fields
+        .iter()
+        .map(|(key, value)| {
+            format!(
+                r#"  <tr><td><code>{key}</code></td><td><form method="post" action="{action}"><input type="hidden" name="action" value="update"><input type="hidden" name="meta_key" value="{key}"><input name="meta_value" value="{value}"><button type="submit">保存</button></form></td><td><form method="post" action="{action}" onsubmit="return confirm('删除该字段？')"><input type="hidden" name="action" value="delete"><input type="hidden" name="meta_key" value="{key}"><button type="submit">删除</button></form></td></tr>"#,
+                key = html_escape(key),
+                value = html_escape(value),
+                action = action,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let table = if custom_fields.is_empty() {
+        r#"  <tr><td colspan="3"><small>暂无自定义字段。</small></td></tr>"#.to_string()
+    } else {
+        rows
+    };
+    format!(
+        r#"<fieldset class="cover-picker" id="custom-fields">
+  <legend>自定义字段（{count}）</legend>
+  <table class="meta-table"><tbody>
+{table}
+  </tbody></table>
+  <form method="post" action="{action}" class="meta-add">
+    <input type="hidden" name="action" value="add">
+    <input name="meta_key" placeholder="字段名">
+    <input name="meta_value" placeholder="值">
+    <button type="submit">添加字段</button>
+  </form>
+  <small>以下划线 <code>_</code> 开头的字段为内部字段，不在此列表展示，也不可编辑（WP <code>is_protected_meta()</code> 口径）。</small>
+</fieldset>"#,
+        count = custom_fields.len(),
+        table = table,
+        action = action,
     )
 }
 
@@ -6537,6 +6656,14 @@ fn not_found_html(message: &str) -> Response {
         html_escape(message)
     );
     (StatusCode::NOT_FOUND, Html(body)).into_response()
+}
+
+fn bad_request_html(message: &str) -> Response {
+    let body = format!(
+        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>400</title><body><h1>400</h1><p>{}</p><p><a href="/admin/posts">返回文章列表</a></p></body></html>"#,
+        html_escape(message)
+    );
+    (StatusCode::BAD_REQUEST, Html(body)).into_response()
 }
 
 fn not_found_json(message: &str) -> Response {
@@ -6856,6 +6983,53 @@ mod tests {
     }
 
     #[test]
+    fn custom_meta_key_validation_follows_wp_protected_prefix() {
+        assert!(util::is_protected_meta_key("_thumbnail_id"));
+        assert!(!util::is_protected_meta_key("seo_title"));
+        assert_eq!(
+            util::validate_custom_meta_key("  seo_title  "),
+            Ok("seo_title".to_string())
+        );
+        assert_eq!(util::validate_custom_meta_key(""), Err("字段名不能为空"));
+        assert_eq!(util::validate_custom_meta_key("   "), Err("字段名不能为空"));
+        assert_eq!(
+            util::validate_custom_meta_key("_internal"),
+            Err("以下划线开头的字段为内部字段，不可编辑")
+        );
+        assert_eq!(
+            util::validate_custom_meta_key("a b"),
+            Err("字段名不能包含空白字符")
+        );
+        assert!(util::validate_custom_meta_key(&"k".repeat(191)).is_ok());
+        assert!(util::validate_custom_meta_key(&"k".repeat(192)).is_err());
+    }
+
+    #[test]
+    fn custom_fields_section_renders_rows_and_add_form_but_not_protected() {
+        let fields = visible_custom_fields(vec![
+            ("seo_title".to_string(), "前端 <b>标题</b>".to_string()),
+            ("_thumbnail_id".to_string(), "7".to_string()),
+        ]);
+        assert_eq!(fields.len(), 1, "内部键不应进入可编辑列表");
+        let html = render_custom_fields_section(7, false, &fields);
+        assert!(html.contains("自定义字段（1）"));
+        assert!(html.contains(r#"name="meta_key" value="seo_title""#));
+        assert!(html.contains(r#"value="前端 &lt;b&gt;标题&lt;/b&gt;""#));
+        assert!(html.contains(r#"action="/admin/api/posts/7/meta""#));
+        assert!(html.contains(r#"name="action" value="delete""#));
+        assert!(html.contains(r#"placeholder="字段名""#));
+        assert!(!html.contains("_thumbnail_id"));
+        assert!(html.contains("is_protected_meta()"));
+    }
+
+    #[test]
+    fn custom_fields_section_asks_to_save_first_on_new_post() {
+        let html = render_custom_fields_section(0, true, &[]);
+        assert!(html.contains("保存文章后可添加自定义字段"));
+        assert!(!html.contains("meta-add"));
+    }
+
+    #[test]
     fn post_form_renders_cover_search_with_keyword() {
         let cover = CoverPickerState {
             candidates: Vec::new(),
@@ -6863,7 +7037,7 @@ mod tests {
             page: 1,
             total_pages: 1,
         };
-        let html = render_admin_post_form(None, None, None, &cover, &[], &[], 480);
+        let html = render_admin_post_form(None, None, None, &cover, &[], &[], 480, &[]);
         assert!(html.contains("name=\"q\""));
         assert!(html.contains("value=\"旅行\""));
         assert!(html.contains("清除筛选"));
@@ -6877,7 +7051,7 @@ mod tests {
             page: 1,
             total_pages: 1,
         };
-        let html = render_admin_post_form(None, None, None, &cover, &[], &[], 480);
+        let html = render_admin_post_form(None, None, None, &cover, &[], &[], 480, &[]);
         assert!(
             html.contains("<option value=\"future\" "),
             "新建页应有「定时」状态"

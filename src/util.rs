@@ -641,6 +641,33 @@ pub fn admin_paged_overflow_location(
     Some(format!("{base}?paged={total_pages}{suffix}"))
 }
 
+/// WP `is_protected_meta()`：以 `_` 开头的 meta key 视为内部键。后台自定义字段
+/// 既不展示也不允许编辑（决策 Q22），内部键只由代码维护（`_thumbnail_id`、
+/// `_wp_attachment_metadata` 等）。
+pub fn is_protected_meta_key(key: &str) -> bool {
+    key.starts_with('_')
+}
+
+/// 校验后台提交的自定义字段键名。口径取 WP 自定义字段框的约束：不能为空、不能带空白、
+/// 不能以下划线开头（内部键）、长度不超过 191 字符（`wp_postmeta.meta_key` 索引安全上限）。
+/// 通过时返回裁剪后的键名。
+pub fn validate_custom_meta_key(raw: &str) -> Result<String, &'static str> {
+    let key = raw.trim();
+    if key.is_empty() {
+        return Err("字段名不能为空");
+    }
+    if is_protected_meta_key(key) {
+        return Err("以下划线开头的字段为内部字段，不可编辑");
+    }
+    if key.chars().any(|c| c.is_whitespace()) {
+        return Err("字段名不能包含空白字符");
+    }
+    if key.chars().count() > 191 {
+        return Err("字段名过长（上限 191 字符）");
+    }
+    Ok(key.to_string())
+}
+
 /// 后台列表分页导航；仅一页时返回空串。`base_path` 为分页链接前缀（不含查询串），
 /// `query_key` 为筛选关键词参数名。
 ///
