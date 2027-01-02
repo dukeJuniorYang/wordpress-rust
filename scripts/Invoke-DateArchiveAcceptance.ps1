@@ -135,10 +135,45 @@ try {
     Assert-True ($paged.StatusCode -eq 200) "每页 1 条时月归档第一页返回 200"
     Assert-True ($paged.Content.Contains("日期归档样本 2027-01-20")) "第一页列出最新一条样本（按 post_date 倒序）"
     Assert-True (-not $paged.Content.Contains("日期归档样本 2027-01-02")) "第一页不含第二页的样本"
-    Assert-True ($paged.Content.Contains("?page=2")) "分页导航出现第 2 页链接（说明 total 为全量 2 条）"
-    $paged2 = Get-Page "/2027/01/?page=2"
-    Assert-True ($paged2.StatusCode -eq 200) "月归档第二页返回 200"
+    Assert-True ($paged.Content.Contains('rel="next" href="/2027/01/page/2/"')) "分页链接走 WP 路径形态 /page/N/ 并带 rel=next"
+    $paged2 = Get-Page "/2027/01/page/2/"
+    Assert-True ($paged2.StatusCode -eq 200) "月归档第二页（/page/2/ 路径形态）返回 200"
     Assert-True ($paged2.Content.Contains("日期归档样本 2027-01-02")) "第二页列出较早的一条样本"
+    Assert-True ($paged2.Content.Contains('rel="prev" href="/2027/01/"')) "第二页的上一页指向归档基路径"
+    # 旧查询串形态保留兼容：301 到路径形态（Get-Page 默认跟随跳转，这里单独看跳转本身）。
+    $legacyStatus = $null
+    $legacyLocation = $null
+    try {
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -MaximumRedirection 0 "$BaseUrl/2027/01/?page=2" | Out-Null
+    } catch {
+        $legacyStatus = $_.Exception.Response.StatusCode.value__
+        $legacyLocation = "$($_.Exception.Response.Headers.Location)"
+    }
+    Assert-True ($legacyStatus -eq 301) "旧形态 /2027/01/?page=2 返回 301"
+    Assert-True ($legacyLocation -eq "/2027/01/page/2/") "301 指向 /2027/01/page/2/（实际 $legacyLocation）"
+
+    # ---------- 3b. 首页分页形态：/page/N/ + rel=next/prev ----------
+    $home1 = Get-Page "/"
+    Assert-True ($home1.Content.Contains('rel="next" href="/page/2/"')) "首页分页链接为 /page/2/ 并带 rel=next"
+    $home2 = Get-Page "/page/2/"
+    Assert-True ($home2.StatusCode -eq 200) "首页第 2 页（路径形态）返回 200"
+    Assert-True ($home2.Content.Contains('rel="prev" href="/"')) "首页第 2 页的上一页指向 /"
+    $legacyHome = $null
+    try {
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -MaximumRedirection 0 "$BaseUrl/?page=2" | Out-Null
+    } catch {
+        $legacyHome = "$($_.Exception.Response.Headers.Location)"
+    }
+    Assert-True ($legacyHome -eq "/page/2/") "首页旧形态 /?page=2 301 到 /page/2/（实际 $legacyHome）"
+
+    # ---------- 3c. 日归档分页：/YYYY/MM/DD/page/N/（5 段路径） ----------
+    $thirdId = Insert-SamplePost "$MarkerSlug-third" "日期归档样本 2027-01-02 补" "2027-01-02 18:00:00"
+    Assert-True (-not [string]::IsNullOrWhiteSpace($thirdId)) "插入当日第二条样本（ID=$thirdId）"
+    $day1 = Get-Page "/2027/01/02/"
+    Assert-True ($day1.Content.Contains('rel="next" href="/2027/01/02/page/2/"')) "日归档分页链接为 /2027/01/02/page/2/"
+    $day2 = Get-Page "/2027/01/02/page/2/"
+    Assert-True ($day2.StatusCode -eq 200) "日归档第 2 页（5 段路径）返回 200"
+    Assert-True ($day2.Content.Contains("日期归档样本 2027-01-02")) "日归档第 2 页仍命中当日样本"
     Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='10' WHERE option_name='posts_per_page';" | Out-Null
 
     # ---------- 4. %tag% 生成与访问 ----------
