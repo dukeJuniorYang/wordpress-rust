@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::AppConfig;
-use crate::models::{AdminUserUpdate, CommentVerdict, NewAdminUser};
+use crate::models::{AdminUserUpdate, CommentNotifyTargets, CommentVerdict, NewAdminUser};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEST_DB_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -3766,4 +3766,79 @@ async fn trash_sweep_only_picks_expired_trash_and_clears_old_spam() {
     for id in [expired, fresh, published] {
         let _ = repo.delete_post_permanently(id).await;
     }
+}
+#[tokio::test]
+async fn comment_notify_targets_returns_post_author_parent_and_commenter() {
+    let repo = sqlite_repo().await;
+    let post = repo
+        .get_post_by_slug("hello-wordpress-rust")
+        .await
+        .expect("文章详情查询失败")
+        .expect("首篇文章应存在");
+    let users = repo.list_admin_users().await.expect("用户列表读取失败");
+    let author_email = users
+        .iter()
+        .find(|user| user.id == post.author_id)
+        .map(|user| user.user_email.clone())
+        .unwrap_or_default();
+    assert!(!author_email.is_empty(), "样例库应有文章作者邮箱");
+
+    let parent_id = repo
+        .create_comment(
+            &CommentWriteRequest {
+                post_id: post.id,
+                author: "父评论者".into(),
+                content: "父级留言".into(),
+                email: Some("parent@example.test".into()),
+                url: None,
+                comment_ip: None,
+                agent: None,
+                user_id: 0,
+                parent_id: 0,
+            },
+            CommentVerdict::Approved,
+        )
+        .await
+        .expect("父评论落库失败");
+    let child_id = repo
+        .create_comment(
+            &CommentWriteRequest {
+                post_id: post.id,
+                author: "子评论者".into(),
+                content: "回复父级留言".into(),
+                email: Some("child@example.test".into()),
+                url: None,
+                comment_ip: None,
+                agent: None,
+                user_id: 0,
+                parent_id,
+            },
+            CommentVerdict::Approved,
+        )
+        .await
+        .expect("子评论落库失败");
+
+    let child_targets = repo
+        .comment_notify_targets(post.id, child_id)
+        .await
+        .expect("收件人查询失败");
+    assert_eq!(child_targets.post_author_email, author_email);
+    assert_eq!(child_targets.parent_author_email, "parent@example.test");
+    assert_eq!(child_targets.commenter_email, "child@example.test");
+    assert_eq!(child_targets.comment_parent, parent_id);
+
+    // 非回复：没有父评论作者。
+    let root_targets = repo
+        .comment_notify_targets(post.id, parent_id)
+        .await
+        .expect("收件人查询失败");
+    assert_eq!(root_targets.parent_author_email, "");
+    assert_eq!(root_targets.comment_parent, 0);
+
+    // 文章 ID 与评论不匹配时返回空快照，不报错。
+    let miss = repo
+        .comment_notify_targets(post.id + 1000, child_id)
+        .await
+        .expect("越界查询失败");
+    assert_eq!(miss, CommentNotifyTargets::default());
 }

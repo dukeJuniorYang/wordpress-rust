@@ -10,9 +10,9 @@ use crate::error::{RepoError, RepoResult};
 use crate::migrations::{self, CURRENT_SCHEMA_VERSION};
 use crate::models::{
     AdminCredential, AdminUserUpdate, AdminUserView, AttachmentRecord, AttachmentSummary,
-    AttachmentUpdateRequest, AttachmentWriteRequest, Author, CommentRow, CommentSummary,
-    CommentVerdict, CommentWriteRequest, NewAdminUser, PostRow, PostWriteRequest, ResetToken,
-    ResetUser, SettingsWriteRequest, SiteOptions, TermSummary, TermWriteRequest,
+    AttachmentUpdateRequest, AttachmentWriteRequest, Author, CommentNotifyTargets, CommentRow,
+    CommentSummary, CommentVerdict, CommentWriteRequest, NewAdminUser, PostRow, PostWriteRequest,
+    ResetToken, ResetUser, SettingsWriteRequest, SiteOptions, TermSummary, TermWriteRequest,
     resolve_author_display, serialize_capabilities, wp_capability_roles,
 };
 use crate::seed::load_seed;
@@ -753,6 +753,14 @@ pub trait Repo: Send + Sync {
     async fn delete_comment(&self, comment_id: i64) -> RepoResult<()>;
     /// 后台按 ID 取评论摘要（供编辑页回显）。
     async fn comment_admin_by_id(&self, comment_id: i64) -> RepoResult<Option<CommentSummary>>;
+    /// 评论通知收件人（G-14）：文章作者邮箱、父评论作者邮箱、评论者邮箱与 `comment_parent`。
+    ///
+    /// 文章行缺失时返回全空快照（不报错）；`users` 与父评论都走 LEFT JOIN，缺失即空串。
+    async fn comment_notify_targets(
+        &self,
+        post_id: i64,
+        comment_id: i64,
+    ) -> RepoResult<CommentNotifyTargets>;
     async fn attachment_by_id(&self, attachment_id: i64) -> RepoResult<Option<AttachmentSummary>>;
     /// 按 ID 取附件完整记录（含元数据 JSON），删除前清点物理文件用；不存在返回 None。
     async fn attachment_record_by_id(
@@ -3656,6 +3664,42 @@ impl Repo for MysqlRepo {
         Ok(row)
     }
 
+    async fn comment_notify_targets(
+        &self,
+        post_id: i64,
+        comment_id: i64,
+    ) -> RepoResult<CommentNotifyTargets> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            SELECT COALESCE(u.user_email, '') AS post_author_email,
+                   COALESCE(pc.comment_author_email, '') AS parent_author_email,
+                   COALESCE(c.comment_author_email, '') AS commenter_email,
+                   CAST(c.comment_parent AS SIGNED) AS comment_parent
+            FROM {comments} c
+            JOIN {posts} p ON p.ID = c.comment_post_ID
+            LEFT JOIN {users} u ON u.ID = p.post_author
+            LEFT JOIN {comments} pc ON pc.comment_ID = c.comment_parent
+            WHERE c.comment_ID = ? AND c.comment_post_ID = ?
+            LIMIT 1
+            "#,
+            comments = self.comments,
+            posts = self.posts,
+            users = self.users,
+        )))
+        .bind(comment_id)
+        .bind(post_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(CommentNotifyTargets::default());
+        };
+        Ok(CommentNotifyTargets {
+            post_author_email: row.try_get("post_author_email")?,
+            parent_author_email: row.try_get("parent_author_email")?,
+            commenter_email: row.try_get("commenter_email")?,
+            comment_parent: row.try_get("comment_parent")?,
+        })
+    }
     async fn attachment_by_id(&self, attachment_id: i64) -> RepoResult<Option<AttachmentSummary>> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
@@ -6165,6 +6209,42 @@ impl Repo for SqliteRepo {
         Ok(total)
     }
 
+    async fn comment_notify_targets(
+        &self,
+        post_id: i64,
+        comment_id: i64,
+    ) -> RepoResult<CommentNotifyTargets> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            SELECT COALESCE(u.user_email, '') AS post_author_email,
+                   COALESCE(pc.comment_author_email, '') AS parent_author_email,
+                   COALESCE(c.comment_author_email, '') AS commenter_email,
+                   CAST(c.comment_parent AS SIGNED) AS comment_parent
+            FROM {comments} c
+            JOIN {posts} p ON p.ID = c.comment_post_ID
+            LEFT JOIN {users} u ON u.ID = p.post_author
+            LEFT JOIN {comments} pc ON pc.comment_ID = c.comment_parent
+            WHERE c.comment_ID = ? AND c.comment_post_ID = ?
+            LIMIT 1
+            "#,
+            comments = self.comments,
+            posts = self.posts,
+            users = self.users,
+        )))
+        .bind(comment_id)
+        .bind(post_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(CommentNotifyTargets::default());
+        };
+        Ok(CommentNotifyTargets {
+            post_author_email: row.try_get("post_author_email")?,
+            parent_author_email: row.try_get("parent_author_email")?,
+            commenter_email: row.try_get("commenter_email")?,
+            comment_parent: row.try_get("comment_parent")?,
+        })
+    }
     async fn attachment_by_id(&self, attachment_id: i64) -> RepoResult<Option<AttachmentSummary>> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"

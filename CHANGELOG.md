@@ -6,6 +6,7 @@
 
 ### 新增
 
+- 通知补全（`docs/17` G-14 闭环）：新增「新用户注册通知管理员」与「评论通过后通知文章作者 + 被回复者」两条链路。注册成功后在 `api_public_register` 组装管理员邮件（收件人 `admin_email`，正文含用户名 / 邮箱 / 后台用户管理链接）；评论通过审核或自动批准时 `notify_comment_authors` 取 repo 新增的 `comment_notify_targets(post_id, comment_id)`（一次查询带回文章作者邮箱、父评论作者邮箱、评论者邮箱与 `comment_parent`）→ `comment_author_recipients()` 去空 / 去重 / 跳过评论者本人 → 按「新评论 / 新回复」两套措辞分别投递。对齐 WP `wp_notify_postauthor()` 与 `wp_new_user_notification( …, 'admin' )`；通知失败只记 warning，不影响注册与审核结果。新增单测 `comment_author_recipients_dedupes_and_skips_commenter`、`comment_author_notify_distinguishes_reply_from_new_comment`、`new_user_notify_carries_login_and_admin_url`、`comment_notify_targets_returns_post_author_parent_and_commenter`。
 - 前台页 head 注入 feed 自动发现（`docs/17` §3.4 偏差修复）：`seo_layer` 对每张前台 200 HTML 追加 `<link rel="alternate" type="application/rss+xml" title="{站点名} &raquo; Feed" href="{home}/feed">`，对齐 WP `feed_links()`，阅读器与浏览器扩展可直接发现订阅地址；站点名先转义再拼 `&raquo;` 实体，标题为空时退化为 `Feed`。新增单测 `feed_alternate_link_declares_site_feed`，`Invoke-FeedAcceptance.ps1` 增 4 项断言（首页声明、指向 `/feed`、标题含「站点名 » Feed」、文章页同样声明）。
 - 附件删除清理别处封面引用（`docs/17` §3.4 偏差 D-3 修复，对齐 WP `wp_delete_attachment()` 的 `delete_metadata`）：`delete_attachment`（Sqlite / MySQL 双侧）在删附件自身 meta 前先按 `meta_key = '_thumbnail_id' AND meta_value = <附件 ID>` 清掉指向该附件的封面引用，被删附件的 `_thumbnail_id` 不再悬空、文章本身不级联删除；新增单测 `attachment_delete_clears_foreign_thumbnail_reference`（直查 `postmeta` 断言引用 1 → 0 且文章存活），`Invoke-MediaDeleteAcceptance.ps1` 增三段断言（预置引用、删除后清零、文章仍在，无可用文章时输出 SKIP）。
 - `/robots.txt` 追加 sitemap 指针（`docs/17` §3.4 偏差 D-2 修复，对齐 `WP_Sitemaps::add_robots()`）：`blog_public=1` 时输出 `User-agent: *` / `Disallow: /admin` / `Sitemap: <home>/sitemap.xml`（host 取 `home` 选项并去尾斜杠），`blog_public=0` 时仍整站 `Disallow: /` 且不给指针；`Invoke-SearchEngineVisibilityAcceptance.ps1` 增三项断言（指针存在、形态正确、所指 sitemap 实际可访问 200）并扩至 22 项。
@@ -102,5 +103,4 @@
 
 ### 新增
 
-- 前台页 head 注入 feed 自动发现（`docs/17` §3.4 偏差修复）：`seo_layer` 对每张前台 200 HTML 追加 `<link rel="alternate" type="application/rss+xml" title="{站点名} &raquo; Feed" href="{home}/feed">`，对齐 WP `feed_links()`，阅读器与浏览器扩展可直接发现订阅地址；站点名先转义再拼 `&raquo;` 实体，标题为空时退化为 `Feed`。新增单测 `feed_alternate_link_declares_site_feed`，`Invoke-FeedAcceptance.ps1` 增 4 项断言（首页声明、指向 `/feed`、标题含「站点名 » Feed」、文章页同样声明）。
 - 首个可用版本；范围见 README 与 `docs/`。

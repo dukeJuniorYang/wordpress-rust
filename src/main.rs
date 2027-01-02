@@ -18,7 +18,8 @@ use axum::{
 use config::{AppConfig, DatabaseBackend};
 use mail::{
     MailConfig, NotificationKind, NullMailer, SmtpMailer, build_comment_approved_notify,
-    build_comment_moderation_notify, build_reset_password_notify, comment_notification_kind,
+    build_comment_author_notify, build_comment_moderation_notify, build_new_user_notify,
+    build_reset_password_notify, comment_author_recipients, comment_notification_kind,
 };
 use models::{
     AdminUserUpdate, AdminUserView, AttachmentRecord, AttachmentSummary, Author, Capability,
@@ -1591,7 +1592,11 @@ async fn api_admin_comment_approve(State(state): State<AppState>, Path(id): Path
         .set_comment_status(id, CommentVerdict::Approved)
         .await
     {
-        Ok(()) => Json(serde_json::json!({ "id": id, "status": "approved" })).into_response(),
+        Ok(()) => {
+            // 审核通过后通知文章作者与被回复者（G-14）；与管理员通知互不替代。
+            notify_comment_authors(&state, id).await;
+            Json(serde_json::json!({ "id": id, "status": "approved" })).into_response()
+        }
         Err(err) => repo_error_response(err),
     }
 }
@@ -2488,13 +2493,45 @@ async fn api_public_register(
         roles: vec!["subscriber".to_string()],
     };
     match state.repo.create_admin_user(&input).await {
-        Ok(_) => Redirect::to("/admin/login").into_response(),
+        Ok(_) => {
+            notify_new_user_registered(&state, &input).await;
+            Redirect::to("/admin/login").into_response()
+        }
         Err(RepoError::Conflict(message)) => (
             StatusCode::CONFLICT,
             Html(render_register_page(Some(&message))),
         )
             .into_response(),
         Err(err) => repo_error_response(err),
+    }
+}
+
+/// 新用户注册后通知站点管理员（G-14，对齐 WP `wp_new_user_notification( $id, null, 'admin' )`）。
+///
+/// 收件人取站点 `admin_email`；为空或通知失败都不影响注册结果，只记 warning。
+async fn notify_new_user_registered(state: &AppState, input: &NewAdminUser) {
+    let Ok(options) = state.repo.site_options().await else {
+        return;
+    };
+    let recipient = options.admin_email.trim();
+    if recipient.is_empty() {
+        return;
+    }
+    let home = options.home.trim().trim_end_matches('/');
+    let admin_url = if home.is_empty() {
+        "/admin/users".to_string()
+    } else {
+        format!("{}/admin/users", home)
+    };
+    let mail = build_new_user_notify(
+        &options.title,
+        &input.user_login,
+        &input.user_email,
+        &admin_url,
+        recipient,
+    );
+    if let Err(err) = state.mailer.send(&mail).await {
+        tracing::warn!(error = %err, "新用户注册通知邮件发送失败");
     }
 }
 
@@ -3211,8 +3248,13 @@ async fn comment_submit(
     );
 
     match state.repo.create_comment(&request, verdict).await {
-        Ok(_) => {
+        Ok(comment_id) => {
             send_comment_notification(&state, &options, &post, &request, verdict).await;
+            // 自动批准（未开审核或历史豁免）时也要通知文章作者与被回复者，对齐 WP 在
+            // `wp_new_comment()` 里直接调用 `wp_notify_postauthor()` 的时机。
+            if verdict.counts_as_approved() {
+                notify_comment_authors(&state, comment_id).await;
+            }
             let target = if verdict.counts_as_approved() {
                 format!("/posts/{}", slug)
             } else {
@@ -3269,6 +3311,49 @@ async fn send_comment_notification(
     };
     if let Err(err) = state.mailer.send(&mail).await {
         tracing::warn!(error = %err, "评论通知邮件发送失败");
+    }
+}
+
+/// 评论通过后的作者通知（G-14，对齐 WP `wp_notify_postauthor()`）。
+///
+/// 收件人取文章作者与父评论作者（去空、去重、跳过评论者本人），文章链接沿用站内
+/// `/posts/{slug}` 形态；任一查询失败都静默返回——通知失败不影响审核结果。
+async fn notify_comment_authors(state: &AppState, comment_id: i64) {
+    let Ok(options) = state.repo.site_options().await else {
+        return;
+    };
+    let Ok(Some(comment)) = state.repo.comment_admin_by_id(comment_id).await else {
+        return;
+    };
+    let Ok(targets) = state
+        .repo
+        .comment_notify_targets(comment.post_id, comment_id)
+        .await
+    else {
+        return;
+    };
+    let Ok(Some(post)) = state.repo.get_post_by_id(comment.post_id).await else {
+        return;
+    };
+    let home = options.home.trim().trim_end_matches('/');
+    let post_url = if home.is_empty() {
+        format!("/posts/{}", post.slug)
+    } else {
+        format!("{}/posts/{}", home, post.slug)
+    };
+    for (recipient, is_reply) in comment_author_recipients(&targets) {
+        let mail = build_comment_author_notify(
+            &options.title,
+            &post.title,
+            &comment.author,
+            &comment.content,
+            &post_url,
+            &recipient,
+            is_reply,
+        );
+        if let Err(err) = state.mailer.send(&mail).await {
+            tracing::warn!(error = %err, "评论作者通知邮件发送失败");
+        }
     }
 }
 
