@@ -50,6 +50,8 @@ $freshPostId = 0
 $hostPostId = 0
 $oldSpamId = 0
 $newSpamId = 0
+$oldTrashId = 0
+$newTrashId = 0
 $trashProbeId = 0
 
 $expiredSlug = "acceptance-$Marker-expired"
@@ -57,6 +59,8 @@ $freshSlug = "acceptance-$Marker-fresh"
 $hostSlug = "acceptance-$Marker-host"
 $oldSpamText = "acceptance-$Marker-old-spam"
 $newSpamText = "acceptance-$Marker-new-spam"
+$oldTrashText = "acceptance-$Marker-old-trash"
+$newTrashText = "acceptance-$Marker-new-trash"
 
 function Assert-True([bool]$condition, [string]$message) {
     if ($condition) {
@@ -152,6 +156,13 @@ try {
     $newSpamId = Get-Scalar "SELECT comment_ID FROM ${TablePrefix}comments WHERE comment_content='$newSpamText' ORDER BY comment_ID DESC LIMIT 1;"
     Assert-True ($oldSpamId -gt 0 -and $newSpamId -gt 0) "两条垃圾评论已落库（id=$oldSpamId / $newSpamId）"
 
+    # 垃圾箱评论（D-4）：comment_approved='trash'，一条 40 天前、一条当天，与 spam 同保留期口径。
+    Invoke-MysqlSql "INSERT INTO ${TablePrefix}comments (comment_post_ID, comment_author, comment_author_email, comment_author_url, comment_author_IP, comment_date, comment_date_gmt, comment_content, comment_approved, comment_agent, comment_type, comment_parent, user_id) VALUES ($hostPostId, '超期垃圾箱', 'old-trash@example.test', '', '127.0.0.1', UTC_TIMESTAMP(), DATE_SUB(UTC_TIMESTAMP(), INTERVAL 40 DAY), '$oldTrashText', 'trash', 'acceptance', 'comment', 0, 0);" | Out-Null
+    Invoke-MysqlSql "INSERT INTO ${TablePrefix}comments (comment_post_ID, comment_author, comment_author_email, comment_author_url, comment_author_IP, comment_date, comment_date_gmt, comment_content, comment_approved, comment_agent, comment_type, comment_parent, user_id) VALUES ($hostPostId, '新垃圾箱', 'new-trash@example.test', '', '127.0.0.1', UTC_TIMESTAMP(), UTC_TIMESTAMP(), '$newTrashText', 'trash', 'acceptance', 'comment', 0, 0);" | Out-Null
+    $oldTrashId = Get-Scalar "SELECT comment_ID FROM ${TablePrefix}comments WHERE comment_content='$oldTrashText' ORDER BY comment_ID DESC LIMIT 1;"
+    $newTrashId = Get-Scalar "SELECT comment_ID FROM ${TablePrefix}comments WHERE comment_content='$newTrashText' ORDER BY comment_ID DESC LIMIT 1;"
+    Assert-True ($oldTrashId -gt 0 -and $newTrashId -gt 0) "两条垃圾箱评论已落库（id=$oldTrashId / $newTrashId）"
+
     # 5. 触发一轮清理
     $first = Invoke-Sweep
     Assert-True ($null -ne $first) "清理端点返回 JSON 结果"
@@ -192,6 +203,11 @@ try {
         Assert-True ($oldSpamGone -eq 0) "超期垃圾评论已被删除"
         Assert-True ($newSpamKept -eq 1) "当天垃圾评论保留（只按保留期判定）"
 
+        $oldTrashGone = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}comments WHERE comment_ID=$oldTrashId;"
+        $newTrashKept = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}comments WHERE comment_ID=$newTrashId;"
+        Assert-True ($oldTrashGone -eq 0) "超期垃圾箱评论已被删除（与 spam 同保留期口径）"
+        Assert-True ($newTrashKept -eq 1) "当天垃圾箱评论保留"
+
         # 6. 幂等：再跑一轮不应再删任何东西
         $second = Invoke-Sweep
         Assert-True ($second.posts -eq 0 -and $second.comments -eq 0) "第二轮清理幂等（posts=$($second.posts), comments=$($second.comments)）"
@@ -207,7 +223,7 @@ try {
     if ($hostPostId -gt 0) {
         Invoke-MysqlSql "DELETE FROM ${TablePrefix}comments WHERE comment_post_ID=$hostPostId;" | Out-Null
     }
-    foreach ($id in @($oldSpamId, $newSpamId)) {
+    foreach ($id in @($oldSpamId, $newSpamId, $oldTrashId, $newTrashId)) {
         if ($id -gt 0) {
             Invoke-MysqlSql "DELETE FROM ${TablePrefix}comments WHERE comment_ID=$id;" | Out-Null
         }
@@ -220,7 +236,7 @@ try {
 
 # 8. 基线回退核验
 $residualPosts = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}posts WHERE post_name IN ('$expiredSlug', '$freshSlug', '$hostSlug');"
-$residualComments = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}comments WHERE comment_content IN ('$oldSpamText', '$newSpamText');"
+$residualComments = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}comments WHERE comment_content IN ('$oldSpamText', '$newSpamText', '$oldTrashText', '$newTrashText');"
 Assert-True ($residualPosts -eq 0) "临时文章无残留"
 Assert-True ($residualComments -eq 0) "临时评论无残留"
 

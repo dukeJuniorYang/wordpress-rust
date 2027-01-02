@@ -648,8 +648,8 @@ pub trait Repo: Send + Sync {
     async fn delete_post_permanently(&self, post_id: i64) -> RepoResult<()>;
     /// 回收站里超过 `days` 天仍未恢复的文章 ID（按 `post_modified_gmt` 判定，G-17）。
     async fn list_expired_trash_ids(&self, days: i64) -> RepoResult<Vec<i64>>;
-    /// 删除超过 `days` 天的垃圾评论，返回删除条数（G-17）。
-    async fn delete_expired_spam_comments(&self, days: i64) -> RepoResult<i64>;
+    /// 删除超过 `days` 天的垃圾与垃圾箱评论（`comment_approved` 为 `spam` / `trash`），返回删除条数（G-17 / D-4）。
+    async fn delete_expired_junk_comments(&self, days: i64) -> RepoResult<i64>;
     /// 到点自动发布：把 `post_type='post'`、`post_status='future'` 且 `post_date <= now` 的文章
     /// 转成 `publish`，返回本次转换条数。
     ///
@@ -743,9 +743,10 @@ pub trait Repo: Send + Sync {
     ) -> RepoResult<Vec<CommentSummary>>;
     /// 后台评论计数，过滤口径与 [`Self::list_admin_comments`] 一致。
     async fn count_admin_comments(&self, approved: Option<&str>) -> RepoResult<i64>;
-    /// 后台审核评论：`approved=true` 批准（待审→已审，文章计数 +1），`false` 驳回（已审→待审，计数 -1）；
-    /// 状态未变时幂等不重复计数；仅作用于普通评论（`comment_type='comment'`），不存在返回 404。
-    async fn set_comment_approved(&self, comment_id: i64, approved: bool) -> RepoResult<()>;
+    /// 后台改写评论审核状态（对齐 WP `wp_set_comment_status()`）：目标是 [`CommentVerdict`] 的落库值，
+    /// 文章 `comment_count` 按「当前是否为已批准 → 目标是否为已批准」的差值调整 +1 / -1（其余转换不动计数）；
+    /// 状态未变时幂等；仅作用于普通评论（`comment_type='comment'`），不存在返回 404。
+    async fn set_comment_status(&self, comment_id: i64, verdict: CommentVerdict) -> RepoResult<()>;
     /// 后台编辑评论：回写作者与内容；仅普通评论，不存在返回 404。
     async fn update_comment(&self, comment_id: i64, author: &str, content: &str) -> RepoResult<()>;
     /// 永久删除评论；删除已批准评论时同步回退文章 `comment_count`；仅普通评论，不存在返回 404。
@@ -3507,8 +3508,8 @@ impl Repo for MysqlRepo {
         Ok(total)
     }
 
-    async fn set_comment_approved(&self, comment_id: i64, approved: bool) -> RepoResult<()> {
-        let target = if approved { "1" } else { "0" };
+    async fn set_comment_status(&self, comment_id: i64, verdict: CommentVerdict) -> RepoResult<()> {
+        let target = verdict.as_db_str();
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT CAST(c.comment_post_ID AS SIGNED) AS post_id, c.comment_approved AS approved,
@@ -3534,6 +3535,12 @@ impl Repo for MysqlRepo {
         if current == target {
             return Ok(());
         }
+        // 计数只跟「是否已批准」相关：spam / trash / 待审 之间互转不动 comment_count。
+        let delta: i64 = match (current == "1", verdict.counts_as_approved()) {
+            (false, true) => 1,
+            (true, false) => -1,
+            _ => 0,
+        };
 
         let mut tx = self.pool.begin().await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -3545,21 +3552,16 @@ impl Repo for MysqlRepo {
         .execute(&mut *tx)
         .await?;
 
-        let count_sql = if approved {
-            format!(
-                "UPDATE {posts} SET comment_count = comment_count + 1 WHERE ID = ?",
+        if delta != 0 {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {posts} SET comment_count = comment_count + ? WHERE ID = ?",
                 posts = self.posts
-            )
-        } else {
-            format!(
-                "UPDATE {posts} SET comment_count = comment_count - 1 WHERE ID = ?",
-                posts = self.posts
-            )
-        };
-        sqlx::query(sqlx::AssertSqlSafe(count_sql))
+            )))
+            .bind(delta)
             .bind(post_id)
             .execute(&mut *tx)
             .await?;
+        }
 
         tx.commit().await?;
         Ok(())
@@ -4140,10 +4142,10 @@ impl Repo for MysqlRepo {
         Ok(ids)
     }
 
-    async fn delete_expired_spam_comments(&self, days: i64) -> RepoResult<i64> {
+    async fn delete_expired_junk_comments(&self, days: i64) -> RepoResult<i64> {
         let cutoff = utc_datetime_days_ago(days);
         let result = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM {comments} WHERE comment_approved = 'spam' AND comment_date_gmt < ? \
+            "DELETE FROM {comments} WHERE comment_approved IN ('spam', 'trash') AND comment_date_gmt < ? \
              AND comment_date_gmt > '1971-01-01 00:00:00'",
             comments = self.comments,
         )))
@@ -6536,8 +6538,8 @@ impl Repo for SqliteRepo {
         Ok(total)
     }
 
-    async fn set_comment_approved(&self, comment_id: i64, approved: bool) -> RepoResult<()> {
-        let target = if approved { "1" } else { "0" };
+    async fn set_comment_status(&self, comment_id: i64, verdict: CommentVerdict) -> RepoResult<()> {
+        let target = verdict.as_db_str();
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT CAST(c.comment_post_ID AS SIGNED) AS post_id, c.comment_approved AS approved,
@@ -6563,6 +6565,12 @@ impl Repo for SqliteRepo {
         if current == target {
             return Ok(());
         }
+        // 计数只跟「是否已批准」相关：spam / trash / 待审 之间互转不动 comment_count。
+        let delta: i64 = match (current == "1", verdict.counts_as_approved()) {
+            (false, true) => 1,
+            (true, false) => -1,
+            _ => 0,
+        };
 
         let mut tx = self.pool.begin().await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -6574,21 +6582,16 @@ impl Repo for SqliteRepo {
         .execute(&mut *tx)
         .await?;
 
-        let count_sql = if approved {
-            format!(
-                "UPDATE {posts} SET comment_count = comment_count + 1 WHERE ID = ?",
+        if delta != 0 {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE {posts} SET comment_count = comment_count + ? WHERE ID = ?",
                 posts = self.posts
-            )
-        } else {
-            format!(
-                "UPDATE {posts} SET comment_count = comment_count - 1 WHERE ID = ?",
-                posts = self.posts
-            )
-        };
-        sqlx::query(sqlx::AssertSqlSafe(count_sql))
+            )))
+            .bind(delta)
             .bind(post_id)
             .execute(&mut *tx)
             .await?;
+        }
 
         tx.commit().await?;
         Ok(())
@@ -7003,10 +7006,10 @@ impl Repo for SqliteRepo {
         Ok(ids)
     }
 
-    async fn delete_expired_spam_comments(&self, days: i64) -> RepoResult<i64> {
+    async fn delete_expired_junk_comments(&self, days: i64) -> RepoResult<i64> {
         let cutoff = utc_datetime_days_ago(days);
         let result = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM {comments} WHERE comment_approved = 'spam' AND comment_date_gmt < ? \
+            "DELETE FROM {comments} WHERE comment_approved IN ('spam', 'trash') AND comment_date_gmt < ? \
              AND comment_date_gmt > '1971-01-01 00:00:00'",
             comments = self.comments,
         )))

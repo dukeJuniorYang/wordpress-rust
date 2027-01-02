@@ -753,6 +753,10 @@ pub struct CommentEditRequest {
 }
 
 /// 评论审核落库状态，对齐 WP `comment_approved` 取值。
+///
+/// `Trash`（`comment_approved='trash'`）不由自动判定产生——WP 里只有后台
+/// `wp_trash_comment()` 会写这个值，自动判定链路（`check_comment()`）只会给出
+/// 已批准 / 待审 / 垃圾三种结果，故 [`decide_comment_verdict`] 不返回该变体。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommentVerdict {
     /// 已批准（`comment_approved='1'`），计入文章评论计数。
@@ -761,6 +765,8 @@ pub enum CommentVerdict {
     Pending,
     /// 垃圾（`comment_approved='spam'`），不计入计数。
     Spam,
+    /// 垃圾箱（`comment_approved='trash'`），仅由后台手动移入，不计入计数。
+    Trash,
 }
 
 impl CommentVerdict {
@@ -770,6 +776,7 @@ impl CommentVerdict {
             Self::Approved => "1",
             Self::Pending => "0",
             Self::Spam => "spam",
+            Self::Trash => "trash",
         }
     }
 

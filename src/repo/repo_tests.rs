@@ -403,7 +403,7 @@ async fn pending_comment_does_not_increment_count_and_history_reflects_approval(
     );
 
     // 批准后该作者进入已批准历史，可供后续豁免判定使用。
-    repo.set_comment_approved(pending_id, true)
+    repo.set_comment_status(pending_id, CommentVerdict::Approved)
         .await
         .expect("批准失败");
     assert!(
@@ -700,7 +700,7 @@ async fn approve_pending_comment_increments_post_count() {
         .expect("文章应存在");
     let count_before = post_before.comment_count;
 
-    repo.set_comment_approved(target.id, true)
+    repo.set_comment_status(target.id, CommentVerdict::Approved)
         .await
         .expect("批准评论失败");
 
@@ -736,7 +736,7 @@ async fn unapprove_approved_comment_decrements_post_count() {
         .expect("文章应存在");
     let count_before = post_before.comment_count;
 
-    repo.set_comment_approved(target.id, false)
+    repo.set_comment_status(target.id, CommentVerdict::Pending)
         .await
         .expect("驳回评论失败");
 
@@ -772,7 +772,7 @@ async fn approve_is_idempotent_when_already_approved() {
         .expect("文章应存在");
     let count_before = post_before.comment_count;
 
-    repo.set_comment_approved(target.id, true)
+    repo.set_comment_status(target.id, CommentVerdict::Approved)
         .await
         .expect("重复批准失败");
 
@@ -788,9 +788,105 @@ async fn approve_is_idempotent_when_already_approved() {
 }
 
 #[tokio::test]
+async fn trash_comment_decrements_count_and_untrash_returns_to_pending() {
+    let repo = sqlite_repo().await;
+    let approved = repo
+        .list_admin_comments(Some("1"), 10, 0)
+        .await
+        .expect("已审列表读取失败");
+    let target = approved.first().expect("样例库应有已审评论");
+    let count_before = repo
+        .get_post_by_id(target.post_id)
+        .await
+        .expect("文章回读失败")
+        .expect("文章应存在")
+        .comment_count;
+
+    // 已批准 → 垃圾箱：落 `trash`，文章计数 -1（对齐 WP `wp_trash_comment()`）。
+    repo.set_comment_status(target.id, CommentVerdict::Trash)
+        .await
+        .expect("移入垃圾箱失败");
+    let trashed = repo
+        .list_admin_comments(Some("trash"), 50, 0)
+        .await
+        .expect("垃圾箱列表读取失败");
+    let after = trashed
+        .iter()
+        .find(|c| c.id == target.id)
+        .expect("移入后应进入垃圾箱列表");
+    assert_eq!(after.approved, "trash");
+    let count_after = repo
+        .get_post_by_id(target.post_id)
+        .await
+        .expect("文章回读失败")
+        .expect("文章应存在")
+        .comment_count;
+    assert_eq!(
+        count_after,
+        count_before - 1,
+        "移入垃圾箱应扣减文章评论计数"
+    );
+
+    // 垃圾箱 → 待审（还原）：落 `0`，计数不再变动（对齐 WP `wp_untrash_comment()` 回到待审）。
+    repo.set_comment_status(target.id, CommentVerdict::Pending)
+        .await
+        .expect("还原失败");
+    let pending = repo
+        .list_admin_comments(Some("0"), 50, 0)
+        .await
+        .expect("待审列表读取失败");
+    assert!(
+        pending.iter().any(|c| c.id == target.id),
+        "还原后应回到待审列表"
+    );
+    let count_restored = repo
+        .get_post_by_id(target.post_id)
+        .await
+        .expect("文章回读失败")
+        .expect("文章应存在")
+        .comment_count;
+    assert_eq!(count_restored, count_after, "还原为待审不应回补计数");
+}
+
+#[tokio::test]
+async fn expired_trash_comment_is_removed_by_junk_cleanup() {
+    let repo = sqlite_repo().await;
+    let approved = repo
+        .list_admin_comments(Some("1"), 10, 0)
+        .await
+        .expect("已审列表读取失败");
+    let comment_id = approved.first().expect("样例库应有已审评论").id;
+    repo.set_comment_status(comment_id, CommentVerdict::Trash)
+        .await
+        .expect("移入垃圾箱失败");
+    // 落库时间提前到 2025-12-01，远超 30 天保留期（保留期从 `comment_date_gmt` 起算）。
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {} SET comment_date_gmt = '2025-12-01 00:00:00' WHERE comment_ID = ?",
+        repo.comments
+    )))
+    .bind(comment_id)
+    .execute(&repo.pool)
+    .await
+    .expect("回写评论时间失败");
+
+    let removed = repo
+        .delete_expired_junk_comments(30)
+        .await
+        .expect("清理垃圾箱评论失败");
+    assert!(removed >= 1, "超期垃圾箱评论应被清理（实际 {removed}）");
+    let left = repo
+        .comment_admin_by_id(comment_id)
+        .await
+        .expect("评论回读失败");
+    assert!(left.is_none(), "清理后评论不应再存在");
+}
+
+#[tokio::test]
 async fn approve_missing_comment_returns_not_found() {
     let repo = sqlite_repo().await;
-    let result = repo.set_comment_approved(999999, true).await;
+    let result = repo
+        .set_comment_status(999999, CommentVerdict::Approved)
+        .await;
     assert!(matches!(result, Err(RepoError::NotFound(_))));
 }
 
@@ -3647,7 +3743,7 @@ async fn trash_sweep_only_picks_expired_trash_and_clears_old_spam() {
     .expect("改评论时间失败");
 
     let removed = repo
-        .delete_expired_spam_comments(30)
+        .delete_expired_junk_comments(30)
         .await
         .expect("垃圾评论清理失败");
     assert_eq!(removed, 1, "只应删除超过 30 天的垃圾评论");
