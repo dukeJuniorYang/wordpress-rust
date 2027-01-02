@@ -1272,6 +1272,7 @@ async fn admin_post_list_page(
                 total_pages,
                 &suffix,
                 offset_minutes,
+                recycle_bin_enabled(state.empty_trash_days),
             ))
             .into_response()
         }
@@ -1282,8 +1283,8 @@ async fn admin_post_list_page(
 /// 手动触发一轮回收站 / 垃圾评论清理（G-17 的可控入口，也是自动化验收的触发点）。
 ///
 /// 自动清理走请求触发的节流口径（`trash_sweep::sweep_tick`），一小时一轮，自动化里等不到；
-/// 这里提供显式触发 `POST /admin/api/maintenance/sweep`。`EMPTY_TRASH_DAYS=0`（永不清理）
-/// 时直接返回 0，不执行任何删除，与中间件口径一致。
+/// 这里提供显式触发 `POST /admin/api/maintenance/sweep`。`EMPTY_TRASH_DAYS=0` 表示回收站被禁用
+/// （移入即永久删除，不会产生 `trash` 状态），此时直接返回 `skipped`，与中间件口径一致。
 async fn api_admin_sweep(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let days = state.empty_trash_days;
     let wants_json = headers
@@ -1364,7 +1365,7 @@ async fn api_admin_posts_bulk(
     let mut failed: Vec<i64> = Vec::new();
     for id in &ids {
         let outcome = match action.as_str() {
-            "trash" => state.repo.trash_post(*id).await,
+            "trash" => trash_or_delete_post(&state, *id).await.map(|_| ()),
             "restore" => state.repo.restore_post(*id).await,
             "delete" => state.repo.delete_post_permanently(*id).await,
             "sticky" => state.repo.set_sticky(*id, true).await,
@@ -1816,9 +1817,30 @@ async fn api_admin_post_quick_edit(
     }
 }
 
+/// `EMPTY_TRASH_DAYS=0` 表示禁用回收站（对齐 WP `wp_trash_post()` 的前置判断）。
+///
+/// WP 的 `wp_trash_post()` 在 `EMPTY_TRASH_DAYS` 为 0 时直接转 `wp_delete_post( $post_id, true )`，
+/// 不产生 `trash` 状态；本项目沿用同一语义，判定抽成纯函数便于单测。
+const fn recycle_bin_enabled(empty_trash_days: i64) -> bool {
+    empty_trash_days > 0
+}
+
+/// 按站点配置执行「移入回收站」：回收站启用时置 `trash`，禁用（`EMPTY_TRASH_DAYS=0`）时永久删除。
+///
+/// 返回实际操作（`trashed` / `deleted`），供接口回显与批量统计区分。
+async fn trash_or_delete_post(state: &AppState, post_id: i64) -> RepoResult<&'static str> {
+    if recycle_bin_enabled(state.empty_trash_days) {
+        state.repo.trash_post(post_id).await?;
+        Ok("trashed")
+    } else {
+        state.repo.delete_post_permanently(post_id).await?;
+        Ok("deleted")
+    }
+}
+
 async fn api_admin_post_trash(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
-    match state.repo.trash_post(id).await {
-        Ok(()) => Json(serde_json::json!({ "id": id, "status": "trashed" })).into_response(),
+    match trash_or_delete_post(&state, id).await {
+        Ok(status) => Json(serde_json::json!({ "id": id, "status": status })).into_response(),
         Err(err) => repo_error_response(err),
     }
 }
@@ -4905,6 +4927,7 @@ fn render_admin_post_list(
     total_pages: i64,
     suffix: &str,
     offset_minutes: i32,
+    recycle_bin: bool,
 ) -> String {
     let post_type = filter.post_type.as_str();
     let status_label = filter.status.as_deref().unwrap_or("all");
@@ -4940,10 +4963,18 @@ fn render_admin_post_list(
   </form>"#,
                 id = post.id,
             )
-        } else {
+        } else if recycle_bin {
             format!(
                 r#"<form method="post" action="/admin/api/posts/{id}/trash" style="display:inline" onsubmit="return confirm('确认移入回收站？')">
     <button type="submit">移入回收站</button>
+  </form>"#,
+                id = post.id,
+            )
+        } else {
+            // 回收站被禁用（`EMPTY_TRASH_DAYS=0`）时按钮即永久删除，文案与确认语对齐实际效果。
+            format!(
+                r#"<form method="post" action="/admin/api/posts/{id}/trash" style="display:inline" onsubmit="return confirm('回收站已禁用（EMPTY_TRASH_DAYS=0），确认永久删除？此操作不可恢复！')">
+    <button type="submit">永久删除</button>
   </form>"#,
                 id = post.id,
             )
@@ -4976,7 +5007,7 @@ fn render_admin_post_list(
     }
     let pagination = post_pagination_links("/admin/posts", page, total_pages, suffix);
     let filters = render_admin_post_filters(filter, authors, terms);
-    let bulk = render_admin_post_bulk_actions(filter, suffix);
+    let bulk = render_admin_post_bulk_actions(filter, suffix, recycle_bin);
 
     format!(
         r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>后台文章列表</title>
@@ -5110,8 +5141,20 @@ fn render_admin_post_filters(
 }
 
 /// 后台文章列表的批量操作条（G-10）：勾选行后按 `action` 一次性提交到 `/admin/api/posts/bulk`。
-fn render_admin_post_bulk_actions(filter: &AdminPostFilter, suffix: &str) -> String {
+///
+/// `recycle_bin` 为 false（`EMPTY_TRASH_DAYS=0`，回收站禁用）时批量「移入回收站」实际是永久删除，
+/// 下拉文案同步改成「永久删除（回收站已禁用）」，避免与下面的 `delete` 项混淆。
+fn render_admin_post_bulk_actions(
+    filter: &AdminPostFilter,
+    suffix: &str,
+    recycle_bin: bool,
+) -> String {
     let _ = filter;
+    let trash_option = if recycle_bin {
+        r#"<option value="trash">移入回收站</option>"#.to_string()
+    } else {
+        r#"<option value="trash">永久删除（回收站已禁用）</option>"#.to_string()
+    };
     let submit_script = "var v=[];document.querySelectorAll('.bulk-id').forEach(function(b){if(b.checked){v.push(b.value)}});\
 if(v.length===0){alert('请先勾选要处理的文章');return false;}\
 document.getElementById('bulk-ids').value=v.join(',');\
@@ -5121,7 +5164,7 @@ return confirm('确认对勾选的 '+v.length+' 篇文章执行批量操作？')
   onsubmit="{submit_script}">
   批量操作：
   <select name="action">
-    <option value="trash">移入回收站</option>
+    {trash_option}
     <option value="restore">从回收站恢复</option>
     <option value="delete">永久删除</option>
     <option value="sticky">置顶</option>
@@ -5133,6 +5176,7 @@ return confirm('确认对勾选的 '+v.length+' 篇文章执行批量操作？')
   <small>先在上表勾选目标文章</small>
 </form>"#,
         submit_script = submit_script,
+        trash_option = trash_option,
         suffix = html_escape(suffix),
     )
 }
@@ -6374,6 +6418,7 @@ mod tests {
             1,
             "",
             480,
+            true,
         );
         assert!(
             admin.contains("2027-01-02 04:00:00"),
@@ -6390,6 +6435,7 @@ mod tests {
             1,
             "",
             0,
+            true,
         );
         assert!(
             admin_utc.contains("2027-01-01 20:00:00"),
@@ -7081,14 +7127,38 @@ mod tests {
             post_type: "post".to_string(),
             ..Default::default()
         };
-        let bulk = render_admin_post_bulk_actions(&filter, "&status=draft");
+        let bulk = render_admin_post_bulk_actions(&filter, "&status=draft", true);
         assert!(bulk.contains(r#"action="/admin/api/posts/bulk""#));
         assert!(bulk.contains(r#"name="action""#));
         assert!(bulk.contains(r#"value="trash""#));
+        assert!(bulk.contains("移入回收站"));
         assert!(bulk.contains(r#"value="restore""#));
         assert!(bulk.contains(r#"value="delete""#));
         assert!(bulk.contains(r#"id="bulk-ids""#));
         assert!(bulk.contains("status=draft"), "批量操作需带回列表筛选");
+    }
+
+    #[test]
+    fn recycle_bin_disabled_switches_trash_to_permanent_delete() {
+        // 对齐 WP `wp_trash_post()`：`EMPTY_TRASH_DAYS=0` 时回收站被禁用，移入即永久删除。
+        assert!(recycle_bin_enabled(30));
+        assert!(recycle_bin_enabled(1));
+        assert!(!recycle_bin_enabled(0));
+        assert!(!recycle_bin_enabled(-1));
+
+        let filter = AdminPostFilter {
+            post_type: "post".to_string(),
+            ..Default::default()
+        };
+        let bulk_off = render_admin_post_bulk_actions(&filter, "", false);
+        assert!(
+            bulk_off.contains("永久删除（回收站已禁用）"),
+            "禁用回收站时批量下拉需改文案"
+        );
+        assert!(
+            !bulk_off.contains(">移入回收站</option>"),
+            "禁用回收站时不应再出现「移入回收站」文案"
+        );
     }
 
     #[test]
