@@ -751,7 +751,49 @@ fn canonical_href(home: &str, path: &str) -> String {
     if trimmed.is_empty() {
         return format!("{home}/");
     }
+    // 目录型路径统一补尾斜杠（对齐 WP pretty permalink 的 `/%postname%/`），文件型与
+    // 无带斜杠路由的端点保持原形，否则 canonical 会指向 404。
+    if directory_style_url(trimmed) {
+        return format!("{home}{trimmed}/");
+    }
     format!("{home}{trimmed}")
+}
+
+/// 规范化后的路径是否按目录型 URL 处理（需要尾斜杠）。
+///
+/// 排除三类：
+/// - 文件型：末段含 `.`（`/sitemap.xml`、`/robots.txt`、`/wp-content/uploads/a.jpg`）；
+/// - 日期归档：各段均为纯数字（`/2027`、`/2027/01/02`）——本项目的日期 301 与
+///   `sitemap.xml` 都用无尾斜杠形态，保持一致；
+/// - 无带斜杠路由的端点：`/attachment/{id}`、`/posts/{slug}`、`/register`、
+///   `/forgot-password`、`/reset-password`、`/feed`。
+fn directory_style_url(path: &str) -> bool {
+    let segments: Vec<&str> = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let Some(last) = segments.last() else {
+        return false;
+    };
+    if last.contains('.') {
+        return false;
+    }
+    if segments
+        .iter()
+        .all(|segment| segment.chars().all(|ch| ch.is_ascii_digit()))
+    {
+        return false;
+    }
+    const FILE_LIKE_ENDPOINTS: [&str; 6] = [
+        "attachment",
+        "posts",
+        "register",
+        "forgot-password",
+        "reset-password",
+        "feed",
+    ];
+    !FILE_LIKE_ENDPOINTS.contains(&segments[0])
 }
 
 /// 后台写请求携带 CSRF 令牌的请求头（与 WP 的 `X-WP-Nonce` 同口径）。
@@ -4095,9 +4137,10 @@ fn term_url(options: &SiteOptions, taxonomy: &str, slug: &str) -> String {
     let base = match taxonomy {
         "category" => &options.category_base,
         "post_tag" => &options.tag_base,
-        _ => return format!("{home}/term/{slug}"),
+        _ => return format!("{home}/term/{slug}/"),
     };
-    format!("{home}/{base}/{slug}")
+    // 术语归档与文章一致按 WP 形态带尾斜杠。
+    format!("{home}/{base}/{slug}/")
 }
 
 fn render_term_list(payload: &serde_json::Value, offset_minutes: i32) -> String {
@@ -6585,7 +6628,7 @@ mod tests {
         };
         assert_eq!(
             post_url(&options, &post, &category_terms(), "duke"),
-            "http://localhost/2027/1/2/permalink-tz-sample",
+            "http://localhost/2027/1/2/permalink-tz-sample/",
             "日期段应使用站点本地日期（月/日不补零）"
         );
 
@@ -6595,7 +6638,7 @@ mod tests {
         };
         assert_eq!(
             post_url(&utc_options, &post, &category_terms(), "duke"),
-            "http://localhost/2027/1/1/permalink-tz-sample"
+            "http://localhost/2027/1/1/permalink-tz-sample/"
         );
         // 生成后的链接能被同一套结构解析回 slug，保证日期型结构可访问。
         assert_eq!(
@@ -6657,7 +6700,7 @@ mod tests {
         let item = to_list_item(&options, &post, "作者".to_string(), "duke", terms, None);
         assert_eq!(
             item.url,
-            "http://localhost/2027/news/duke/term-permalink-sample"
+            "http://localhost/2027/news/duke/term-permalink-sample/"
         );
         // 同一套结构能把生成的链接解析回 slug（四段路由 /{a}/{b}/{c}/{d} 负责）。
         assert_eq!(
@@ -7278,20 +7321,41 @@ mod tests {
     }
 
     #[test]
-    fn canonical_href_collapses_slashes_and_drops_trailing_slash() {
+    fn canonical_href_collapses_slashes_and_adds_trailing_slash() {
         let home = "http://localhost:8080/";
         assert_eq!(
             canonical_href(home, "/category//news/"),
-            "http://localhost:8080/category/news"
+            "http://localhost:8080/category/news/"
         );
         assert_eq!(canonical_href(home, "/"), "http://localhost:8080/");
         assert_eq!(
+            canonical_href(home, "/hello-world"),
+            "http://localhost:8080/hello-world/",
+            "文章型路径补尾斜杠"
+        );
+        assert_eq!(
             canonical_href("http://localhost:8080", "/2027/01/02"),
-            "http://localhost:8080/2027/01/02"
+            "http://localhost:8080/2027/01/02",
+            "日期归档维持无尾斜杠形态"
+        );
+        assert_eq!(
+            canonical_href("http://localhost:8080", "/sitemap.xml"),
+            "http://localhost:8080/sitemap.xml",
+            "文件型不加斜杠"
+        );
+        assert_eq!(
+            canonical_href("http://localhost:8080", "/attachment/5"),
+            "http://localhost:8080/attachment/5",
+            "无带斜杠路由的端点不加斜杠"
+        );
+        assert_eq!(
+            canonical_href("http://localhost:8080", "/feed"),
+            "http://localhost:8080/feed",
+            "feed 不加斜杠"
         );
         assert_eq!(
             canonical_href("", "/hello-world"),
-            "/hello-world",
+            "/hello-world/",
             "home 为空时退化为纯路径"
         );
     }

@@ -373,7 +373,9 @@ pub fn build_post_permalink(
     if path.is_empty() {
         format!("{home}?p={post_id}")
     } else {
-        format!("{home}/{path}")
+        // WP `get_permalink()` 在 pretty permalink 下以 `/` 结尾（`/%postname%/`），
+        // 这里统一补尾斜杠；带查询串的 `?p=` 形态不动。
+        format!("{home}/{path}/")
     }
 }
 
@@ -1094,7 +1096,7 @@ mod slug_tests {
             "duke",
             "topic",
         );
-        assert_eq!(url, "http://localhost/hello-world");
+        assert_eq!(url, "http://localhost/hello-world/");
     }
 
     #[test]
@@ -1139,7 +1141,7 @@ mod slug_tests {
             "duke",
             "topic",
         );
-        assert_eq!(url, "http://localhost/2026/1/5/hello-world");
+        assert_eq!(url, "http://localhost/2026/1/5/hello-world/");
     }
 
     #[test]
@@ -1154,7 +1156,7 @@ mod slug_tests {
             "duke",
             "topic",
         );
-        assert_eq!(url, "http://localhost/9");
+        assert_eq!(url, "http://localhost/9/");
     }
 
     #[test]
@@ -1169,7 +1171,7 @@ mod slug_tests {
             "duke",
             "topic",
         );
-        assert_eq!(url, "http://localhost/2026/foo-bar");
+        assert_eq!(url, "http://localhost/2026/foo-bar/");
     }
 
     #[test]
@@ -1186,7 +1188,7 @@ mod slug_tests {
                 "duke",
                 "topic",
             ),
-            "http://localhost/news/hello-world"
+            "http://localhost/news/hello-world/"
         );
         assert_eq!(
             build_post_permalink(
@@ -1199,7 +1201,7 @@ mod slug_tests {
                 "duke",
                 "topic",
             ),
-            "http://localhost/duke/hello-world"
+            "http://localhost/duke/hello-world/"
         );
         // 日期 + 分类 + slug，以及四段全标签混排。
         assert_eq!(
@@ -1213,7 +1215,7 @@ mod slug_tests {
                 "duke",
                 "topic",
             ),
-            "http://localhost/2026/news/hello-world"
+            "http://localhost/2026/news/hello-world/"
         );
         assert_eq!(
             build_post_permalink(
@@ -1226,7 +1228,7 @@ mod slug_tests {
                 "duke",
                 "topic",
             ),
-            "http://localhost/2026/1/duke/hello-world"
+            "http://localhost/2026/1/duke/hello-world/"
         );
     }
 
@@ -1244,7 +1246,7 @@ mod slug_tests {
                 "   ",
                 "topic",
             ),
-            "http://localhost/uncategorized/author/hello-world"
+            "http://localhost/uncategorized/author/hello-world/"
         );
     }
 
@@ -1550,7 +1552,7 @@ mod permalink_archive_tests {
                 "duke",
                 "rust-lang",
             ),
-            "http://localhost/rust-lang/hello-world"
+            "http://localhost/rust-lang/hello-world/"
         );
         assert_eq!(
             build_post_permalink(
@@ -1563,7 +1565,7 @@ mod permalink_archive_tests {
                 "duke",
                 "",
             ),
-            "http://localhost/tag/hello-world"
+            "http://localhost/tag/hello-world/"
         );
     }
 

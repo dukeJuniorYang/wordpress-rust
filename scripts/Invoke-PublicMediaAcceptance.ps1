@@ -190,7 +190,7 @@ try {
     if ($postSlug) {
         $postPage = Get-Raw "/$postSlug/"
         Assert-True ($postPage.Status -eq 200) "文章页返回 200（实际 $($postPage.Status)）"
-        Assert-True ($postPage.Body -match [regex]::Escape("<link rel=""canonical"" href=""$siteHome/$postSlug"">")) "文章页注入去尾斜杠的自指 canonical"
+        Assert-True ($postPage.Body -match [regex]::Escape("<link rel=""canonical"" href=""$siteHome/$postSlug/"">")) "文章页注入带尾斜杠的自指 canonical（对齐 WP）"
     }
 
     $queryPage = Get-Raw "/?probe=canonical"
@@ -208,7 +208,7 @@ try {
     Assert-True ($sitemap.Body -match '<urlset') "sitemap 输出 urlset 根元素"
     Assert-True ($sitemap.Body -match [regex]::Escape("<loc>$siteHome/</loc>")) "sitemap 含首页 URL"
     if ($postSlug) {
-        Assert-True ($sitemap.Body -match [regex]::Escape("<loc>$siteHome/$postSlug</loc>")) "sitemap 含文章 URL"
+        Assert-True ($sitemap.Body -match [regex]::Escape("<loc>$siteHome/$postSlug/</loc>")) "sitemap 含带尾斜杠的文章 URL"
     }
     Assert-True ($sitemap.Body -match '<lastmod>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}</lastmod>') "sitemap 的 lastmod 为带站点偏移的 W3C 时间"
 
