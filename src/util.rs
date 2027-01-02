@@ -625,7 +625,11 @@ pub fn permalink_post_id_from_segments(structure: &str, segments: &[&str]) -> Op
     post_id
 }
 
-/// 列表分页导航；仅一页时返回空串。`base_path` 为分页链接前缀（不含查询串），`query_key` 为筛选关键词参数名。
+/// 后台列表分页导航；仅一页时返回空串。`base_path` 为分页链接前缀（不含查询串），
+/// `query_key` 为筛选关键词参数名。
+///
+/// 后台沿用查询串形态（`?page=N`），与 WP 后台 `paged` 参数同属「查询串驱动」；
+/// 前台归档另走 [`render_archive_pagination`] 的路径形态。
 pub fn render_pagination(
     page: i64,
     total_pages: i64,
@@ -656,6 +660,69 @@ pub fn render_pagination(
             base = html_escape(base_path),
             next = page + 1,
             search = search_part
+        ));
+    }
+    if links.is_empty() {
+        String::new()
+    } else {
+        format!("<nav class=\"pagination\">{}</nav>", links.join(" "))
+    }
+}
+
+/// 前台归档第 N 页的路径，对齐 WP `get_pagenum_link()` 生成的 `/page/N/` 形态：
+/// 归档基路径 + `page/N/`；第 1 页回落到基路径本身（WP 的首屏不带 `page/1`）。
+///
+/// 基路径先归一成带尾斜杠的目录形态：首页 `/`、`/category/tech/`、`/2027/01/`。
+pub fn page_path(base_path: &str, page: i64) -> String {
+    let base = normalize_directory_base(base_path);
+    if page <= 1 {
+        base
+    } else {
+        format!("{base}page/{page}/")
+    }
+}
+
+fn normalize_directory_base(base_path: &str) -> String {
+    let trimmed = base_path.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{trimmed}/")
+    }
+}
+
+/// 前台归档分页导航（路径形态 + `rel="prev/next"`，`docs/17` G-24）：仅一页时返回空串。
+///
+/// 与后台的 [`render_pagination`] 区分开：前台分页走 `/page/N/`，后台仍是 `?page=N`。
+/// 搜索页在路径后带 `?s=关键词`，与 WP 在 `get_pagenum_link()` 里保留查询参数一致。
+pub fn render_archive_pagination(
+    page: i64,
+    total_pages: i64,
+    search: &str,
+    base_path: &str,
+    query_key: &str,
+) -> String {
+    if total_pages <= 1 {
+        return String::new();
+    }
+    let search_part = if search.trim().is_empty() {
+        String::new()
+    } else {
+        format!("?{query_key}={}", url_encode(search))
+    };
+    let mut links: Vec<String> = Vec::new();
+    if page > 1 {
+        let href = format!("{}{}", page_path(base_path, page - 1), search_part);
+        links.push(format!(
+            r#"<a class="prev page-numbers" rel="prev" href="{}">上一页</a>"#,
+            html_escape(&href)
+        ));
+    }
+    if page < total_pages {
+        let href = format!("{}{}", page_path(base_path, page + 1), search_part);
+        links.push(format!(
+            r#"<a class="next page-numbers" rel="next" href="{}">下一页</a>"#,
+            html_escape(&href)
         ));
     }
     if links.is_empty() {

@@ -260,6 +260,12 @@ async fn main() -> anyhow::Result<()> {
         .route("/{a}/{b}/{c}/{d}/", get(permalink_post_page_4))
         .route("/{a}/{b}/{c}/{d}/{e}", get(permalink_post_page_5))
         .route("/{a}/{b}/{c}/{d}/{e}/", get(permalink_post_page_5))
+        // 前台归档分页（docs/17 G-24）：WP 形态 `/page/N/` 追加在归档路径之后。
+        // 静态段 `page` 比同层的 `{c}` 参数段更具体，不会与固定链接兜底路由冲突。
+        .route("/page/{n}", get(front_paged_page))
+        .route("/page/{n}/", get(front_paged_page))
+        .route("/{base}/{slug}/page/{n}", get(archive_paged_page))
+        .route("/{base}/{slug}/page/{n}/", get(archive_paged_page))
         .route("/api/category/{slug}", get(api_category))
         .route("/api/tag/{slug}", get(api_tag))
         .route("/api/{base}/{slug}", get(api_term_by_base))
@@ -375,6 +381,7 @@ const FEED_MAX_ITEMS: usize = 10;
 async fn article_feed(State(state): State<AppState>) -> Response {
     let query = ListQuery {
         page: Some(1),
+        paged: None,
         search: None,
     };
     let payload = match build_list(&state, query).await {
@@ -2978,7 +2985,16 @@ async fn article_list_page(
     State(state): State<AppState>,
     Query(search): Query<ListQuery>,
 ) -> Response {
-    match build_list(&state, search).await {
+    if let Some(response) = paged_query_redirect("/", &search) {
+        return response;
+    }
+    render_article_list(&state, search).await
+}
+
+/// 首页文章列表的实际渲染。与 [`article_list_page`] 分开，避免
+/// `/page/N/` 处理器把自身构造的 `paged` 又当成「查询串形态」再跳一次（会成环）。
+async fn render_article_list(state: &AppState, search: ListQuery) -> Response {
+    match build_list(state, search).await {
         Ok(payload) => {
             let site = payload["site"].as_object().cloned().unwrap_or_default();
             let title = site
@@ -2998,7 +3014,7 @@ async fn article_list_page(
                 .and_then(|v| v.as_str())
                 .unwrap_or("H:i");
             let posts = payload["posts"].as_array().cloned().unwrap_or_default();
-            let offset_minutes = site_offset_minutes(&state).await;
+            let offset_minutes = site_offset_minutes(state).await;
 
             let mut rows = String::new();
             for post in posts {
@@ -3033,7 +3049,7 @@ async fn article_list_page(
             let page = payload["page"].as_i64().unwrap_or(1);
             let total_pages = payload["total_pages"].as_i64().unwrap_or(1);
             let search = payload["search"].as_str().unwrap_or_default();
-            let pagination = util::render_pagination(page, total_pages, search, "/", "s");
+            let pagination = util::render_archive_pagination(page, total_pages, search, "/", "s");
 
             let body = format!(
                 r#"<!doctype html>
@@ -3065,6 +3081,113 @@ async fn article_list_page(
             );
             (StatusCode::OK, Html(body)).into_response()
         }
+        Err(err) => repo_error_response(err),
+    }
+}
+
+/// 301 永久移动。前台地址规范化统一走这个（与 WP `redirect_canonical` 的 301 同口径）。
+fn moved_permanently(location: &str) -> Response {
+    let mut response = StatusCode::MOVED_PERMANENTLY.into_response();
+    if let Ok(value) = HeaderValue::from_str(location) {
+        response.headers_mut().insert(header::LOCATION, value);
+    }
+    response
+}
+
+/// `?page=N` / `?paged=N` 到 `/page/N/` 的 301（`docs/17` G-24 附带）：
+/// 前台归档只认 WP 的路径形态，查询串形态保留兼容跳转，避免旧链接直接 404。
+///
+/// 只在 `N > 1` 时跳转——首页 `?page=1` 与不带参数等价，做 301 反而多一次往返。
+fn paged_query_redirect(base_path: &str, query: &ListQuery) -> Option<Response> {
+    let page = query.resolved_page();
+    if !query.has_page_query() || page <= 1 {
+        return None;
+    }
+    let mut target = util::page_path(base_path, page);
+    let search = query.search.as_deref().unwrap_or_default().trim();
+    if !search.is_empty() {
+        target.push_str(&format!("?s={}", util::url_encode(search)));
+    }
+    Some(moved_permanently(&target))
+}
+
+/// 首页 / 搜索页第 N 页：`/page/N/`，对齐 WP `get_pagenum_link()` 的首页分页形态。
+async fn front_paged_page(
+    State(state): State<AppState>,
+    Path(n): Path<i64>,
+    Query(mut search): Query<ListQuery>,
+) -> Response {
+    if n <= 1 {
+        return moved_permanently("/");
+    }
+    search.page = None;
+    search.paged = Some(n);
+    render_article_list(&state, search).await
+}
+
+/// 归档第 N 页：`/category/x/page/2/`、`/tag/x/page/2/`、`/author/x/page/2/`、`/2027/01/page/2/`、
+/// `/2027/01/02/page/2/`（日归档 + 分页共 5 段，由固定链接兜底转进来）。
+async fn archive_paged_page(
+    State(state): State<AppState>,
+    Path((base, slug, n)): Path<(String, String, i64)>,
+    Query(query): Query<ListQuery>,
+) -> Response {
+    render_archive_page(&state, &[base.as_str(), slug.as_str()], n, query).await
+}
+
+/// 归档分页的实际渲染。`base_segments` 是分页后缀之前的归档路径段（2 段术语/作者/年月归档、
+/// 3 段年月日归档），`n` 为页码。
+async fn render_archive_page(
+    state: &AppState,
+    base_segments: &[&str],
+    n: i64,
+    query: ListQuery,
+) -> Response {
+    let options = match state.repo.site_options().await {
+        Ok(options) => options,
+        Err(err) => return repo_error_response(err),
+    };
+    let base_path = match util::date_archive_from_segments(base_segments) {
+        Some(archive) => archive.canonical_path(),
+        None => format!("/{}", base_segments.join("/")),
+    };
+    if n <= 1 {
+        return moved_permanently(&util::page_path(&base_path, 1));
+    }
+    let paged = ListQuery {
+        page: None,
+        paged: Some(n),
+        search: query.search,
+    };
+    if let [base, slug] = base_segments
+        && *base == "author"
+    {
+        return match build_author_list(state, slug, paged).await {
+            Ok(Some(payload)) => {
+                let offset_minutes = site_offset_minutes(state).await;
+                Html(render_term_list(&payload, offset_minutes)).into_response()
+            }
+            Ok(None) => not_found_html("未找到作者"),
+            Err(err) => repo_error_response(err),
+        };
+    }
+    if let Some(response) =
+        date_archive_fallback(state, &options, base_segments, paged.clone()).await
+    {
+        return response;
+    }
+    let taxonomy = match base_segments {
+        [base, _] if *base == options.category_base => "category",
+        [base, _] if *base == options.tag_base => "post_tag",
+        _ => return not_found_html("未找到分类或标签"),
+    };
+    let slug = base_segments[1];
+    match build_term_list(state, taxonomy, slug, paged).await {
+        Ok(Some(payload)) => {
+            let offset_minutes = site_offset_minutes(state).await;
+            Html(render_term_list(&payload, offset_minutes)).into_response()
+        }
+        Ok(None) => not_found_html("未找到分类或标签"),
         Err(err) => repo_error_response(err),
     }
 }
@@ -3359,9 +3482,24 @@ async fn notify_comment_authors(state: &AppState, comment_id: i64) {
 
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 struct ListQuery {
+    /// 兼容旧形态的 `?page=N`；前台归档已改为 `/page/N/` 路径，收到它即 301。
     page: Option<i64>,
+    /// WP 的规范分页查询变量；与 `page` 同时出现时以它为准。
+    paged: Option<i64>,
     #[serde(rename = "s")]
     search: Option<String>,
+}
+
+impl ListQuery {
+    /// 生效页码：`paged` 优先，其次兼容 `page`，非法值回落到 1。
+    fn resolved_page(&self) -> i64 {
+        self.paged.or(self.page).unwrap_or(1).max(1)
+    }
+
+    /// 请求是否带页码查询参数——用于把 `?page=N` / `?paged=N` 301 到 `page/N/` 路径。
+    fn has_page_query(&self) -> bool {
+        self.paged.is_some() || self.page.is_some()
+    }
 }
 
 /// 评论提交后回跳携带的待审提示查询参数。
@@ -3408,7 +3546,7 @@ async fn build_author_list(
         return Ok(None);
     };
     let per_page = options.posts_per_page.max(1);
-    let page = query.page.unwrap_or(1).max(1);
+    let page = query.resolved_page();
     let offset = (page - 1) * per_page;
     let total = state.repo.count_posts_by_author(author.id).await?;
     let posts = state
@@ -3460,7 +3598,7 @@ async fn build_term_list(
         return Ok(None);
     };
     let per_page = options.posts_per_page.max(1);
-    let page = query.page.unwrap_or(1).max(1);
+    let page = query.resolved_page();
     let offset = (page - 1) * per_page;
     let total = state.repo.count_posts_by_term(term.id).await?;
     let posts = state
@@ -3525,7 +3663,7 @@ async fn build_date_archive(
 ) -> RepoResult<Option<serde_json::Value>> {
     let options = state.repo.site_options().await?;
     let per_page = options.posts_per_page.max(1);
-    let page = query.page.unwrap_or(1).max(1);
+    let page = query.resolved_page();
     let offset = (page - 1) * per_page;
     let (from, to) = archive.bounds();
     let total = state.repo.count_posts_by_date_range(&from, &to).await?;
@@ -3572,7 +3710,8 @@ async fn build_date_archive(
         "page": page,
         "per_page": per_page,
         "total_pages": total_pages,
-        "base_path": archive.base_path(),
+        // 分页链接按零填充的规范路径生成，避免 `/2027/1/page/2/` 这类非规范地址外泄。
+        "base_path": archive.canonical_path(),
         "date_format": options.date_format,
         "time_format": options.time_format,
         "posts": items
@@ -3596,8 +3735,14 @@ async fn date_archive_fallback(
     let archive = util::date_archive_from_segments(segments)?;
     // 301 规范化（G-16）：`/2027/1` 与 `/2027/01` 语义相同，统一跳零填充形态，
     // 避免同一归档被搜索引擎当成两个页面；已是规范形态时不跳，保持零额外往返。
-    let requested = format!("/{}", segments.join("/"));
-    let canonical = archive.canonical_path();
+    // 分页后缀一并带过去，否则 `/2027/1/page/2/` 会被跳回第 1 页。
+    let page = query.resolved_page();
+    let mut requested = format!("/{}", segments.join("/"));
+    let mut canonical = archive.canonical_path();
+    if page > 1 {
+        requested.push_str(&format!("/page/{page}"));
+        canonical.push_str(&format!("/page/{page}"));
+    }
     if requested != canonical {
         // 用 301（永久移动）而不是 `Redirect::permanent` 的 308：归档只是地址规范化，
         // 与 WP `redirect_canonical` 的 301 口径一致。
@@ -3620,7 +3765,7 @@ async fn date_archive_fallback(
 async fn build_list(state: &AppState, query: ListQuery) -> RepoResult<serde_json::Value> {
     let options = state.repo.site_options().await?;
     let per_page = options.posts_per_page.max(1);
-    let page = query.page.unwrap_or(1).max(1);
+    let page = query.resolved_page();
     let offset = (page - 1) * per_page;
     let keyword = query.search.clone().unwrap_or_default();
     let (total, posts) = if keyword.trim().is_empty() {
@@ -3943,6 +4088,9 @@ async fn author_page(
     Path(nicename): Path<String>,
     Query(page): Query<ListQuery>,
 ) -> Response {
+    if let Some(response) = paged_query_redirect(&format!("/author/{nicename}"), &page) {
+        return response;
+    }
     match build_author_list(&state, &nicename, page).await {
         Ok(Some(payload)) => {
             let offset_minutes = site_offset_minutes(&state).await;
@@ -3982,6 +4130,13 @@ async fn category_page(
     Path(slug): Path<String>,
     Query(page): Query<ListQuery>,
 ) -> Response {
+    let base_path = match state.repo.site_options().await {
+        Ok(options) => format!("/{}/{}", options.category_base, slug),
+        Err(err) => return repo_error_response(err),
+    };
+    if let Some(response) = paged_query_redirect(&base_path, &page) {
+        return response;
+    }
     match build_term_list(&state, "category", &slug, page).await {
         Ok(Some(payload)) => {
             let offset_minutes = site_offset_minutes(&state).await;
@@ -3997,6 +4152,13 @@ async fn tag_page(
     Path(slug): Path<String>,
     Query(page): Query<ListQuery>,
 ) -> Response {
+    let base_path = match state.repo.site_options().await {
+        Ok(options) => format!("/{}/{}", options.tag_base, slug),
+        Err(err) => return repo_error_response(err),
+    };
+    if let Some(response) = paged_query_redirect(&base_path, &page) {
+        return response;
+    }
     match build_term_list(&state, "post_tag", &slug, page).await {
         Ok(Some(payload)) => {
             let offset_minutes = site_offset_minutes(&state).await;
@@ -4064,15 +4226,27 @@ async fn term_archive_by_base(
             Ok((_, None)) => {}
             Err(err) => return repo_error_response(err),
         }
-    } else if let Some(response) = date_archive_fallback(
-        &state,
-        &options,
-        &[base.as_str(), slug.as_str()],
-        page.clone(),
-    )
-    .await
-    {
-        return response;
+    } else {
+        // 结构形态不匹配时才走日期归档兜底（Q15「结构优先」）；查询串分页也在这里
+        // 301 到 WP 的路径形态，日期段先取零填充形态，避免二次跳转。
+        let redirect_base = match util::date_archive_from_segments(&[base.as_str(), slug.as_str()])
+        {
+            Some(archive) => archive.canonical_path(),
+            None => format!("/{base}/{slug}"),
+        };
+        if let Some(response) = paged_query_redirect(&redirect_base, &page) {
+            return response;
+        }
+        if let Some(response) = date_archive_fallback(
+            &state,
+            &options,
+            &[base.as_str(), slug.as_str()],
+            page.clone(),
+        )
+        .await
+        {
+            return response;
+        }
     }
     let taxonomy = if base == options.category_base {
         "category"
@@ -4118,6 +4292,19 @@ async fn permalink_post_page_5(
     Query(notice): Query<CommentNoticeQuery>,
     headers: HeaderMap,
 ) -> Response {
+    // 日归档分页：`/2027/01/02/page/2/`。`page` 在 WP 里是 rewrite 保留段，分页规则
+    // 先于文章解析命中，这里同样优先，避免日归档翻页链接落到 404。
+    if d == "page"
+        && let Ok(n) = e.parse::<i64>()
+    {
+        return render_archive_page(
+            &state,
+            &[a.as_str(), b.as_str(), c.as_str()],
+            n,
+            ListQuery::default(),
+        )
+        .await;
+    }
     permalink_post_page_inner(state, &[a, b, c, d, e], notice, headers).await
 }
 
@@ -4285,7 +4472,7 @@ fn render_term_list(payload: &serde_json::Value, offset_minutes: i32) -> String 
     let page = payload["page"].as_i64().unwrap_or(1);
     let total_pages = payload["total_pages"].as_i64().unwrap_or(1);
     let base_path = payload["base_path"].as_str().unwrap_or("/");
-    let pagination = util::render_pagination(page, total_pages, "", base_path, "s");
+    let pagination = util::render_archive_pagination(page, total_pages, "", base_path, "s");
 
     let mut rows = String::new();
     for post in posts {
@@ -7530,5 +7717,64 @@ mod tests {
         let day = util::date_archive_from_segments(&["2027", "1", "2"]).unwrap();
         assert_eq!(day.base_path(), "/2027/1/2");
         assert_eq!(day.canonical_path(), "/2027/01/02");
+    }
+
+    #[test]
+    fn paged_query_redirects_to_wp_path_form() {
+        let query = ListQuery {
+            page: None,
+            paged: Some(2),
+            search: None,
+        };
+        let response = paged_query_redirect("/category/tech", &query).expect("应跳转");
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok()),
+            Some("/category/tech/page/2/")
+        );
+        // 旧形态 `?page=N` 同样跳转，搜索词随行带过去。
+        let legacy = ListQuery {
+            page: Some(3),
+            paged: None,
+            search: Some("前端 博客".to_string()),
+        };
+        let response = paged_query_redirect("/", &legacy).expect("应跳转");
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        assert_eq!(
+            location,
+            format!("/page/3/?s={}", util::url_encode("前端 博客"))
+        );
+        // 第 1 页与不带参数等价，不做 301；`paged` 优先于 `page`。
+        assert!(
+            paged_query_redirect(
+                "/",
+                &ListQuery {
+                    page: Some(1),
+                    paged: None,
+                    search: None,
+                }
+            )
+            .is_none()
+        );
+        let both = ListQuery {
+            page: Some(2),
+            paged: Some(4),
+            search: None,
+        };
+        let response = paged_query_redirect("/", &both).expect("应跳转");
+        assert_eq!(
+            response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok()),
+            Some("/page/4/")
+        );
     }
 }

@@ -9,7 +9,8 @@ use wordpress_rust::auth::LoginError;
 use wordpress_rust::error::RepoError;
 use wordpress_rust::models::{AdminCredential, AdminUser, Capabilities, Capability};
 use wordpress_rust::util::{
-    EXCERPT_MAX_CHARS, excerpt_text, html_escape, is_published_page, render_pagination, url_encode,
+    EXCERPT_MAX_CHARS, excerpt_text, html_escape, is_published_page, page_path,
+    render_archive_pagination, render_pagination, url_encode,
 };
 
 #[test]
@@ -144,6 +145,42 @@ fn pagination_preserves_and_encodes_search_term() {
     let html = render_pagination(1, 2, "前端 博客", "/", "s");
     assert!(html.contains("&s="));
     assert!(html.contains(&format!("&s={}", url_encode("前端 博客"))));
+}
+
+#[test]
+fn page_path_appends_wp_paged_segment() {
+    assert_eq!(page_path("/", 1), "/");
+    assert_eq!(page_path("/", 2), "/page/2/");
+    assert_eq!(page_path("/category/tech", 3), "/category/tech/page/3/");
+    assert_eq!(page_path("/category/tech/", 1), "/category/tech/");
+    assert_eq!(page_path("", 2), "/page/2/");
+}
+
+#[test]
+fn archive_pagination_uses_path_form_with_rel_attributes() {
+    let html = render_archive_pagination(2, 3, "", "/category/tech", "s");
+    assert!(
+        html.contains(r#"rel="prev" href="/category/tech/""#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"rel="next" href="/category/tech/page/3/""#),
+        "{html}"
+    );
+    assert!(
+        !html.contains("?page="),
+        "前台分页不应再生成查询串形态：{html}"
+    );
+    let home = render_archive_pagination(1, 2, "", "/", "s");
+    assert!(home.contains(r#"rel="next" href="/page/2/""#), "{home}");
+}
+
+#[test]
+fn archive_pagination_keeps_search_term_in_query_string() {
+    let html = render_archive_pagination(1, 2, "前端 博客", "/", "s");
+    let want = format!("/page/2/?s={}", url_encode("前端 博客"));
+    assert!(html.contains(&want), "{html}");
+    assert_eq!(render_archive_pagination(1, 1, "x", "/", "s"), "");
 }
 
 #[test]
