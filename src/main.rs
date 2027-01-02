@@ -35,7 +35,10 @@ use state::AppState;
 use tracing::{error, info};
 use util::html_escape;
 use util::{RESET_TOKEN_TTL_SECS, new_reset_token};
-use wordpress_rust::password_hash::{hash_wp_password, verify_wp_password};
+use wordpress_rust::password_hash::{
+    POSTPASS_COOKIE, POSTPASS_MAX_AGE_SECS, hash_wp_password, postpass_cookie_matches,
+    postpass_token, verify_wp_password,
+};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -290,6 +293,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/sitemap.xml", get(sitemap_xml))
         .route("/feed", get(article_feed))
         .route("/feed/", get(article_feed))
+        // 文章口令提交（G-20）：对齐 `wp-login.php?action=postpass` 的独立入口口径。
+        .route("/postpass", post(postpass_submit))
         .merge(auth::admin_public_routes())
         .merge(admin_protected)
         // 显式 404 兜底：否则没匹配到任何路由的请求会落进后台路由组带出来的兜底，
@@ -407,6 +412,10 @@ async fn article_feed(State(state): State<AppState>) -> Response {
 
 /// 站点地图上限（只统计已发布内容；单文件 urlset，不分片）。
 const SITEMAP_MAX_URLS: i64 = 2000;
+
+/// 受保护文章在列表 / feed 里的摘要占位，对齐 WP `get_the_excerpt()` 的
+/// 「There is no excerpt because this is a protected post.」中文口径（G-20）。
+const PROTECTED_EXCERPT: &str = "没有摘要，因为这是一篇受保护的文章。";
 
 /// 前台附件详情页（G-18）：`GET /attachment/{id}`，给附件一个独立可索引页面。
 /// 记录不存在或不是附件都按 404 处理；非图片附件只给文件直链，不输出 `img`。
@@ -1730,6 +1739,7 @@ async fn admin_post_new_page(
         &[],
         offset_minutes,
         &[],
+        "",
     ))
     .into_response()
 }
@@ -1777,6 +1787,8 @@ async fn admin_post_edit_page(
                 &revision_authors,
                 offset_minutes,
                 &custom_fields,
+                // 口令明文回显（Q23）：后台要能看见 / 改 / 清空当前口令。
+                &state.repo.post_password(post.id).await.unwrap_or_default(),
             ))
             .into_response()
         }
@@ -1833,6 +1845,13 @@ async fn api_admin_post_create(
     State(state): State<AppState>,
     Json(request): Json<PostWriteRequest>,
 ) -> Response {
+    if let Some(message) = post_password_invalid(&request.password) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response();
+    }
     // 新建即选定「定时」时必须给出时刻，否则会落成一条没有排期的 future 文章。
     if request.status.trim() == "future"
         && request
@@ -1863,6 +1882,13 @@ async fn api_admin_post_update(
     Path(id): Path<i64>,
     Json(request): Json<PostWriteRequest>,
 ) -> Response {
+    if let Some(message) = post_password_invalid(&request.password) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response();
+    }
     match state.repo.get_post_by_id(id).await {
         Ok(Some(_)) => match state.repo.update_post(id, &request).await {
             Ok(()) => Json(serde_json::json!({ "id": id, "status": "updated" })).into_response(),
@@ -1871,6 +1897,19 @@ async fn api_admin_post_update(
         Ok(None) => not_found_json("未找到文章"),
         Err(err) => repo_error_response(err),
     }
+}
+
+/// 文章查看口令的最大长度。WP 后台表单口径为 255 字符（`wp_posts.post_password` 列本身是 TEXT，
+/// 由表单层挡超长），这里同样在写入口直接拒绝，避免超长口令把表单 / Cookie 撑爆（G-20）。
+const POST_PASSWORD_MAX_CHARS: usize = 255;
+
+/// 口令长度校验：`None`（未提交）与空串（清空）都合法，只有超长才报错。
+fn post_password_invalid(password: &Option<String>) -> Option<String> {
+    let value = password.as_deref()?;
+    if value.chars().count() > POST_PASSWORD_MAX_CHARS {
+        return Some(format!("口令不能超过 {POST_PASSWORD_MAX_CHARS} 个字符"));
+    }
+    None
 }
 
 /// 自定义字段提交入参（表单编码，来自文章编辑页的字段表单）。
@@ -1949,6 +1988,8 @@ fn build_post_write_from_quick(existing: &PostRow, input: &QuickEditRequest) -> 
         menu_order: Some(existing.menu_order),
         thumbnail_id: None,
         scheduled_at: input.scheduled_at.clone(),
+        // 快速编辑不碰口令：`None` 让 UPDATE 走 `COALESCE(?, post_password)` 保留既有值（G-20）。
+        password: None,
     }
 }
 
@@ -3352,7 +3393,24 @@ async fn api_post_detail(
 ) -> Response {
     let viewer = state.auth.session_user(&headers);
     match build_detail_visible(&state, &slug, 1, viewer.as_ref()).await {
-        Ok((_, Some(detail))) => Json(detail).into_response(),
+        Ok((_, Some(detail))) => {
+            // 受保护文章（G-20）：未通过口令时正文 / 摘要 / 评论一律不下发，只给 `password_required`。
+            let locked = match post_password_still_required(&state, detail.id, &headers).await {
+                Ok(locked) => locked,
+                Err(err) => return repo_error_response(err),
+            };
+            let detail = if locked {
+                let mut masked = detail.clone();
+                masked.content.clear();
+                masked.excerpt.clear();
+                masked.comments.clear();
+                masked.password_required = true;
+                masked
+            } else {
+                detail
+            };
+            Json(detail).into_response()
+        }
         Ok((_, None)) => not_found_json("未找到文章"),
         Err(err) => repo_error_response(err),
     }
@@ -3368,19 +3426,174 @@ async fn article_detail_page(
     let viewer = state.auth.session_user(&headers);
     match build_detail_visible(&state, &slug, comment_page, viewer.as_ref()).await {
         Ok((options, Some(detail))) => {
-            let offset_minutes = site_offset_minutes(&state).await;
-            Html(render_detail(
-                &options,
-                &detail,
-                notice.is_awaiting(),
-                notice.replyto,
-                offset_minutes,
-            ))
-            .into_response()
+            match render_detail_page(&state, &options, &detail, &notice, &headers).await {
+                Ok(response) => response,
+                Err(err) => repo_error_response(err),
+            }
         }
         Ok((_, None)) => not_found_html("未找到文章"),
         Err(err) => repo_error_response(err),
     }
+}
+
+/// 详情页统一出口（G-20）：受保护且未通过口令时只输出口令表单，否则输出正文与评论。
+async fn render_detail_page(
+    state: &AppState,
+    options: &SiteOptions,
+    detail: &PostDetail,
+    notice: &CommentNoticeQuery,
+    headers: &HeaderMap,
+) -> RepoResult<Response> {
+    if post_password_still_required(state, detail.id, headers).await? {
+        return Ok(Html(render_password_gate(
+            options,
+            detail,
+            notice.postpass_failed(),
+        ))
+        .into_response());
+    }
+    let offset_minutes = site_offset_minutes(state).await;
+    Ok(Html(render_detail(
+        options,
+        detail,
+        notice.is_awaiting(),
+        notice.replyto,
+        offset_minutes,
+    ))
+    .into_response())
+}
+
+/// 请求里的文章口令 Cookie（值只是派生哈希，不含明文）。
+fn postpass_cookie(headers: &HeaderMap) -> Option<String> {
+    auth::cookie_value(headers, POSTPASS_COOKIE).filter(|value| !value.is_empty())
+}
+
+/// 该文章是否仍需要口令（对齐 `post_password_required()`）：文章无口令永远不需要；
+/// 携带的口令 Cookie 与该文章当前口令的派生值一致也不需要。
+async fn post_password_still_required(
+    state: &AppState,
+    post_id: i64,
+    headers: &HeaderMap,
+) -> RepoResult<bool> {
+    let password = state.repo.post_password(post_id).await?;
+    if password.is_empty() {
+        return Ok(false);
+    }
+    Ok(!postpass_cookie_matches(
+        postpass_cookie(headers).as_deref(),
+        &password,
+    ))
+}
+
+/// 口令表单的 `redirect_to`：把文章绝对链接收敛成站内路径，只接受以 `/` 开头的单一斜杠路径。
+fn postpass_redirect_path(home: &str, url: &str) -> String {
+    let home = home.trim_end_matches('/');
+    let path = if home.is_empty() {
+        url
+    } else {
+        url.strip_prefix(home).unwrap_or(url)
+    };
+    if path.starts_with('/') && !path.starts_with("//") && !path.contains(['\r', '\n']) {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    }
+}
+
+/// 受保护文章的口令表单页（对齐 `get_the_password_form()` 的文案与形态，G-20）。
+///
+/// 只输出标题、作者、日期与表单：正文、摘要、评论都不渲染，避免受保护内容从源码泄漏。
+fn render_password_gate(options: &SiteOptions, detail: &PostDetail, failed: bool) -> String {
+    let formatted_date = date_fmt::format_datetime(
+        &detail.date_gmt,
+        site_time::offset_minutes(options.gmt_offset),
+        &options.date_format,
+        &options.time_format,
+    );
+    let invalid = if failed {
+        r#"<div class="post-password-form-invalid-password" role="alert"><p>密码不正确。</p></div>"#
+    } else {
+        ""
+    };
+    format!(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>受保护：{title}</title>
+  <style>
+    body {{ max-width: 760px; margin: 40px auto; padding: 0 16px; font-family: system-ui, sans-serif; }}
+    .meta {{ color: #666; font-size: 14px; }}
+    .post-password-form-invalid-password {{ color: #b32d2e; background: #fcf0f1; padding: 8px 12px; border-radius: 6px; }}
+  </style>
+</head>
+<body>
+  <article class="post-password-required">
+    <h1>受保护：{title}</h1>
+    <p class="meta">{author} · {date}</p>
+    <form action="/postpass" class="post-password-form" method="post">
+      <input type="hidden" name="post_id" value="{post_id}">
+      <input type="hidden" name="redirect_to" value="{redirect_to}">
+      {invalid}
+      <p>此内容受密码保护。要查看它，请在下面输入密码。</p>
+      <p><label>密码：<input name="post_password" type="password" spellcheck="false" required size="20"></label>
+      <button type="submit">进入</button></p>
+    </form>
+    <p><a href="/">返回文章列表</a></p>
+  </article>
+</body>
+</html>"#,
+        title = html_escape(&detail.title),
+        author = html_escape(&detail.author),
+        date = html_escape(&formatted_date),
+        post_id = detail.id,
+        redirect_to = html_escape(&postpass_redirect_path(&options.home, &detail.url)),
+        invalid = invalid,
+    )
+}
+
+/// 文章口令提交（对齐 `wp-login.php?action=postpass`，G-20 / Q23）：
+/// 提交的口令与库内明文原样比较，通过则下发站点级口令 Cookie 并 303 回文章页；
+/// 不通过则带 `postpass=fail` 回文章页，由表单区展示「密码不正确」。
+async fn postpass_submit(
+    State(state): State<AppState>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let redirect_to = form
+        .get("redirect_to")
+        .map(|value| value.trim().to_string())
+        .filter(|value| value.starts_with('/') && !value.starts_with("//"))
+        .unwrap_or_else(|| "/".to_string());
+    let Some(post_id) = form
+        .get("post_id")
+        .and_then(|value| value.trim().parse::<i64>().ok())
+    else {
+        return Redirect::to(&redirect_to).into_response();
+    };
+    let password = match state.repo.post_password(post_id).await {
+        Ok(password) => password,
+        Err(err) => return repo_error_response(err),
+    };
+    let submitted = form
+        .get("post_password")
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+    if password.is_empty() {
+        return Redirect::to(&redirect_to).into_response();
+    }
+    if submitted != password {
+        let separator = if redirect_to.contains('?') { '&' } else { '?' };
+        return Redirect::to(&format!("{redirect_to}{separator}postpass=fail")).into_response();
+    }
+    let mut response = Redirect::to(&redirect_to).into_response();
+    let cookie = format!(
+        "{POSTPASS_COOKIE}={}; Path=/; Max-Age={POSTPASS_MAX_AGE_SECS}; SameSite=Lax",
+        postpass_token(&password)
+    );
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    response
 }
 
 /// 前台访客评论提交：校验文章存在且开放评论后落库，303 回详情页。
@@ -3629,6 +3842,17 @@ struct ListQuery {
     search: Option<String>,
 }
 
+/// 单段 slug 页面（`/{slug}/`）的查询参数：列表参数 + 口令失败标记。
+///
+/// 该路由既可能是页面 / 文章详情，也可能落到文章列表，所以列表参数照旧解析；
+/// 受保护文章走 `/{slug}/` 形态时，「密码不正确」提示需要从同一份查询参数里取（G-20）。
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+struct PageListQuery {
+    #[serde(flatten)]
+    list: ListQuery,
+    postpass: Option<String>,
+}
+
 impl ListQuery {
     /// 生效页码：`paged` 优先，其次兼容 `page`，非法值回落到 1。
     fn resolved_page(&self) -> i64 {
@@ -3647,11 +3871,18 @@ struct CommentNoticeQuery {
     comment: Option<String>,
     comment_page: Option<i64>,
     replyto: Option<i64>,
+    /// 口令提交失败标记（G-20）：`/postpass` 失败回跳时带 `postpass=fail`。
+    postpass: Option<String>,
 }
 
 impl CommentNoticeQuery {
     fn is_awaiting(&self) -> bool {
         self.comment.as_deref() == Some("awaiting")
+    }
+
+    /// 口令提交失败标记（G-20）：`/postpass` 不通过时把请求带回文章页并附 `postpass=fail`。
+    fn postpass_failed(&self) -> bool {
+        self.postpass.as_deref() == Some("fail")
     }
 }
 
@@ -3924,6 +4155,14 @@ async fn build_list(state: &AppState, query: ListQuery) -> RepoResult<serde_json
     let authors = state.repo.authors_by_ids(&author_ids).await?;
     let terms_map = state.repo.terms_for_posts(&post_ids).await?;
     let thumbs = state.repo.thumbnails_for_posts(&post_ids).await?;
+    // 受保护文章（G-20）：一次批量问出哪些文章设了口令，列表 / feed 只把摘要换成提示；
+    // 正文本来就不进列表装配，这里再掐掉摘要，受保护内容不会从列表渗出。
+    let protected_ids: std::collections::HashSet<i64> = state
+        .repo
+        .protected_post_ids(&post_ids)
+        .await?
+        .into_iter()
+        .collect();
 
     for post in posts {
         let author = authors.get(&post.author_id).cloned().unwrap_or(Author {
@@ -3933,7 +4172,7 @@ async fn build_list(state: &AppState, query: ListQuery) -> RepoResult<serde_json
         });
         let terms = terms_map.get(&post.id).cloned().unwrap_or_default();
         let thumbnail = thumbs.get(&post.id).cloned().unwrap_or(None);
-        let item = to_list_item(
+        let mut item = to_list_item(
             &options,
             &post,
             author.display_name,
@@ -3941,6 +4180,10 @@ async fn build_list(state: &AppState, query: ListQuery) -> RepoResult<serde_json
             terms,
             thumbnail,
         );
+        if protected_ids.contains(&post.id) {
+            item.excerpt = PROTECTED_EXCERPT.to_string();
+            item.password_required = true;
+        }
         items.push(serde_json::to_value(item)?);
     }
 
@@ -4085,6 +4328,7 @@ fn to_list_item(
         url,
         terms,
         thumbnail,
+        password_required: false,
     }
 }
 
@@ -4126,6 +4370,7 @@ fn to_detail(
         thumbnail_srcset,
         thumbnail_sizes,
         url,
+        password_required: false,
     }
 }
 
@@ -4163,7 +4408,7 @@ async fn api_page(
 async fn page_page(
     State(state): State<AppState>,
     Path(slug): Path<String>,
-    Query(query): Query<ListQuery>,
+    Query(query): Query<PageListQuery>,
     headers: HeaderMap,
 ) -> Response {
     match build_page(&state, &slug).await {
@@ -4173,7 +4418,7 @@ async fn page_page(
                 Err(err) => return repo_error_response(err),
             };
             if is_posts_page(&options, page.id) {
-                return article_list_page(State(state), Query(query)).await;
+                return article_list_page(State(state), Query(query.list)).await;
             }
             Html(render_page(&page)).into_response()
         }
@@ -4192,15 +4437,14 @@ async fn page_page(
             let viewer = state.auth.session_user(&headers);
             match build_detail_visible(&state, &slug, 1, viewer.as_ref()).await {
                 Ok((options, Some(detail))) => {
-                    let offset_minutes = site_offset_minutes(&state).await;
-                    Html(render_detail(
-                        &options,
-                        &detail,
-                        false,
-                        None,
-                        offset_minutes,
-                    ))
-                    .into_response()
+                    let notice = CommentNoticeQuery {
+                        postpass: query.postpass.clone(),
+                        ..CommentNoticeQuery::default()
+                    };
+                    match render_detail_page(&state, &options, &detail, &notice, &headers).await {
+                        Ok(response) => response,
+                        Err(err) => repo_error_response(err),
+                    }
                 }
                 Ok((_, None)) => not_found_html("未找到页面"),
                 Err(err) => repo_error_response(err),
@@ -4465,15 +4709,11 @@ async fn permalink_post_page_inner(
     {
         return match build_detail_by_id(&state, post_id, comment_page).await {
             Ok((detail_options, Some(detail))) => {
-                let offset_minutes = site_offset_minutes(&state).await;
-                Html(render_detail(
-                    &detail_options,
-                    &detail,
-                    notice.is_awaiting(),
-                    notice.replyto,
-                    offset_minutes,
-                ))
-                .into_response()
+                match render_detail_page(&state, &detail_options, &detail, &notice, &headers).await
+                {
+                    Ok(response) => response,
+                    Err(err) => repo_error_response(err),
+                }
             }
             Ok((_, None)) => not_found_html("未找到文章"),
             Err(err) => repo_error_response(err),
@@ -4483,15 +4723,12 @@ async fn permalink_post_page_inner(
         Some(slug) => {
             match build_detail_visible(&state, &slug, comment_page, viewer.as_ref()).await {
                 Ok((detail_options, Some(detail))) => {
-                    let offset_minutes = site_offset_minutes(&state).await;
-                    Html(render_detail(
-                        &detail_options,
-                        &detail,
-                        notice.is_awaiting(),
-                        notice.replyto,
-                        offset_minutes,
-                    ))
-                    .into_response()
+                    match render_detail_page(&state, &detail_options, &detail, &notice, &headers)
+                        .await
+                    {
+                        Ok(response) => response,
+                        Err(err) => repo_error_response(err),
+                    }
                 }
                 Ok((_, None)) => not_found_html("未找到文章"),
                 Err(err) => repo_error_response(err),
@@ -6345,6 +6582,7 @@ fn render_admin_post_form(
     revision_authors: &[String],
     offset_minutes: i32,
     custom_fields: &[(String, String)],
+    password: &str,
 ) -> String {
     let is_new = post.is_none();
     let id = post.map(|p| p.id).unwrap_or_default();
@@ -6485,6 +6723,7 @@ fn render_admin_post_form(
   <label>类型<input name="post_type" value="{post_type}"></label>
   <label>评论开关<input name="comment_status" value="{comment_status}"></label>
   <label>关联分类/标签 ID（逗号分隔）<input name="terms" value="{term_ids}"></label>
+  <label>查看口令<input name="password" value="{password}" autocomplete="off"><small>留空表示公开；填写后前台需输入该口令才能看正文（G-20，明文保存，后台可见）。</small></label>
   <fieldset class="cover-picker">
     <legend>特色封面</legend>
     <input type="hidden" name="thumbnail_id" id="thumbnail-id" value="{thumbnail_value}">
@@ -6544,7 +6783,8 @@ fn render_admin_post_form(
       post_type:data.get('post_type')||'post',
       comment_status:data.get('comment_status')||'open',
       terms:terms,
-      scheduled_at:data.get('scheduled_at')||null
+      scheduled_at:data.get('scheduled_at')||null,
+      password:data.get('password')||''
     }};
     if(thumb!==null && thumb!==''){{body.thumbnail_id=Number(thumb);}}
     if(body.status==='future'&&!body.scheduled_at){{alert('状态为「定时」时必须填写发布日期');return;}}
@@ -6585,6 +6825,7 @@ fn render_admin_post_form(
         pending = selected(status == "pending"),
         future = selected(status == "future"),
         scheduled_local = html_escape(&scheduled_local),
+        password = html_escape(password),
     )
 }
 
@@ -7037,7 +7278,7 @@ mod tests {
             page: 1,
             total_pages: 1,
         };
-        let html = render_admin_post_form(None, None, None, &cover, &[], &[], 480, &[]);
+        let html = render_admin_post_form(None, None, None, &cover, &[], &[], 480, &[], "");
         assert!(html.contains("name=\"q\""));
         assert!(html.contains("value=\"旅行\""));
         assert!(html.contains("清除筛选"));
@@ -7051,7 +7292,7 @@ mod tests {
             page: 1,
             total_pages: 1,
         };
-        let html = render_admin_post_form(None, None, None, &cover, &[], &[], 480, &[]);
+        let html = render_admin_post_form(None, None, None, &cover, &[], &[], 480, &[], "");
         assert!(
             html.contains("<option value=\"future\" "),
             "新建页应有「定时」状态"
@@ -7065,6 +7306,101 @@ mod tests {
             html.contains("scheduled_at:data.get('scheduled_at')"),
             "编辑器应经 JSON 提交 scheduled_at"
         );
+    }
+
+    #[test]
+    fn post_editor_renders_plaintext_password_field() {
+        let cover = CoverPickerState {
+            candidates: Vec::new(),
+            keyword: String::new(),
+            page: 1,
+            total_pages: 1,
+        };
+        let html = render_admin_post_form(None, None, None, &cover, &[], &[], 480, &[], "秘密口令");
+        assert!(
+            html.contains("name=\"password\" value=\"秘密口令\""),
+            "后台应能看见并可修改当前口令（Q23 明文口径）"
+        );
+        assert!(
+            html.contains("password:data.get('password')"),
+            "编辑器应经 JSON 提交 password"
+        );
+    }
+
+    fn sample_detail() -> PostDetail {
+        PostDetail {
+            id: 77,
+            title: "受保护样本".to_string(),
+            content: "不可外泄的正文".to_string(),
+            excerpt: "不可外泄的摘要".to_string(),
+            author: "站长".to_string(),
+            date: "2027-01-02 10:00:00".to_string(),
+            date_gmt: "2027-01-02 02:00:00".to_string(),
+            modified: "2027-01-02 10:00:00".to_string(),
+            modified_gmt: "2027-01-02 02:00:00".to_string(),
+            slug: "protected-sample".to_string(),
+            comment_status: "open".to_string(),
+            terms: Vec::new(),
+            comments: Vec::new(),
+            comment_page: 1,
+            comment_total_pages: 1,
+            thumbnail: None,
+            thumbnail_srcset: None,
+            thumbnail_sizes: None,
+            url: "http://localhost:8080/2027/01/02/protected-sample/".to_string(),
+            password_required: false,
+        }
+    }
+
+    #[test]
+    fn password_gate_renders_form_and_hides_content() {
+        let options = SiteOptions {
+            home: "http://localhost:8080".to_string(),
+            ..SiteOptions::default()
+        };
+        let detail = sample_detail();
+        let html = render_password_gate(&options, &detail, false);
+        assert!(html.contains("受保护：受保护样本"));
+        assert!(html.contains("action=\"/postpass\""));
+        assert!(html.contains("name=\"post_id\" value=\"77\""));
+        assert!(html.contains("name=\"post_password\""));
+        assert!(html.contains("此内容受密码保护"));
+        assert!(
+            !html.contains("不可外泄的正文") && !html.contains("不可外泄的摘要"),
+            "口令页不得泄漏受保护正文与摘要"
+        );
+        assert!(!html.contains("密码不正确"), "首次展示不报错");
+
+        let failed = render_password_gate(&options, &detail, true);
+        assert!(failed.contains("密码不正确"));
+    }
+
+    #[test]
+    fn postpass_redirect_path_strips_site_home() {
+        assert_eq!(
+            postpass_redirect_path(
+                "http://localhost:8080",
+                "http://localhost:8080/2027/01/02/protected-sample/"
+            ),
+            "/2027/01/02/protected-sample/"
+        );
+        assert_eq!(
+            postpass_redirect_path("http://localhost:8080/", "/p/1/"),
+            "/p/1/"
+        );
+        // 外站绝对地址收敛成站内路径，避免开放重定向。
+        assert_eq!(
+            postpass_redirect_path("http://localhost:8080", "https://evil.example/x"),
+            "/https://evil.example/x"
+        );
+    }
+
+    #[test]
+    fn password_length_is_capped_at_form_limit() {
+        assert!(post_password_invalid(&None).is_none());
+        assert!(post_password_invalid(&Some(String::new())).is_none());
+        assert!(post_password_invalid(&Some("x".repeat(255))).is_none());
+        assert!(post_password_invalid(&Some("x".repeat(256))).is_some());
     }
 
     #[test]

@@ -122,6 +122,7 @@ async fn list_pages_orders_by_parent_menu_order_id() {
             menu_order: Some(menu_order),
             thumbnail_id: None,
             scheduled_at: None,
+            password: None,
         }
     };
 
@@ -1351,6 +1352,7 @@ async fn attachment_delete_clears_foreign_thumbnail_reference() {
             menu_order: None,
             thumbnail_id: None,
             scheduled_at: None,
+            password: None,
         })
         .await
         .expect("封面引用文章新建失败");
@@ -1427,6 +1429,7 @@ async fn attachment_parent_must_exist_when_nonzero() {
             menu_order: None,
             thumbnail_id: None,
             scheduled_at: None,
+            password: None,
         })
         .await
         .expect("临时文章新建失败");
@@ -1543,6 +1546,7 @@ async fn attachment_update_rewrites_title_alt_and_parent() {
             menu_order: None,
             thumbnail_id: None,
             scheduled_at: None,
+            password: None,
         })
         .await
         .expect("临时文章新建失败");
@@ -1792,6 +1796,7 @@ async fn admin_post_list_limit_offset_and_count_pagination() {
             menu_order: None,
             thumbnail_id: None,
             scheduled_at: None,
+            password: None,
         };
         ids.push(repo.upsert_post(&req).await.expect("临时文章新建失败"));
     }
@@ -1958,6 +1963,7 @@ async fn sticky_post_sorts_to_front_of_front_list() {
         menu_order: None,
         thumbnail_id: None,
         scheduled_at: None,
+        password: None,
     };
     let id_a = repo
         .upsert_post(&mk("reg-sticky-a", "置顶 A"))
@@ -2033,6 +2039,7 @@ async fn revision_snapshots_persist_list_and_cascade_delete() {
         menu_order: None,
         thumbnail_id: None,
         scheduled_at: None,
+        password: None,
     };
     let id = repo
         .upsert_post(&mk("初版标题", "初版正文", "rev-a"))
@@ -2089,6 +2096,7 @@ async fn restore_revision_copies_snapshot_back_and_keeps_pre_restore_snapshot() 
         menu_order: None,
         thumbnail_id: None,
         scheduled_at: None,
+        password: None,
     };
     let id = repo
         .upsert_post(&mk("初版标题", "初版正文", "rev-r"))
@@ -2368,6 +2376,7 @@ async fn post_can_be_trashed_and_deleted_permanently() {
         menu_order: None,
         thumbnail_id: None,
         scheduled_at: None,
+        password: None,
     };
     let id = repo.upsert_post(&req).await.expect("临时文章新建失败");
 
@@ -2443,6 +2452,7 @@ async fn post_slug_gets_unique_suffix_on_conflict() {
         menu_order: None,
         thumbnail_id: None,
         scheduled_at: None,
+        password: None,
     };
 
     let id_a = repo
@@ -2487,6 +2497,7 @@ async fn post_slug_gets_unique_suffix_on_conflict() {
         menu_order: None,
         thumbnail_id: None,
         scheduled_at: None,
+        password: None,
     };
     let id_chinese = repo.upsert_post(&chinese).await.expect("中文标题新建失败");
     let slug_chinese = repo.get_post_by_id(id_chinese).await.unwrap().unwrap().slug;
@@ -2515,6 +2526,7 @@ async fn post_slug_gets_unique_suffix_on_conflict() {
         menu_order: None,
         thumbnail_id: None,
         scheduled_at: None,
+        password: None,
     };
     let id_empty = repo.upsert_post(&punct).await.expect("纯标点标题新建失败");
     let slug_empty = repo.get_post_by_id(id_empty).await.unwrap().unwrap().slug;
@@ -2550,6 +2562,7 @@ async fn post_thumbnail_can_be_attached_replaced_unbound_and_rejected() {
         menu_order: None,
         thumbnail_id,
         scheduled_at: None,
+        password: None,
     };
 
     // 新建文章挂封面到样例附件 6。
@@ -2678,6 +2691,7 @@ async fn search_keyword_with_injection_vector_is_treated_as_literal() {
         menu_order: None,
         thumbnail_id: None,
         scheduled_at: None,
+        password: None,
     };
     let id = repo
         .upsert_post(&req)
@@ -3041,6 +3055,7 @@ async fn publish_due_future_posts_converts_only_due_posts() {
         menu_order: None,
         thumbnail_id: None,
         scheduled_at: None,
+        password: None,
     };
 
     let due_id = repo
@@ -3134,6 +3149,7 @@ async fn scheduled_status_converts_local_input_to_utc_post_date() {
         menu_order: None,
         thumbnail_id: None,
         scheduled_at: scheduled.map(str::to_string),
+        password: None,
     };
 
     // 未来时刻：状态保持 future，post_date 存换算后的 UTC。
@@ -3221,6 +3237,7 @@ async fn update_post_reschedules_future_and_publishes_when_due() {
         menu_order: None,
         thumbnail_id: None,
         scheduled_at: scheduled.map(str::to_string),
+        password: None,
     };
 
     let id = repo
@@ -3357,6 +3374,7 @@ async fn admin_post_filter_narrows_list_and_count_consistently() {
         menu_order: None,
         thumbnail_id: None,
         scheduled_at: None,
+        password: None,
     };
     let category_id = repo
         .list_admin_terms(Some("category"))
@@ -3591,6 +3609,7 @@ async fn admin_user_filter_paginates_and_delete_reassigns_posts() {
             menu_order: None,
             thumbnail_id: None,
             scheduled_at: None,
+            password: None,
         })
         .await
         .expect("新建待转移文章失败");
@@ -3659,6 +3678,7 @@ async fn trash_sweep_only_picks_expired_trash_and_clears_old_spam() {
         menu_order: None,
         thumbnail_id: None,
         scheduled_at: None,
+        password: None,
     };
 
     let expired = repo
