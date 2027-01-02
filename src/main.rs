@@ -170,6 +170,14 @@ async fn main() -> anyhow::Result<()> {
             .route(
                 "/admin/api/comments/{id}/unapprove",
                 post(api_admin_comment_unapprove),
+            )
+            .route(
+                "/admin/api/comments/{id}/trash",
+                post(api_admin_comment_trash),
+            )
+            .route(
+                "/admin/api/comments/{id}/untrash",
+                post(api_admin_comment_untrash),
             ),
         &state,
         Capability::ManageComments,
@@ -1509,7 +1517,11 @@ async fn api_admin_comment_list(
 }
 
 async fn api_admin_comment_approve(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
-    match state.repo.set_comment_approved(id, true).await {
+    match state
+        .repo
+        .set_comment_status(id, CommentVerdict::Approved)
+        .await
+    {
         Ok(()) => Json(serde_json::json!({ "id": id, "status": "approved" })).into_response(),
         Err(err) => repo_error_response(err),
     }
@@ -1519,8 +1531,38 @@ async fn api_admin_comment_unapprove(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Response {
-    match state.repo.set_comment_approved(id, false).await {
+    match state
+        .repo
+        .set_comment_status(id, CommentVerdict::Pending)
+        .await
+    {
         Ok(()) => Json(serde_json::json!({ "id": id, "status": "unapproved" })).into_response(),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+/// 后台把评论移入垃圾箱（对齐 WP `wp_trash_comment()`：`comment_approved` 置 `trash`，
+/// 同时把已批准评论从文章计数里扣掉；前台只取 `comment_approved='1'`，移入后即不可见）。
+async fn api_admin_comment_trash(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state
+        .repo
+        .set_comment_status(id, CommentVerdict::Trash)
+        .await
+    {
+        Ok(()) => Json(serde_json::json!({ "id": id, "status": "trashed" })).into_response(),
+        Err(err) => repo_error_response(err),
+    }
+}
+
+/// 从垃圾箱还原（对齐 WP `wp_untrash_comment()`：还原后回到待审 `comment_approved='0'`，
+/// 与 WP 一致不做「还原为已批准」的自动恢复）。
+async fn api_admin_comment_untrash(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state
+        .repo
+        .set_comment_status(id, CommentVerdict::Pending)
+        .await
+    {
+        Ok(()) => Json(serde_json::json!({ "id": id, "status": "pending" })).into_response(),
         Err(err) => repo_error_response(err),
     }
 }
@@ -5366,9 +5408,22 @@ fn render_admin_comment_list(
                     id = c.id,
                 )
             };
+            // 垃圾箱动作（D-4）：非垃圾箱状态给「移入垃圾箱」，垃圾箱状态给「还原」（回到待审）。
+            let trash_action = if c.approved == "trash" {
+                format!(
+                    r#"<form method="post" action="/admin/api/comments/{id}/untrash" style="display:inline" onsubmit="return confirm('确认从垃圾箱还原该评论（还原为待审）？')"><button type="submit">还原</button></form>"#,
+                    id = c.id,
+                )
+            } else {
+                format!(
+                    r#"<form method="post" action="/admin/api/comments/{id}/trash" style="display:inline" onsubmit="return confirm('确认把该评论移入垃圾箱？')"><button type="submit">移入垃圾箱</button></form>"#,
+                    id = c.id,
+                )
+            };
             let action = format!(
-                r#"{approve} <a href="/admin/comments/{id}/edit">编辑</a> <form method="post" action="/admin/api/comments/{id}/delete" style="display:inline" onsubmit="return confirm('确认永久删除该评论？')"><button type="submit">删除</button></form>"#,
+                r#"{approve} {trash_action} <a href="/admin/comments/{id}/edit">编辑</a> <form method="post" action="/admin/api/comments/{id}/delete" style="display:inline" onsubmit="return confirm('确认永久删除该评论？')"><button type="submit">删除</button></form>"#,
                 approve = approve_action,
+                trash_action = trash_action,
                 id = c.id,
             );
             format!(
@@ -6707,6 +6762,41 @@ mod tests {
         assert!(html.contains("/admin/api/comments/7/delete"));
         assert!(html.contains("编辑"));
         assert!(html.contains("删除"));
+    }
+
+    #[test]
+    fn comment_list_renders_trash_and_untrash_actions() {
+        // D-4：非垃圾箱状态给「移入垃圾箱」，垃圾箱状态给「还原」（还原为待审）。
+        let active = vec![CommentSummary {
+            id: 8,
+            post_id: 1,
+            post_title: "示例文章".to_string(),
+            author: "读者甲".to_string(),
+            date: "2026-01-01 10:00:00".to_string(),
+            content: "第一条留言".to_string(),
+            approved: "1".to_string(),
+            comment_type: "comment".to_string(),
+        }];
+        let html = render_admin_comment_list(&active, None, Some("all"), 1, 1, 0);
+        assert!(html.contains(r#"action="/admin/api/comments/8/trash""#));
+        assert!(html.contains("移入垃圾箱"));
+        assert!(!html.contains(r#"action="/admin/api/comments/8/untrash""#));
+
+        let trashed = vec![CommentSummary {
+            id: 9,
+            post_id: 1,
+            post_title: "示例文章".to_string(),
+            author: "读者乙".to_string(),
+            date: "2026-01-02 10:00:00".to_string(),
+            content: "第二条留言".to_string(),
+            approved: "trash".to_string(),
+            comment_type: "comment".to_string(),
+        }];
+        let html = render_admin_comment_list(&trashed, None, Some("trash"), 1, 1, 0);
+        assert!(html.contains(r#"action="/admin/api/comments/9/untrash""#));
+        assert!(html.contains("还原"));
+        assert!(!html.contains(r#"action="/admin/api/comments/9/trash""#));
+        assert!(html.contains("回收站"), "垃圾箱条目应显示回收站徽章");
     }
 
     #[test]

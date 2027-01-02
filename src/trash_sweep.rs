@@ -39,7 +39,7 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// 请求级清理中间件：节流通过时删除超期的回收站文章与垃圾评论。
+/// 请求级清理中间件：节流通过时删除超期的回收站文章、垃圾评论与垃圾箱评论。
 pub async fn sweep_tick(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let days = state.empty_trash_days;
     if days <= 0 {
@@ -76,15 +76,20 @@ pub async fn sweep(state: &AppState, days: i64) -> Result<(usize, i64), String> 
         }
         removed += 1;
     }
-    let spam = state
+    let junk = state
         .repo
-        .delete_expired_spam_comments(days)
+        .delete_expired_junk_comments(days)
         .await
         .map_err(|error| error.to_string())?;
-    if removed > 0 || spam > 0 {
-        tracing::info!(posts = removed, comments = spam, days, "回收站自动清理完成");
+    if removed > 0 || junk > 0 {
+        tracing::info!(
+            posts = removed,
+            comments = junk,
+            days,
+            "回收站与评论垃圾箱自动清理完成"
+        );
     }
-    Ok((removed, spam))
+    Ok((removed, junk))
 }
 
 #[cfg(test)]

@@ -149,6 +149,33 @@ try {
         $approvedList2 = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=approved" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
         $inApproved2 = @($approvedList2.items | Where-Object { $_.id -eq $targetCommentId })
         Assert-True ($inApproved2.Count -eq 0) "已审列表不再出现该评论"
+
+        # 7.1 移入垃圾箱（D-4）：待审 → trash，计数不变（待审本就不计数）
+        $trashResp = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/comments/$targetCommentId/trash" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
+        Assert-True ($trashResp.status -eq "trashed") "移入垃圾箱返回 status=trashed（实际 $($trashResp.status)）"
+        $trashFlag = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}comments WHERE comment_ID=$targetCommentId AND comment_approved='trash';"
+        Assert-True ($trashFlag -eq 1) "移入垃圾箱后落库为 trash"
+
+        $trashList = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=trash" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
+        $inTrash = @($trashList.items | Where-Object { $_.id -eq $targetCommentId })
+        Assert-True ($inTrash.Count -eq 1) "垃圾箱列表可检索到该评论"
+        $pendingList3 = Invoke-RestMethod -UseBasicParsing "$BaseUrl/admin/api/comments?status=pending" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
+        $inPending3 = @($pendingList3.items | Where-Object { $_.id -eq $targetCommentId })
+        Assert-True ($inPending3.Count -eq 0) "移入垃圾箱后待审列表不再出现"
+        $countInTrash = Get-Scalar "SELECT comment_count FROM ${TablePrefix}posts WHERE ID=$targetPostId;"
+        Assert-True ($countInTrash -eq $baselinePostCount) "待审移入垃圾箱不改文章计数（$countInTrash）"
+
+        $trashPage = Invoke-WebRequest -UseBasicParsing "$BaseUrl/admin/comments?status=trash" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
+        Assert-True ($trashPage.StatusCode -eq 200) "后台评论垃圾箱页返回 200"
+        Assert-True ($trashPage.Content.Contains("/admin/api/comments/$targetCommentId/untrash")) "垃圾箱行内提供还原入口"
+
+        # 7.2 还原：trash → 待审，计数仍不变
+        $untrashResp = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/comments/$targetCommentId/untrash" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
+        Assert-True ($untrashResp.status -eq "pending") "还原返回 status=pending（实际 $($untrashResp.status)）"
+        $restoredInner = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}comments WHERE comment_ID=$targetCommentId AND comment_approved='0';"
+        Assert-True ($restoredInner -eq 1) "还原后落库为待审"
+        $countAfterUntrash = Get-Scalar "SELECT comment_count FROM ${TablePrefix}posts WHERE ID=$targetPostId;"
+        Assert-True ($countAfterUntrash -eq $baselinePostCount) "还原后文章计数不变（$countAfterUntrash）"
     }
 
     # 8. 不存在评论审核返回 404
