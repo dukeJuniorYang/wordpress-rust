@@ -9,7 +9,8 @@ const DEFAULT_COMMENT_FLOOD_INTERVAL_SECS: u64 = 15;
 const DEFAULT_REGISTER_RATE_LIMIT: Quota = Quota::new(600, 5);
 /// 找回密码请求的缺省配额：同一 IP 10 分钟 3 次。
 const DEFAULT_FORGOT_RATE_LIMIT: Quota = Quota::new(600, 3);
-/// 回收站 / 垃圾评论的保留天数，对齐 WP `EMPTY_TRASH_DAYS`（默认 30 天，0 表示永不清理）。
+/// 回收站 / 垃圾评论的保留天数，对齐 WP `EMPTY_TRASH_DAYS`（默认 30 天；
+/// `0` 表示禁用回收站——后台「移入回收站」直接永久删除，与 `wp_trash_post()` 一致）。
 const DEFAULT_EMPTY_TRASH_DAYS: i64 = 30;
 
 /// 数据库后端类型。SQLite 样例库与 MySQL/MariaDB 双侧适配器均已接通，由配置识别后端。
@@ -68,7 +69,8 @@ pub struct AppConfig {
     pub register_rate_limit: Quota,
     /// 找回密码请求限流配额，`FORGOT_RATE_LIMIT="次数/窗口秒"` 可覆盖。
     pub forgot_rate_limit: Quota,
-    /// 回收站文章与垃圾评论的保留天数，`EMPTY_TRASH_DAYS` 可覆盖；0 表示永不自动清理。
+    /// 回收站文章与垃圾评论的保留天数，`EMPTY_TRASH_DAYS` 可覆盖；
+    /// `0` 表示禁用回收站（移入即永久删除，自动清理无事可做）。
     pub empty_trash_days: i64,
 }
 

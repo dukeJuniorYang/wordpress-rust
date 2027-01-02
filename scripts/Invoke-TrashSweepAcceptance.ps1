@@ -12,8 +12,10 @@
     4. 核验：超期回收站文章被永久删除、当天回收站文章保留、已发布文章保留、
        旧垃圾评论被删除、新垃圾评论保留；
     5. 幂等：再触发一轮返回 posts=0 / comments=0；
-    6. EMPTY_TRASH_DAYS=0（永不清理）场景：脚本检测到该环境变量为 0 时改为断言 skipped=true
-       且两条超期数据都保留；
+    6. EMPTY_TRASH_DAYS=0（禁用回收站，与 WP `wp_trash_post()` 同义）场景：脚本检测到该环境变量
+       为 0 时改为断言 ① sweep 返回 skipped=true 且既有 trash 数据不被自动清理，
+       ② POST /admin/api/posts/{id}/trash 直接永久删除（返回 status=deleted、posts 行清除、
+       不产生 trash 状态）；
     7. 清理：临时文章与评论、user_pass 回退基线。
 
   前置：服务已按真实库环境变量启动（默认 http://127.0.0.1:8080），MySQL 容器在运行。
@@ -48,6 +50,7 @@ $freshPostId = 0
 $hostPostId = 0
 $oldSpamId = 0
 $newSpamId = 0
+$trashProbeId = 0
 
 $expiredSlug = "acceptance-$Marker-expired"
 $freshSlug = "acceptance-$Marker-fresh"
@@ -154,13 +157,24 @@ try {
     Assert-True ($null -ne $first) "清理端点返回 JSON 结果"
 
     if ($sweepDisabled) {
-        # EMPTY_TRASH_DAYS=0：永不清理，端点直接返回 skipped，不执行删除。
+        # EMPTY_TRASH_DAYS=0：回收站被禁用（对齐 WP wp_trash_post()），
+        # 不会有新的回收站内容，sweep 直接 skipped；库里既有的 trash 数据不被自动清理。
         Assert-True ($first.skipped -eq $true) "EMPTY_TRASH_DAYS=0 时返回 skipped=true（实际 $($first.skipped)）"
         Assert-True ($first.posts -eq 0 -and $first.comments -eq 0) "EMPTY_TRASH_DAYS=0 时不执行删除（posts=$($first.posts), comments=$($first.comments)）"
+
+        $trashProbeId = New-TempPost "acceptance-$Marker-trash-probe" "禁用回收站移入即删除样本"
+        Assert-True ($trashProbeId -gt 0) "禁用回收站探测样本创建成功（id=$trashProbeId）"
+        $trashProbe = Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/posts/$trashProbeId/trash" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie)
+        Assert-True ($trashProbe.status -eq "deleted") "EMPTY_TRASH_DAYS=0 时移入回收站直接永久删除（返回 status=$($trashProbe.status)）"
+        $probeRows = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}posts WHERE ID=$trashProbeId;"
+        Assert-True ($probeRows -eq 0) "EMPTY_TRASH_DAYS=0 时 posts 行已清除（$probeRows 行）"
+        $probeTrash = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}posts WHERE ID=$trashProbeId AND post_status='trash';"
+        Assert-True ($probeTrash -eq 0) "EMPTY_TRASH_DAYS=0 时不产生 trash 状态"
+
         $stillExpired = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}posts WHERE ID=$expiredPostId;"
         $stillOldSpam = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}comments WHERE comment_ID=$oldSpamId;"
-        Assert-True ($stillExpired -eq 1) "EMPTY_TRASH_DAYS=0 时超期回收站文章保留"
-        Assert-True ($stillOldSpam -eq 1) "EMPTY_TRASH_DAYS=0 时旧垃圾评论保留"
+        Assert-True ($stillExpired -eq 1) "EMPTY_TRASH_DAYS=0 时库中既有回收站文章不被自动清理"
+        Assert-True ($stillOldSpam -eq 1) "EMPTY_TRASH_DAYS=0 时旧垃圾评论不被自动清理"
     } else {
         Assert-True ($first.posts -ge 1) "清理至少删除 1 篇超期回收站文章（posts=$($first.posts)）"
         Assert-True ($first.comments -ge 1) "清理至少删除 1 条旧垃圾评论（comments=$($first.comments)）"
@@ -184,7 +198,7 @@ try {
     }
 } finally {
     # 7. 清理临时数据并回退口令
-    foreach ($id in @($expiredPostId, $freshPostId, $hostPostId)) {
+    foreach ($id in @($expiredPostId, $freshPostId, $hostPostId, $trashProbeId)) {
         if ($id -gt 0) {
             Invoke-MysqlSql "DELETE FROM ${TablePrefix}postmeta WHERE post_id=$id;" | Out-Null
             Invoke-MysqlSql "DELETE FROM ${TablePrefix}posts WHERE ID=$id;" | Out-Null

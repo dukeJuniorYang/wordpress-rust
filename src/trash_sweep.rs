@@ -1,5 +1,8 @@
 //! 回收站与垃圾评论的自动清理：对齐 WP `EMPTY_TRASH_DAYS` 的请求触发口径。
 //!
+//! `EMPTY_TRASH_DAYS` 的 `0` 语义与 WP 一致——禁用回收站（`wp_trash_post()` 直接永久删除），
+//! 因此 `0` 时没有回收站内容可清理，中间件与手动入口都直接跳过。
+//!
 //! WP 的 `wp_scheduled_delete` 同样挂在 `wp-cron` 上，由请求顺带触发；这里沿用
 //! [`crate::publish_tick`] 的做法——收到请求时判断距上次清理是否已过间隔，过了就
 //! 把超期的 `trash` 文章与 `spam` 评论永久删除，然后继续处理该请求。不另起常驻线程。
@@ -40,7 +43,8 @@ fn now_millis() -> u64 {
 pub async fn sweep_tick(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let days = state.empty_trash_days;
     if days <= 0 {
-        // `EMPTY_TRASH_DAYS=0` 表示永不自动清理，与 WP 同义。
+        // `EMPTY_TRASH_DAYS=0` 表示回收站被禁用（移入即永久删除，不会产生 `trash` 状态），
+        // 不存在可清理的回收站内容，直接放行。
         return next.run(req).await;
     }
     let now = now_millis();
