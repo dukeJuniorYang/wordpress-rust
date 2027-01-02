@@ -6,6 +6,7 @@
 
 ### 新增
 
+- 前台页 head 注入 feed 自动发现（`docs/17` §3.4 偏差修复）：`seo_layer` 对每张前台 200 HTML 追加 `<link rel="alternate" type="application/rss+xml" title="{站点名} &raquo; Feed" href="{home}/feed">`，对齐 WP `feed_links()`，阅读器与浏览器扩展可直接发现订阅地址；站点名先转义再拼 `&raquo;` 实体，标题为空时退化为 `Feed`。新增单测 `feed_alternate_link_declares_site_feed`，`Invoke-FeedAcceptance.ps1` 增 4 项断言（首页声明、指向 `/feed`、标题含「站点名 » Feed」、文章页同样声明）。
 - 附件删除清理别处封面引用（`docs/17` §3.4 偏差 D-3 修复，对齐 WP `wp_delete_attachment()` 的 `delete_metadata`）：`delete_attachment`（Sqlite / MySQL 双侧）在删附件自身 meta 前先按 `meta_key = '_thumbnail_id' AND meta_value = <附件 ID>` 清掉指向该附件的封面引用，被删附件的 `_thumbnail_id` 不再悬空、文章本身不级联删除；新增单测 `attachment_delete_clears_foreign_thumbnail_reference`（直查 `postmeta` 断言引用 1 → 0 且文章存活），`Invoke-MediaDeleteAcceptance.ps1` 增三段断言（预置引用、删除后清零、文章仍在，无可用文章时输出 SKIP）。
 - `/robots.txt` 追加 sitemap 指针（`docs/17` §3.4 偏差 D-2 修复，对齐 `WP_Sitemaps::add_robots()`）：`blog_public=1` 时输出 `User-agent: *` / `Disallow: /admin` / `Sitemap: <home>/sitemap.xml`（host 取 `home` 选项并去尾斜杠），`blog_public=0` 时仍整站 `Disallow: /` 且不给指针；`Invoke-SearchEngineVisibilityAcceptance.ps1` 增三项断言（指针存在、形态正确、所指 sitemap 实际可访问 200）并扩至 22 项。
 - 后台评论垃圾箱入口（`docs/17` G-13 / 偏差 D-4 修复，对齐 `wp_trash_comment()` / `wp_untrash_comment()`）：新增 `POST /admin/api/comments/{id}/trash`（任意状态 → `trash`，返回 `status=trashed`）与 `POST /admin/api/comments/{id}/untrash`（`trash` → 待审，返回 `status=pending`），同在 `ManageComments` 能力组并受 nonce 门禁；后台评论列表按当前状态给「移入垃圾箱」或「还原」按钮，`?status=trash` 直接可筛（徽标与过滤子句原本已支持 `trash`，此处补上写入路径）。新增单测 `trash_comment_decrements_count_and_untrash_returns_to_pending`、`comment_list_renders_trash_and_untrash_actions`，`Invoke-AdminCommentModerationAcceptance.ps1` 增 10 项断言（移入回 `trashed`、落库 `trash`、垃圾箱列表可检索、待审 / 已审列表剔除、计数不变、后台垃圾箱页 200 且行内有还原入口、还原回 `pending` 与落库 `0`）。
@@ -101,4 +102,5 @@
 
 ### 新增
 
+- 前台页 head 注入 feed 自动发现（`docs/17` §3.4 偏差修复）：`seo_layer` 对每张前台 200 HTML 追加 `<link rel="alternate" type="application/rss+xml" title="{站点名} &raquo; Feed" href="{home}/feed">`，对齐 WP `feed_links()`，阅读器与浏览器扩展可直接发现订阅地址；站点名先转义再拼 `&raquo;` 实体，标题为空时退化为 `Feed`。新增单测 `feed_alternate_link_declares_site_feed`，`Invoke-FeedAcceptance.ps1` 增 4 项断言（首页声明、指向 `/feed`、标题含「站点名 » Feed」、文章页同样声明）。
 - 首个可用版本；范围见 README 与 `docs/`。

@@ -81,6 +81,15 @@ try {
     $feedSlash = Get-Raw "/feed/"
     Assert-True ($feedSlash.StatusCode -eq 200) "/feed/ 返回 200（实际 $($feedSlash.StatusCode)）"
 
+    # ---------- 1.1 head 里的自动发现声明（对齐 WP feed_links()） ----------
+    $homePage = Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 "$BaseUrl/"
+    $homeHtml = "$($homePage.Content)"
+    Assert-True ($homeHtml -match '<link rel="alternate" type="application/rss\+xml"') "首页 head 声明 feed alternate"
+    Assert-True ($homeHtml -match 'href="[^"]*/feed"') "feed alternate 指向 /feed"
+    Assert-True ($homeHtml -match 'title="[^"]* &raquo; Feed"') "feed alternate 带「站点名 » Feed」标题"
+    $postPage = Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 "$BaseUrl/$MarkerSlug/"
+    Assert-True ("$($postPage.Content)" -match '<link rel="alternate" type="application/rss\+xml"') "文章页 head 声明 feed alternate"
+
     # ---------- 2. 文档结构 ----------
     $xml = "$($feed.Content)"
     Assert-True ($xml.StartsWith("<?xml version=`"1.0`" encoding=`"UTF-8`"?>")) "feed 以 XML 声明开头"

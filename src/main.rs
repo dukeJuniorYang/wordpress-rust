@@ -671,6 +671,10 @@ async fn seo_layer(State(state): State<AppState>, req: Request, next: Next) -> R
         .as_ref()
         .map(|item| item.home.clone())
         .unwrap_or_default();
+    let title = options
+        .as_ref()
+        .map(|item| item.title.clone())
+        .unwrap_or_default();
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
     headers.insert(
@@ -710,6 +714,9 @@ async fn seo_layer(State(state): State<AppState>, req: Request, next: Next) -> R
             r#"<link rel="canonical" href="{}">"#,
             html_escape(&href)
         ));
+        // feed 自动发现（对齐 WP `feed_links()`）：每张前台 HTML 页在 head 里声明站点 feed，
+        // 阅读器与浏览器扩展据此发现订阅地址，不需要用户手抄 `/feed`。
+        injection.push_str(&feed_alternate_link(&home, &title));
     }
     if injection.is_empty() {
         return response;
@@ -728,6 +735,26 @@ async fn seo_layer(State(state): State<AppState>, req: Request, next: Next) -> R
     // 长度变了，交给下游按实际字节重算，避免沿用旧的 Content-Length。
     parts.headers.remove(header::CONTENT_LENGTH);
     Response::from_parts(parts, Body::from(patched))
+}
+
+/// 站点 feed 的自动发现声明，对齐 WP `feed_links()` 输出的
+/// `<link rel="alternate" type="application/rss+xml" title="{blogname} &raquo; Feed" href="...">`。
+///
+/// 地址用不带尾斜杠的 `/feed`（路由对 `/feed` 与 `/feed/` 都响应），与 `sitemap.xml`
+/// 里的无尾斜杠形态保持一致。
+fn feed_alternate_link(home: &str, site_title: &str) -> String {
+    let home = home.trim().trim_end_matches('/');
+    let site_title = site_title.trim();
+    // 标题先转义再拼实体，否则 `&raquo;` 会被二次转义成 `&amp;raquo;`。
+    let label = if site_title.is_empty() {
+        "Feed".to_string()
+    } else {
+        format!("{} &raquo; Feed", html_escape(site_title))
+    };
+    format!(
+        r#"<link rel="alternate" type="application/rss+xml" title="{}" href="{}/feed">"#,
+        label, home
+    )
 }
 
 /// 自指 canonical 地址：`home` + 请求路径，折叠重复斜杠、去掉尾部斜杠（根路径保留 `/`）。
@@ -7318,6 +7345,22 @@ mod tests {
 
         let quiet = render_admin_profile(&user, false);
         assert!(!quiet.contains("资料已保存"));
+    }
+
+    #[test]
+    fn feed_alternate_link_declares_site_feed() {
+        assert_eq!(
+            feed_alternate_link("http://localhost:8080/", "示例站点"),
+            r#"<link rel="alternate" type="application/rss+xml" title="示例站点 &raquo; Feed" href="http://localhost:8080/feed">"#
+        );
+        assert_eq!(
+            feed_alternate_link("http://localhost:8080", ""),
+            r#"<link rel="alternate" type="application/rss+xml" title="Feed" href="http://localhost:8080/feed">"#
+        );
+        assert_eq!(
+            feed_alternate_link("", "Site"),
+            r#"<link rel="alternate" type="application/rss+xml" title="Site &raquo; Feed" href="/feed">"#
+        );
     }
 
     #[test]
