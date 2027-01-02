@@ -625,10 +625,27 @@ pub fn permalink_post_id_from_segments(structure: &str, segments: &[&str]) -> Op
     post_id
 }
 
+/// 后台列表页码越界时的规范地址：WP `WP_List_Table::set_pagination_args()` 会
+/// `wp_redirect( add_query_arg( 'paged', $total_pages ) )`，即 302 回最后一页。
+/// 未越界、或本来就没有数据（`total_pages <= 0`）时返回 `None`。
+/// `suffix` 是已编码的筛选串（带前导 `&`），保证跳转后筛选条件不丢。
+pub fn admin_paged_overflow_location(
+    base: &str,
+    page: i64,
+    total_pages: i64,
+    suffix: &str,
+) -> Option<String> {
+    if total_pages <= 0 || page <= total_pages {
+        return None;
+    }
+    Some(format!("{base}?paged={total_pages}{suffix}"))
+}
+
 /// 后台列表分页导航；仅一页时返回空串。`base_path` 为分页链接前缀（不含查询串），
 /// `query_key` 为筛选关键词参数名。
 ///
-/// 后台沿用查询串形态（`?page=N`），与 WP 后台 `paged` 参数同属「查询串驱动」；
+/// 后台沿用查询串形态，参数名 `paged`——与 WP 后台 `WP_List_Table::get_pagenum()` 读取
+/// `$_REQUEST['paged']`、翻页链接 `add_query_arg( 'paged', … )` 的口径一致；
 /// 前台归档另走 [`render_archive_pagination`] 的路径形态。
 pub fn render_pagination(
     page: i64,
@@ -648,7 +665,7 @@ pub fn render_pagination(
     let mut links: Vec<String> = Vec::new();
     if page > 1 {
         links.push(format!(
-            r#"<a href="{base}?page={prev}{search}">上一页</a>"#,
+            r#"<a href="{base}?paged={prev}{search}">上一页</a>"#,
             base = html_escape(base_path),
             prev = page - 1,
             search = search_part
@@ -656,7 +673,7 @@ pub fn render_pagination(
     }
     if page < total_pages {
         links.push(format!(
-            r#"<a href="{base}?page={next}{search}">下一页</a>"#,
+            r#"<a href="{base}?paged={next}{search}">下一页</a>"#,
             base = html_escape(base_path),
             next = page + 1,
             search = search_part

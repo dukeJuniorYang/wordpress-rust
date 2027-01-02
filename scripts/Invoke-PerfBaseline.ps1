@@ -5,7 +5,7 @@
 .DESCRIPTION
   对已启动的服务采样两类路径的延迟分布与并发吞吐：
     - 前台只读：首页列表 `/`、JSON 列表 `/api/posts`、文章详情（slug 自动发现，回退样例 slug）；
-    - 后台分页：`/admin/posts`、`/admin/comments?page=1`、`/admin/media?page=1`、`/admin/terms`（登录后采样）；
+    - 后台分页：`/admin/posts`、`/admin/comments?paged=1`、`/admin/media?paged=1`、`/admin/terms`（登录后采样）；
     - 上传（`-IncludeUpload`）：单次小 PNG 上传计时，结束后经删除 API 清理附件记录与物理文件。
 
   脚本只做 HTTP 采样，不编译、不起服务、不重建数据库；后台路径失败记告警，不判失败。
@@ -96,8 +96,8 @@ $paths = @(
     [pscustomobject]@{ Path = "/api/posts"; Auth = "public" },
     [pscustomobject]@{ Path = $detailPath; Auth = "public" },
     [pscustomobject]@{ Path = "/admin/posts"; Auth = "admin" },
-    [pscustomobject]@{ Path = "/admin/comments?page=1"; Auth = "admin" },
-    [pscustomobject]@{ Path = "/admin/media?page=1"; Auth = "admin" },
+    [pscustomobject]@{ Path = "/admin/comments?paged=1"; Auth = "admin" },
+    [pscustomobject]@{ Path = "/admin/media?paged=1"; Auth = "admin" },
     [pscustomobject]@{ Path = "/admin/terms"; Auth = "admin" }
 )
 

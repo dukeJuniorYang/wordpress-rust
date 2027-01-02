@@ -1,7 +1,7 @@
 use axum::{
     Extension, Json,
     extract::{Form, Multipart, Path, Query, State},
-    http::{StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
 use image::codecs::jpeg::JpegEncoder;
@@ -25,6 +25,8 @@ use tracing::error;
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 pub struct MediaQuery {
     q: Option<String>,
+    /// 页码，参数名对齐 WP 后台 `paged`；`page` 为兼容别名。
+    #[serde(rename = "paged", alias = "page")]
     page: Option<i64>,
 }
 
@@ -926,6 +928,25 @@ pub async fn admin_media_page(
         Ok(records) => {
             let items: Vec<MediaItem> = records.iter().map(media_item_from_record).collect();
             let total_pages = (total + per_page - 1) / per_page.max(1);
+            // WP `WP_List_Table::set_pagination_args()`：页越界时 302 回末页（保留关键词）。
+            let suffix = match keyword.map(str::trim) {
+                Some(value) if !value.is_empty() => {
+                    format!("&q={}", crate::util::url_encode(value))
+                }
+                _ => String::new(),
+            };
+            if let Some(location) = crate::util::admin_paged_overflow_location(
+                "/admin/media",
+                page,
+                total_pages,
+                &suffix,
+            ) {
+                let mut response = StatusCode::FOUND.into_response();
+                if let Ok(value) = HeaderValue::from_str(&location) {
+                    response.headers_mut().insert(header::LOCATION, value);
+                }
+                return response;
+            }
             Html(render_media_page(&items, None, keyword, page, total_pages)).into_response()
         }
         Err(err) => {

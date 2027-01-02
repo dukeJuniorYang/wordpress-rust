@@ -166,6 +166,22 @@ try {
     }
     Assert-True ($legacyHome -eq "/page/2/") "首页旧形态 /?page=2 301 到 /page/2/（实际 $legacyHome）"
 
+    # 越界页：WP `handle_404()` 对一个文章都没命中的分页请求返回 404（首屏空结果才留 200）。
+    $overflowStatus = $null
+    try {
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -MaximumRedirection 0 "$BaseUrl/page/9/" | Out-Null
+    } catch {
+        $overflowStatus = $_.Exception.Response.StatusCode.value__
+    }
+    Assert-True ($overflowStatus -eq 404) "首页越界页 /page/9/ 返回 404（实际 $overflowStatus）"
+    $monthOverflow = $null
+    try {
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -MaximumRedirection 0 "$BaseUrl/2027/01/page/9/" | Out-Null
+    } catch {
+        $monthOverflow = $_.Exception.Response.StatusCode.value__
+    }
+    Assert-True ($monthOverflow -eq 404) "月归档越界页 /2027/01/page/9/ 返回 404（实际 $monthOverflow）"
+
     # ---------- 3c. 日归档分页：/YYYY/MM/DD/page/N/（5 段路径） ----------
     $thirdId = Insert-SamplePost "$MarkerSlug-third" "日期归档样本 2027-01-02 补" "2027-01-02 18:00:00"
     Assert-True (-not [string]::IsNullOrWhiteSpace($thirdId)) "插入当日第二条样本（ID=$thirdId）"
