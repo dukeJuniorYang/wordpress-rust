@@ -15,8 +15,8 @@ use std::path::{Path as FsPath, PathBuf};
 
 use crate::error::RepoError;
 use crate::models::{
-    AdminUser, AttachmentImageSize, AttachmentMetadata, AttachmentRecord, AttachmentUpdateRequest,
-    AttachmentWriteRequest, MediaItem, SiteOptions,
+    AdminUser, AttachmentImageMeta, AttachmentImageSize, AttachmentMetadata, AttachmentRecord,
+    AttachmentUpdateRequest, AttachmentWriteRequest, MediaItem, SiteOptions,
 };
 use crate::state::AppState;
 use crate::util::html_escape;
@@ -33,39 +33,97 @@ pub struct MediaQuery {
 pub const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 12_000;
 
-/// 派生档边界尺寸（像素宽）；高度按比例 fit，不放大原图。
+/// WP `big_image_size_threshold` 缺省值：原图任一边超过该值时另存 `-scaled` 作为 full，
+/// 原图文件仍留在磁盘上（G-29）。
+pub const BIG_IMAGE_SIZE_THRESHOLD: u32 = 2560;
+
+/// WP `max_srcset_image_width` 缺省值：`srcset` 候选宽度超过该值一律剔除（G-28）。
+pub const MAX_SRCSET_IMAGE_WIDTH: u32 = 2048;
+
+/// WP 默认注册的派生尺寸集（`wp_get_registered_image_subsizes()`）：
+/// `thumbnail`（150×150 裁剪）/ `medium`（300）/ `medium_large`（768）/ `large`（1024）/
+/// `1536x1536` / `2048x2048`。宽度为 0 表示该档不启用，高度为 0 表示不限高（等比缩放宽）。
 #[derive(Clone, Copy, Debug)]
 pub struct DerivedSizes {
-    pub thumbnail: u32,
-    pub medium: u32,
-    pub large: u32,
+    pub thumbnail: (u32, u32),
+    pub medium: (u32, u32),
+    pub large: (u32, u32),
+    pub medium_large: u32,
+    pub size_1536: u32,
+    pub size_2048: u32,
 }
 
 impl DerivedSizes {
-    const DEFAULT_THUMBNAIL: u32 = 150;
-    const DEFAULT_MEDIUM: u32 = 300;
-    const DEFAULT_LARGE: u32 = 1024;
+    const DEFAULT_THUMBNAIL: (u32, u32) = (150, 150);
+    const DEFAULT_MEDIUM: (u32, u32) = (300, 0);
+    const DEFAULT_LARGE: (u32, u32) = (1024, 0);
+    /// `medium_large` / `1536x1536` / `2048x2048` 由 `_wp_add_additional_image_sizes()` 固定注册，
+    /// WP 后台「媒体设置」不暴露，故此处不读站点选项。
+    pub const MEDIUM_LARGE: u32 = 768;
+    pub const SIZE_1536: u32 = 1536;
+    pub const SIZE_2048: u32 = 2048;
 
-    /// 默认三档尺寸（对齐 WP `thumbnail_size_w` / `medium_size_w` / `large_size_w` 缺省）。
+    /// 默认尺寸集（对齐 WP 各尺寸的注册缺省值）。
     pub fn defaults() -> Self {
         Self {
             thumbnail: Self::DEFAULT_THUMBNAIL,
             medium: Self::DEFAULT_MEDIUM,
             large: Self::DEFAULT_LARGE,
+            medium_large: Self::MEDIUM_LARGE,
+            size_1536: Self::SIZE_1536,
+            size_2048: Self::SIZE_2048,
         }
     }
 
     /// 从站点选项构造；宽度 ≤0 时回退对应默认档，避免零边界生成异常派生图。
+    /// 高度 0 保留为「不限高」，与 WP `medium_size_h` / `large_size_h` 缺省 0 同义。
     pub fn from_options(options: &crate::models::SiteOptions) -> Self {
-        let normalize = |value: i64, default: u32| {
-            let value = value.max(0) as u32;
-            if value == 0 { default } else { value }
+        let normalize = |width: i64, height: i64, default: (u32, u32)| {
+            let width = width.max(0) as u32;
+            if width == 0 {
+                default
+            } else {
+                (width, height.max(0) as u32)
+            }
         };
         Self {
-            thumbnail: normalize(options.thumbnail_size_w, Self::DEFAULT_THUMBNAIL),
-            medium: normalize(options.medium_size_w, Self::DEFAULT_MEDIUM),
-            large: normalize(options.large_size_w, Self::DEFAULT_LARGE),
+            thumbnail: normalize(
+                options.thumbnail_size_w,
+                options.thumbnail_size_h,
+                Self::DEFAULT_THUMBNAIL,
+            ),
+            medium: normalize(
+                options.medium_size_w,
+                options.medium_size_h,
+                Self::DEFAULT_MEDIUM,
+            ),
+            large: normalize(
+                options.large_size_w,
+                options.large_size_h,
+                Self::DEFAULT_LARGE,
+            ),
+            medium_large: Self::MEDIUM_LARGE,
+            size_1536: Self::SIZE_1536,
+            size_2048: Self::SIZE_2048,
         }
+    }
+
+    /// 注册尺寸清单：名称、宽、高、是否裁剪；顺序对齐 WP 生成优先级
+    /// （`medium` → `large` → `thumbnail` → `medium_large`，其余随后）。
+    pub fn registered(&self) -> [(&'static str, u32, u32, bool); 6] {
+        [
+            ("medium", self.medium.0, self.medium.1, false),
+            ("large", self.large.0, self.large.1, false),
+            (
+                "thumbnail",
+                self.thumbnail.0,
+                self.thumbnail.1,
+                self.thumbnail.1 > 0,
+            ),
+            ("medium_large", self.medium_large, 0, false),
+            ("1536x1536", self.size_1536, self.size_1536, false),
+            ("2048x2048", self.size_2048, self.size_2048, false),
+        ]
     }
 }
 const MEDIA_PER_PAGE: i64 = 10;
@@ -79,6 +137,9 @@ struct StoredMedia {
     metadata: AttachmentMetadata,
     file_abs: PathBuf,
     derived: Vec<PathBuf>,
+    /// 保留件（G-29）：上传原图字节始终留在磁盘；当 `file_path` 指向 `-scaled` / `-rotated`
+    /// 时，这里记录原图绝对路径，供失败回滚清理。
+    preserved: Vec<PathBuf>,
 }
 
 struct UploadFailure {
@@ -138,10 +199,11 @@ pub fn attachment_metadata_from_json(raw: &str) -> Option<AttachmentMetadata> {
         .filter(|metadata| metadata.width > 0 && metadata.height > 0)
 }
 
-/// 从 `_wp_attachment_metadata` 生成 `srcset` 候选串（G-18）。
+/// 从 `_wp_attachment_metadata` 生成 `srcset` 候选串（G-18 / G-28）。
 ///
-/// 口径：只取元数据里真实存在的派生档宽度 + 原图宽度，按宽度升序、同宽度去重；
-/// 少于两个候选（没有派生档、或原图宽度未知）时返回 `None`，避免输出只剩原图的 `srcset`。
+/// 口径对齐 `wp_calculate_image_srcset()`：候选 = 全部派生档 + full，按宽度升序、同宽度去重；
+/// 宽度超过 `max_srcset_image_width`（缺省 2048）的候选剔除，因此超过 2048 的 full 不进 srcset；
+/// 少于两个候选时返回 `None`，避免输出只剩一张图的 `srcset`。
 pub fn srcset_from_metadata(metadata: &AttachmentMetadata) -> Option<String> {
     if metadata.width == 0 || metadata.file.is_empty() {
         return None;
@@ -153,6 +215,7 @@ pub fn srcset_from_metadata(metadata: &AttachmentMetadata) -> Option<String> {
         .map(|size| (size.width, upload_url(&size.file)))
         .collect();
     entries.push((metadata.width, upload_url(&metadata.file)));
+    entries.retain(|(width, _)| *width <= MAX_SRCSET_IMAGE_WIDTH);
     entries.sort_by_key(|(width, _)| *width);
     entries.dedup_by_key(|(width, _)| *width);
     if entries.len() < 2 {
@@ -271,6 +334,10 @@ fn collect_removable_files(target: &AttachmentRecord, others: &[AttachmentRecord
     if !target.file_path.is_empty() {
         candidates.push(target.file_path.clone());
     }
+    // G-29：`-scaled` / `-rotated` 之外的原始上传件也要随记录一起清理。
+    if let Some(original) = metadata.original_image.as_deref() {
+        candidates.push(join_relative(dir, original));
+    }
     for size in metadata.sizes.values() {
         candidates.push(join_relative(dir, &size.file));
     }
@@ -290,6 +357,9 @@ fn collect_removable_files(target: &AttachmentRecord, others: &[AttachmentRecord
             .rsplit_once('/')
             .map(|(d, _)| d)
             .unwrap_or("");
+        if let Some(original) = other_meta.original_image.as_deref() {
+            referenced.insert(join_relative(other_dir, original));
+        }
         for size in other_meta.sizes.values() {
             referenced.insert(join_relative(other_dir, &size.file));
         }
@@ -492,18 +562,6 @@ fn mime_for_extension(path: &str) -> &'static str {
     }
 }
 
-fn save_image(img: &DynamicImage, path: &FsPath, mime: &str) -> Result<(), String> {
-    let result = match mime {
-        "image/png" => img.save_with_format(path, ImageFormat::Png),
-        "image/jpeg" => {
-            DynamicImage::ImageRgb8(img.to_rgb8()).save_with_format(path, ImageFormat::Jpeg)
-        }
-        "image/gif" => img.save_with_format(path, ImageFormat::Gif),
-        _ => return Err(format!("不支持的缩略图输出格式：{mime}")),
-    };
-    result.map_err(|err| format!("生成缩略图失败：{err}"))
-}
-
 /// 把转正后的图按原 MIME 重编码到内存字节。
 /// 方向非平凡时用于写回原图；从像素重新编码，天然不再携带原 EXIF 方向标记。
 /// 元数据保留口径：ICC 色彩 profile 在 PNG/JPEG/WebP 上尽量透传；GIF 编码器不支持
@@ -546,30 +604,91 @@ fn encode_image(img: &DynamicImage, mime: &str, icc: Option<&[u8]>) -> Result<Ve
     Ok(cursor.into_inner())
 }
 
-/// 按 WP 尺寸口径生成一档派生图：保持比例 fit 到 `max` 边界内，不放大原图；
-/// 原图某边未超过 `max` 时返回 `None`，不落第二档文件。
+/// 派生档输出格式：WebP 原图按 WP 缺省生成 JPEG 派生图（浏览器兼容），其余沿用原扩展名与 MIME。
+#[derive(Clone, Copy, Debug)]
+struct DerivedOutput<'a> {
+    base: &'a str,
+    ext: &'a str,
+    mime_type: &'a str,
+}
+
+impl<'a> DerivedOutput<'a> {
+    fn ext_and_mime(&self) -> (&'a str, &'a str) {
+        if self.mime_type == "image/webp" {
+            ("jpg", "image/jpeg")
+        } else {
+            (self.ext, self.mime_type)
+        }
+    }
+}
+
+/// 复刻 `image_resize_dimensions()` 的裁剪分支：目标框只是上界，原图某边小于目标时
+/// 只裁剪较大的那一边（如 600×300 请求 400×400 → 400×300，200×120 请求 150×150 → 150×120），
+/// 不是一律裁成目标方块；锚点固定 center。裁剪结果与原图尺寸几乎相同时不生成。
+fn crop_to_target(img: &DynamicImage, dest_w: u32, dest_h: u32) -> Option<DynamicImage> {
+    let orig_w = img.width();
+    let orig_h = img.height();
+    if orig_w == 0 || orig_h == 0 {
+        return None;
+    }
+    let new_w = dest_w.min(orig_w);
+    let new_h = dest_h.min(orig_h);
+    if new_w == 0 || new_h == 0 {
+        return None;
+    }
+    if new_w == orig_w && new_h == orig_h {
+        return None;
+    }
+    let size_ratio = (new_w as f64 / orig_w as f64).max(new_h as f64 / orig_h as f64);
+    if !size_ratio.is_finite() || size_ratio <= 0.0 {
+        return None;
+    }
+    let crop_w = ((new_w as f64 / size_ratio).round() as u32).min(orig_w);
+    let crop_h = ((new_h as f64 / size_ratio).round() as u32).min(orig_h);
+    if crop_w == 0 || crop_h == 0 {
+        return None;
+    }
+    let sx = (orig_w - crop_w) / 2;
+    let sy = (orig_h - crop_h) / 2;
+    let cropped = img.crop_imm(sx, sy, crop_w, crop_h);
+    Some(cropped.resize_exact(new_w, new_h, image::imageops::FilterType::Lanczos3))
+}
+
+/// 按 WP `image_resize_dimensions()` / `WP_Image_Editor::resize()` 口径生成一档派生图：
+/// - `crop = true`（thumbnail）：中心裁剪，目标框为上界（见 `crop_to_target`）；
+/// - `crop = false`：等比缩到 (宽, 高) 边界内，高为 0 表示不限高（只限宽）；
+/// - 目标不小于原图（无需缩小）时返回 `None`，不放大、不留空档文件。
 fn build_derived_size(
     img: &DynamicImage,
-    max: u32,
-    base: &str,
-    ext: &str,
-    mime_type: &str,
-    target_dir: &FsPath,
-) -> Result<Option<(AttachmentImageSize, PathBuf)>, String> {
-    if img.width() <= max && img.height() <= max {
-        return Ok(None);
-    }
-    let resized = img.thumbnail(max, max);
+    spec: (&'static str, u32, u32, bool),
+    output: DerivedOutput<'_>,
+    icc: Option<&[u8]>,
+) -> Result<Option<(AttachmentImageSize, Vec<u8>)>, String> {
+    let (_, max_w, max_h, crop) = spec;
+    let resized = if crop && max_w > 0 && max_h > 0 {
+        match crop_to_target(img, max_w, max_h) {
+            Some(resized) => resized,
+            None => return Ok(None),
+        }
+    } else {
+        if max_w == 0 && max_h == 0 {
+            return Ok(None);
+        }
+        let box_w = if max_w == 0 { u32::MAX } else { max_w };
+        let box_h = if max_h == 0 { u32::MAX } else { max_h };
+        if img.width() <= box_w && img.height() <= box_h {
+            return Ok(None);
+        }
+        img.resize(box_w, box_h, image::imageops::FilterType::Lanczos3)
+    };
     let width = resized.width();
     let height = resized.height();
-    let (out_ext, out_mime) = if mime_type == "image/webp" {
-        ("jpg", "image/jpeg")
-    } else {
-        (ext, mime_type)
-    };
-    let name = format!("{base}-{width}x{height}.{out_ext}");
-    let path = target_dir.join(&name);
-    save_image(&resized, &path, out_mime)?;
+    if width == 0 || height == 0 {
+        return Ok(None);
+    }
+    let (out_ext, out_mime) = output.ext_and_mime();
+    let name = format!("{}-{}x{}.{}", output.base, width, height, out_ext);
+    let bytes = encode_derived(&resized, out_mime, icc)?;
     Ok(Some((
         AttachmentImageSize {
             file: name,
@@ -577,8 +696,34 @@ fn build_derived_size(
             height,
             mime_type: out_mime.to_string(),
         },
-        path,
+        bytes,
     )))
+}
+
+/// 一次性算出全部注册尺寸的派生档（尺寸名 + 元数据 + 待写字节），上传与旋转两条链路共用。
+fn build_subsizes(
+    img: &DynamicImage,
+    derived_sizes: &DerivedSizes,
+    output: DerivedOutput<'_>,
+    icc: Option<&[u8]>,
+) -> Result<Vec<(String, AttachmentImageSize, Vec<u8>)>, String> {
+    let mut planned = Vec::new();
+    for spec in derived_sizes.registered() {
+        if let Some((size, bytes)) = build_derived_size(img, spec, output, icc)? {
+            planned.push((spec.0.to_string(), size, bytes));
+        }
+    }
+    Ok(planned)
+}
+
+/// JPEG 派生档先转 RGB8（image 的 JPEG 编码器不接受 alpha），其余沿用 `encode_image`。
+/// GIF 保持静态首帧；WebP 仍无损 VP8L。
+fn encode_derived(img: &DynamicImage, mime: &str, icc: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    if mime == "image/jpeg" {
+        let rgb = DynamicImage::ImageRgb8(img.to_rgb8());
+        return encode_image(&rgb, mime, icc);
+    }
+    encode_image(img, mime, icc)
 }
 
 async fn store_media(
@@ -648,56 +793,91 @@ async fn store_image(
 
     let mut base = stem.clone();
     let mut suffix = 1u32;
-    let mut file_abs = target_dir.join(format!("{base}.{ext}"));
-    while file_abs.exists() {
+    let mut original_abs = target_dir.join(format!("{base}.{ext}"));
+    while original_abs.exists() {
         suffix += 1;
         base = format!("{stem}-{suffix}");
-        file_abs = target_dir.join(format!("{base}.{ext}"));
+        original_abs = target_dir.join(format!("{base}.{ext}"));
     }
+    let original_file = format!("{base}.{ext}");
 
-    let relative_file = format!("{year_month}/{base}.{ext}");
-
-    // 方向非平凡：转正图重编码写回原图，清除原 EXIF 方向标记；平凡方向保留上传字节。
-    let (original_bytes, filesize) = if orientation == Orientation::NoTransforms {
-        (bytes.to_vec(), bytes.len() as u64)
-    } else {
-        let encoded = encode_image(&img, mime_type, icc.as_deref())?;
-        let filesize = encoded.len() as u64;
-        (encoded, filesize)
-    };
-    if let Err(err) = tokio::fs::write(&file_abs, &original_bytes).await {
+    // G-29：上传字节原样落盘，不就地重编码、不覆盖；转正/缩小另存为 `-rotated` / `-scaled`。
+    if let Err(err) = tokio::fs::write(&original_abs, bytes).await {
         return Err(format!("写入上传文件失败：{err}"));
     }
 
-    let mut sizes = BTreeMap::new();
-    let mut derived = Vec::new();
-    for (label, max) in [
-        ("thumbnail", derived_sizes.thumbnail),
-        ("medium", derived_sizes.medium),
-        ("large", derived_sizes.large),
-    ] {
-        match build_derived_size(&img, max, &base, ext, mime_type, &target_dir) {
-            Ok(Some((size, path))) => {
-                sizes.insert(label.to_string(), size);
-                derived.push(path);
-            }
-            Ok(None) => {}
-            Err(err) => {
-                for prior in &derived {
-                    let _ = tokio::fs::remove_file(prior).await;
-                }
-                let _ = tokio::fs::remove_file(&file_abs).await;
-                return Err(err);
-            }
+    let rotated = orientation != Orientation::NoTransforms;
+    let scale_down = width > BIG_IMAGE_SIZE_THRESHOLD || height > BIG_IMAGE_SIZE_THRESHOLD;
+    let (full_img, full_name, full_bytes) = if rotated || scale_down {
+        let display = if scale_down {
+            img.resize(
+                BIG_IMAGE_SIZE_THRESHOLD,
+                BIG_IMAGE_SIZE_THRESHOLD,
+                image::imageops::FilterType::Lanczos3,
+            )
+        } else {
+            img.clone()
+        };
+        let data = encode_image(&display, mime_type, icc.as_deref())?;
+        let suffix = if scale_down { "scaled" } else { "rotated" };
+        let name = format!("{base}-{suffix}.{ext}");
+        (display, name, data)
+    } else {
+        (img.clone(), original_file.clone(), bytes.to_vec())
+    };
+
+    let mut preserved: Vec<PathBuf> = Vec::new();
+    let mut full_abs = original_abs.clone();
+    if full_name != original_file {
+        full_abs = target_dir.join(&full_name);
+        if let Err(err) = tokio::fs::write(&full_abs, &full_bytes).await {
+            let _ = tokio::fs::remove_file(&original_abs).await;
+            return Err(format!("写入缩放/转正后的原图失败：{err}"));
         }
+        preserved.push(original_abs.clone());
     }
 
+    // 派生档一律从全分辨率（已按 EXIF 转正）的原图生成，与 WP `_wp_make_subsizes( $sizes, $file )` 同口径。
+    let output = DerivedOutput {
+        base: &base,
+        ext,
+        mime_type,
+    };
+    let planned = match build_subsizes(&img, &derived_sizes, output, icc.as_deref()) {
+        Ok(planned) => planned,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&full_abs).await;
+            let _ = tokio::fs::remove_file(&original_abs).await;
+            return Err(err);
+        }
+    };
+
+    let mut sizes = BTreeMap::new();
+    let mut derived = Vec::new();
+    for (label, size, data) in planned {
+        let path = target_dir.join(&size.file);
+        if let Err(err) = tokio::fs::write(&path, &data).await {
+            for prior in derived.iter().chain(preserved.iter()) {
+                let _ = tokio::fs::remove_file(prior).await;
+            }
+            let _ = tokio::fs::remove_file(&full_abs).await;
+            return Err(format!("写入派生图失败：{err}"));
+        }
+        sizes.insert(label, size);
+        derived.push(path);
+    }
+
+    let relative_file = join_relative(&year_month, &full_name);
     let metadata = AttachmentMetadata {
         file: relative_file.clone(),
-        width,
-        height,
-        filesize,
+        width: full_img.width(),
+        height: full_img.height(),
+        filesize: full_bytes.len() as u64,
         sizes,
+        original_image: (full_name != original_file).then(|| original_file.clone()),
+        image_meta: rotated.then_some(AttachmentImageMeta {
+            orientation: Some(1),
+        }),
     };
 
     Ok(StoredMedia {
@@ -705,8 +885,9 @@ async fn store_image(
         file_path: relative_file,
         mime_type,
         metadata,
-        file_abs,
+        file_abs: full_abs,
         derived,
+        preserved,
     })
 }
 
@@ -750,6 +931,8 @@ async fn store_document(
         height: 0,
         filesize: bytes.len() as u64,
         sizes: BTreeMap::new(),
+        original_image: None,
+        image_meta: None,
     };
 
     Ok(StoredMedia {
@@ -759,6 +942,7 @@ async fn store_document(
         metadata,
         file_abs,
         derived: Vec::new(),
+        preserved: Vec::new(),
     })
 }
 
@@ -883,6 +1067,9 @@ async fn process_upload(
             let _ = tokio::fs::remove_file(&stored.file_abs).await;
             for derived in &stored.derived {
                 let _ = tokio::fs::remove_file(derived).await;
+            }
+            for preserved in &stored.preserved {
+                let _ = tokio::fs::remove_file(preserved).await;
             }
             error!(error = %err, "保存附件记录失败");
             match err {
@@ -1264,34 +1451,23 @@ async fn rotate_attachment_image(
         .unwrap_or("image")
         .to_string();
 
+    // 派生档按上传原件的 stem 命名（去掉 `-scaled` / `-rotated` 后缀），对齐 WP 子尺寸命名口径。
+    let base = base
+        .strip_suffix("-scaled")
+        .or_else(|| base.strip_suffix("-rotated"))
+        .unwrap_or(base.as_str())
+        .to_string();
+    let output = DerivedOutput {
+        base: &base,
+        ext,
+        mime_type: mime,
+    };
+    let planned = build_subsizes(&rotated, &derived_sizes, output, icc.as_deref())?;
     let mut sizes = BTreeMap::new();
     let mut derived_writes: Vec<(String, Vec<u8>)> = Vec::new();
-    for (label, max) in [
-        ("thumbnail", derived_sizes.thumbnail),
-        ("medium", derived_sizes.medium),
-        ("large", derived_sizes.large),
-    ] {
-        if width <= max && height <= max {
-            continue;
-        }
-        let resized = rotated.thumbnail(max, max);
-        let (out_ext, out_mime) = if mime == "image/webp" {
-            ("jpg", "image/jpeg")
-        } else {
-            (ext, mime)
-        };
-        let name = format!("{base}-{}x{}.{out_ext}", resized.width(), resized.height());
-        let data = encode_image(&resized, out_mime, icc.as_deref())?;
-        sizes.insert(
-            label.to_string(),
-            AttachmentImageSize {
-                file: name.clone(),
-                width: resized.width(),
-                height: resized.height(),
-                mime_type: out_mime.to_string(),
-            },
-        );
-        derived_writes.push((name, data));
+    for (label, size, data) in planned {
+        derived_writes.push((size.file.clone(), data));
+        sizes.insert(label, size);
     }
 
     tokio::fs::write(&file_abs, &encoded)
@@ -1315,6 +1491,10 @@ async fn rotate_attachment_image(
         height,
         filesize,
         sizes,
+        original_image: metadata.original_image.clone(),
+        image_meta: Some(AttachmentImageMeta {
+            orientation: Some(1),
+        }),
     })
 }
 
@@ -1467,12 +1647,21 @@ fn render_media_edit_page(
             if size_items.is_empty() {
                 size_items.push("<li>没有派生档（原图未超过任何尺寸档边界）</li>".to_string());
             }
+            let original = match metadata.original_image.as_deref() {
+                Some(name) => format!(
+                    r#"<p class="meta">原图保留：{name}（full 图按 WP 口径另存为 `-scaled` / `-rotated`）</p>"#,
+                    name = html_escape(name)
+                ),
+                None => String::new(),
+            };
             format!(
                 r#"<p class="meta">尺寸：{width} × {height} 像素 · 文件大小：{filesize}</p>
+{original}
 <ul class="sizes">{sizes}</ul>"#,
                 width = metadata.width,
                 height = metadata.height,
                 filesize = format_file_size(Some(metadata.filesize)),
+                original = original,
                 sizes = size_items.join(""),
             )
         }
@@ -1908,13 +2097,18 @@ mod tests {
         assert_eq!(stored.metadata.width, 300);
         assert_eq!(stored.metadata.height, 200);
         assert_eq!(stored.metadata.filesize, bytes.len() as u64);
+        // 300×200 原图未触发阈值与 EXIF 转正：full 仍是上传原件，不记 original_image。
+        assert!(stored.metadata.original_image.is_none());
+        assert!(stored.metadata.image_meta.is_none());
+        assert!(stored.preserved.is_empty());
         let thumb = stored
             .metadata
             .sizes
             .get("thumbnail")
             .expect("应生成 thumbnail 尺寸");
-        assert_eq!((thumb.width, thumb.height), (150, 100));
-        assert_eq!(thumb.file, "my-photo-150x100.png");
+        // G-28：thumbnail 按 WP 缺省裁剪成精确 150×150，不再是等比 150×100。
+        assert_eq!((thumb.width, thumb.height), (150, 150));
+        assert_eq!(thumb.file, "my-photo-150x150.png");
         let thumb_path = stored.derived.first().expect("应生成派生尺寸文件");
         assert!(thumb_path.exists());
         assert!(
@@ -1924,6 +2118,10 @@ mod tests {
         assert!(
             !stored.metadata.sizes.contains_key("large"),
             "300 宽原图不放大，不生成 large"
+        );
+        assert!(
+            !stored.metadata.sizes.contains_key("2048x2048"),
+            "2048 档不放大，不生成"
         );
 
         let second = store_media(
@@ -1942,7 +2140,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn store_media_generates_medium_and_large_for_large_original() {
+    async fn store_media_generates_full_default_size_set_for_large_original() {
         let dir = test_upload_dir("large");
         let bytes = png_bytes(1600, 1000);
         let stored = store_media(
@@ -1965,19 +2163,33 @@ mod tests {
             .sizes
             .get("medium")
             .expect("应生成 medium 档");
+        let medium_large = stored
+            .metadata
+            .sizes
+            .get("medium_large")
+            .expect("应生成 medium_large 档");
         let large = stored.metadata.sizes.get("large").expect("应生成 large 档");
+        let size_1536 = stored
+            .metadata
+            .sizes
+            .get("1536x1536")
+            .expect("应生成 1536x1536 档");
 
-        assert_eq!((thumbnail.width, thumbnail.height), (150, 94));
-        let defaults = DerivedSizes::defaults();
-        assert!(medium.width <= defaults.medium && medium.height <= defaults.medium);
-        assert!(medium.width < 1600, "medium 应小于原图");
-        assert!(large.width <= defaults.large && large.height <= defaults.large);
-        assert!(large.width < 1600, "large 应小于原图");
-        assert_eq!(
-            stored.derived.len(),
-            3,
-            "thumbnail/medium/large 三个派生文件"
+        // G-28：thumbnail 裁剪到 150×150；其余档按宽等比缩，高不限。
+        assert_eq!((thumbnail.width, thumbnail.height), (150, 150));
+        assert_eq!(medium.width, 300);
+        assert!((186..=188).contains(&medium.height), "{}", medium.height);
+        assert_eq!(medium_large.width, 768);
+        assert_eq!(medium_large.height, 480);
+        assert_eq!(large.width, 1024);
+        assert_eq!(large.height, 640);
+        assert_eq!(size_1536.width, 1536);
+        assert_eq!(size_1536.height, 960);
+        assert!(
+            !stored.metadata.sizes.contains_key("2048x2048"),
+            "1600 宽原图小于 2048，不生成 2048 档"
         );
+        assert_eq!(stored.derived.len(), 5, "应生成 5 个派生文件");
         for derived in &stored.derived {
             assert!(derived.exists());
         }
@@ -1986,14 +2198,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn store_media_scales_down_big_image_and_keeps_original() {
+        let dir = test_upload_dir("scaled");
+        // 超过 big_image_size_threshold（2560）的原图应另存 `-scaled` 作为 full。
+        let bytes = png_bytes(3000, 2000);
+        let stored = store_media(
+            &dir,
+            "Huge Photo.png",
+            &bytes,
+            &default_allowed(),
+            DerivedSizes::defaults(),
+        )
+        .await
+        .expect("超大图存储失败");
+
+        let year_month = chrono::Local::now().format("%Y/%m").to_string();
+        assert_eq!(stored.metadata.width, BIG_IMAGE_SIZE_THRESHOLD);
+        assert!(
+            (1706..=1707).contains(&stored.metadata.height),
+            "{}",
+            stored.metadata.height
+        );
+        assert_eq!(
+            stored.file_path,
+            format!("{year_month}/huge-photo-scaled.png")
+        );
+        assert_eq!(
+            stored.metadata.original_image.as_deref(),
+            Some("huge-photo.png"),
+            "original_image 记上传原件 basename"
+        );
+        assert!(stored.metadata.image_meta.is_none(), "未转正时不写方向");
+
+        // 原件与 -scaled 都在磁盘上，原件保持上传字节未被重编码。
+        let original_abs = dir.join(&year_month).join("huge-photo.png");
+        assert!(original_abs.exists(), "原件必须保留");
+        assert_eq!(
+            std::fs::read(&original_abs).expect("应能读回原件"),
+            bytes,
+            "原件字节不得被改动"
+        );
+        assert!(stored.file_abs.exists());
+        let (full, _orientation, _icc) = decode_normalized(
+            &std::fs::read(&stored.file_abs).expect("应能读回 -scaled"),
+            ImageFormat::Png,
+        )
+        .expect("应能解码 -scaled");
+        assert_eq!(full.width(), BIG_IMAGE_SIZE_THRESHOLD);
+        assert_eq!(stored.preserved, vec![original_abs]);
+
+        // 派生档仍从全分辨率原图生成：1536 / 2048 两档都在。
+        assert!(stored.metadata.sizes.contains_key("1536x1536"));
+        assert!(stored.metadata.sizes.contains_key("2048x2048"));
+        assert_eq!(
+            stored.metadata.sizes["2048x2048"].width, 2048,
+            "2048 档由 3000 宽原图生成"
+        );
+
+        std::fs::remove_dir_all(&dir).expect("应能清理测试目录");
+    }
+
+    #[tokio::test]
     async fn store_media_uses_configured_derived_sizes() {
         let dir = test_upload_dir("custom-sizes");
         let bytes = png_bytes(1600, 1000);
-        let custom = DerivedSizes {
-            thumbnail: 100,
-            medium: 200,
-            large: 500,
-        };
+        let mut custom = DerivedSizes::defaults();
+        custom.thumbnail = (100, 100);
+        custom.medium = (200, 0);
+        custom.large = (500, 0);
         let stored = store_media(&dir, "Custom Photo.png", &bytes, &default_allowed(), custom)
             .await
             .expect("自定义尺寸存储失败");
@@ -2010,9 +2282,14 @@ mod tests {
             .expect("应生成 medium 档");
         let large = stored.metadata.sizes.get("large").expect("应生成 large 档");
 
-        assert!(thumbnail.width <= custom.thumbnail && thumbnail.height <= custom.thumbnail);
-        assert!(medium.width <= custom.medium && medium.height <= custom.medium);
-        assert!(large.width <= custom.large && large.height <= custom.large);
+        assert_eq!(
+            (thumbnail.width, thumbnail.height),
+            (100, 100),
+            "缩略图按配置裁剪"
+        );
+        assert_eq!(medium.width, 200);
+        assert_eq!(large.width, 500);
+        assert!(medium.height < large.height, "等比缩，高度随宽度变化");
 
         std::fs::remove_dir_all(&dir).expect("应能清理测试目录");
     }
@@ -2324,12 +2601,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn store_image_reencodes_non_trivial_orientation_and_clears_exif() {
+    async fn store_image_keeps_original_and_writes_rotated_full_for_exif_orientation() {
         let dir = test_upload_dir("reencode");
         let jpeg = jpeg_with_exif_orientation(6); // Rotate90，300×200
         let stored = store_media(
             &dir,
-            "rotated.jpg",
+            "portrait.jpg",
             &jpeg,
             &default_allowed(),
             DerivedSizes::defaults(),
@@ -2337,15 +2614,34 @@ mod tests {
         .await
         .expect("带方向 JPEG 应能存储");
 
+        let year_month = chrono::Local::now().format("%Y/%m").to_string();
+        // G-29：full 指向另存的 `-rotated`，原件保留且仍带 EXIF 方向标记。
+        assert_eq!(
+            stored.file_path,
+            format!("{year_month}/portrait-rotated.jpg")
+        );
+        assert_eq!(
+            stored.metadata.original_image.as_deref(),
+            Some("portrait.jpg")
+        );
+        assert_eq!(
+            stored
+                .metadata
+                .image_meta
+                .as_ref()
+                .and_then(|m| m.orientation),
+            Some(1),
+            "转正后方向标记置 1"
+        );
         assert_eq!((stored.metadata.width, stored.metadata.height), (200, 300));
         assert!(stored.metadata.filesize > 0);
 
-        // 落盘原图已是重编码结果：再解码方向标记应为 NoTransforms，尺寸保持转正后。
+        // `-rotated` 是像素已转正的重编码结果：方向标记已清除。
         let written = tokio::fs::read(&stored.file_abs)
             .await
-            .expect("应能读回原图文件");
+            .expect("应能读回 -rotated 文件");
         let (img, orientation, _icc) =
-            decode_normalized(&written, ImageFormat::Jpeg).expect("重编码原图应能解码");
+            decode_normalized(&written, ImageFormat::Jpeg).expect("重编码图应能解码");
         assert_eq!(
             orientation,
             Orientation::NoTransforms,
@@ -2353,7 +2649,63 @@ mod tests {
         );
         assert_eq!((img.width(), img.height()), (200, 300));
 
+        // 原件保持上传字节（含 orientation=6），供「下载原图」使用。
+        let original_abs = dir.join(&year_month).join("portrait.jpg");
+        assert!(original_abs.exists(), "原件必须保留");
+        assert_eq!(
+            std::fs::read(&original_abs).expect("应能读回原件"),
+            jpeg,
+            "原件字节不得被改动"
+        );
+        let (_raw, raw_orientation, _icc) =
+            decode_normalized(&jpeg, ImageFormat::Jpeg).expect("原件应能解码");
+        assert_eq!(raw_orientation, Orientation::Rotate90);
+
         std::fs::remove_dir_all(&dir).expect("应能清理测试目录");
+    }
+
+    #[test]
+    fn build_derived_size_crops_thumbnail_and_skips_upscale() {
+        let img = DynamicImage::ImageRgb8(RgbImage::from_fn(1600, 1000, |x, y| {
+            Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        }));
+        let output = DerivedOutput {
+            base: "p",
+            ext: "png",
+            mime_type: "image/png",
+        };
+        let cropped = build_derived_size(&img, ("thumbnail", 150, 150, true), output, None)
+            .expect("裁剪应成功")
+            .expect("应生成 thumbnail");
+        assert_eq!((cropped.0.width, cropped.0.height), (150, 150));
+        assert_eq!(cropped.0.file, "p-150x150.png");
+
+        let wide = build_derived_size(&img, ("medium_large", 768, 0, false), output, None)
+            .expect("等比缩应成功")
+            .expect("应生成 medium_large");
+        assert_eq!((wide.0.width, wide.0.height), (768, 480));
+
+        // 目标大于原图：不放大，返回 None。
+        assert!(
+            build_derived_size(&img, ("2048x2048", 2048, 2048, false), output, None)
+                .expect("应正常返回")
+                .is_none()
+        );
+        // 裁剪目标大于原图：同样不放大。
+        assert!(
+            build_derived_size(&img, ("thumbnail", 2000, 2000, true), output, None)
+                .expect("应正常返回")
+                .is_none()
+        );
+
+        // WP 口径：目标框是上界，原图高度不足时只裁宽度（200×120 请求 150×150 → 150×120）。
+        let small = DynamicImage::ImageRgb8(RgbImage::from_fn(200, 120, |x, y| {
+            Rgb([(x % 256) as u8, (y % 256) as u8, 64])
+        }));
+        let partial = build_derived_size(&small, ("thumbnail", 150, 150, true), output, None)
+            .expect("应正常返回")
+            .expect("应生成受高度约束的缩略图");
+        assert_eq!((partial.0.width, partial.0.height), (150, 120));
     }
 
     #[test]
@@ -2417,6 +2769,8 @@ mod tests {
             height: 1067,
             filesize: 2048,
             sizes,
+            original_image: None,
+            image_meta: None,
         }
     }
 
@@ -2430,6 +2784,50 @@ mod tests {
              /wp-content/uploads/2026/12/a-1024x683.png 1024w, \
              /wp-content/uploads/2026/12/a.png 1600w"
         );
+    }
+
+    #[test]
+    fn srcset_from_metadata_drops_candidates_wider_than_2048() {
+        let mut sizes = BTreeMap::new();
+        for (file, width) in [
+            ("2026/12/b-1024x683.jpg", 1024u32),
+            ("2026/12/b-1536x1024.jpg", 1536),
+            ("2026/12/b-2048x1365.jpg", 2048),
+            ("2026/12/b-2560x1707.jpg", 2560),
+        ] {
+            sizes.insert(
+                format!("{width}"),
+                AttachmentImageSize {
+                    file: file.to_string(),
+                    width,
+                    height: width / 3,
+                    mime_type: "image/jpeg".to_string(),
+                },
+            );
+        }
+        let mut metadata = AttachmentMetadata {
+            file: "2026/12/b-scaled.jpg".to_string(),
+            width: 2560,
+            height: 1707,
+            filesize: 1,
+            sizes,
+            original_image: Some("b.jpg".to_string()),
+            image_meta: None,
+        };
+        let srcset = srcset_from_metadata(&metadata).expect("应有候选");
+        assert!(
+            srcset.contains("2048w"),
+            "2048 档应保留（= 上限）：{srcset}"
+        );
+        assert!(
+            !srcset.contains("2560w"),
+            "超过 max_srcset_image_width 的候选必须剔除：{srcset}"
+        );
+
+        // 只剩一张超过上限的 full：候选不足两个，不给 srcset。
+        metadata.sizes.clear();
+        metadata.width = 3000;
+        assert!(srcset_from_metadata(&metadata).is_none());
     }
 
     #[test]
@@ -2453,6 +2851,8 @@ mod tests {
             height: 1067,
             filesize: 1,
             sizes: BTreeMap::new(),
+            original_image: None,
+            image_meta: None,
         };
         assert!(
             srcset_from_metadata(&metadata).is_none(),
@@ -2560,6 +2960,8 @@ mod tests {
             height: 80,
             filesize: 10,
             sizes: BTreeMap::new(),
+            original_image: None,
+            image_meta: None,
         };
         let plain = render_attachment_page(&record, Some(&bare), &options, None);
         assert!(

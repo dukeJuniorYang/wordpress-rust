@@ -399,9 +399,10 @@ fn options_from_map(map: &HashMap<String, String>) -> SiteOptions {
     let thumbnail_size_w = get("thumbnail_size_w").parse::<i64>().unwrap_or(150).max(0);
     let thumbnail_size_h = get("thumbnail_size_h").parse::<i64>().unwrap_or(150).max(0);
     let medium_size_w = get("medium_size_w").parse::<i64>().unwrap_or(300).max(0);
-    let medium_size_h = get("medium_size_h").parse::<i64>().unwrap_or(300).max(0);
+    // WP `medium_size_h` / `large_size_h` 缺省 0＝不限高（等比缩放宽，G-28 对齐）。
+    let medium_size_h = get("medium_size_h").parse::<i64>().unwrap_or(0).max(0);
     let large_size_w = get("large_size_w").parse::<i64>().unwrap_or(1024).max(0);
-    let large_size_h = get("large_size_h").parse::<i64>().unwrap_or(1024).max(0);
+    let large_size_h = get("large_size_h").parse::<i64>().unwrap_or(0).max(0);
 
     SiteOptions {
         title: get("blogname"),
