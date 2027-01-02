@@ -172,6 +172,39 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         == 0
 }
 
+/// 文章查看口令 Cookie 名（对齐 WP `wp-postpass_` + `COOKIEHASH` 的站点级单 Cookie 语义）。
+pub const POSTPASS_COOKIE: &str = "wp_rust_postpass";
+/// 口令 Cookie 有效期：10 天（对齐 `wp-login.php?action=postpass` 的 `post_password_expires` 默认值）。
+pub const POSTPASS_MAX_AGE_SECS: i64 = 10 * 24 * 60 * 60;
+/// 派生 Cookie 值用的固定盐。WP 用 `wp-config.php` 的盐 + phpass 哈希，本项目没有盐值设施，
+/// 用固定盐做 HMAC：Cookie 里同样只放哈希、不放明文，比较同样经由哈希完成。
+const POSTPASS_HASH_KEY: &[u8] = b"wp-rust-postpass";
+
+/// 文章口令 → Cookie 值：`hex(HMAC-SHA256(盐, 口令))`。
+pub fn postpass_token(password: &str) -> String {
+    let mut mac = Hmac::<Sha384>::new_from_slice(POSTPASS_HASH_KEY).expect("HMAC 接受任意长度密钥");
+    mac.update(password.as_bytes());
+    let digest = mac.finalize().into_bytes();
+    // 只取前 16 字节转十六进制，足够抗碰撞且 Cookie 更短。
+    digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// 校验请求携带的口令 Cookie 是否对应这篇文章的当前口令。
+///
+/// 语义对齐 `post_password_required()`：Cookie 缺失或不匹配都要口令；文章无口令时永远不需要。
+pub fn postpass_cookie_matches(cookie_value: Option<&str>, password: &str) -> bool {
+    if password.is_empty() {
+        return true;
+    }
+    let Some(value) = cookie_value else {
+        return false;
+    };
+    constant_time_eq(value.as_bytes(), postpass_token(password).as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,5 +304,19 @@ mod tests {
             !password_needs_rehash("$wp$2y$12$abc"),
             "已是当前默认不升级"
         );
+    }
+
+    #[test]
+    fn postpass_cookie_matches_only_matching_password() {
+        let token = postpass_token("hunter2");
+        assert!(postpass_cookie_matches(Some(&token), "hunter2"));
+        assert!(!postpass_cookie_matches(Some(&token), "hunter3"));
+        assert!(!postpass_cookie_matches(None, "hunter2"));
+        // 无口令的文章永远不需要口令（对齐 `post_password_required()` 的短路）。
+        assert!(postpass_cookie_matches(None, ""));
+        // 不同口令必然得到不同 Cookie 值，且值里不含明文。
+        assert_ne!(token, postpass_token("hunter3"));
+        assert!(!token.contains("hunter2"));
+        assert_eq!(token.len(), 32, "16 字节哈希转十六进制");
     }
 }

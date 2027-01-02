@@ -632,6 +632,10 @@ pub trait Repo: Send + Sync {
     async fn get_post_by_id(&self, post_id: i64) -> RepoResult<Option<PostRow>>;
     async fn upsert_post(&self, request: &PostWriteRequest) -> RepoResult<i64>;
     async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> RepoResult<()>;
+    /// 读取文章的查看口令（`wp_posts.post_password`，G-20）；空串表示文章不设口令，文章不存在也返回空串。
+    async fn post_password(&self, post_id: i64) -> RepoResult<String>;
+    /// 从给定文章 ID 中挑出「设了口令」的那些，供列表 / feed 隐藏摘要时避免逐条查询。
+    async fn protected_post_ids(&self, ids: &[i64]) -> RepoResult<Vec<i64>>;
     /// 列出某主文章的修订快照（`post_type='revision'`），按修改时间 / ID 倒序。
     async fn list_revisions(&self, parent_id: i64) -> RepoResult<Vec<PostRow>>;
     /// 回滚修订快照：把快照全量内容（标题/摘要/正文/状态/评论开关/slug/作者/排序）复制回主文章；
@@ -2713,8 +2717,8 @@ impl Repo for MysqlRepo {
                 post_excerpt, post_status, comment_status, post_name,
                 post_modified, post_modified_gmt, post_type,
                 to_ping, pinged, post_content_filtered,
-                comment_count, post_parent, menu_order, post_mime_type
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 0, ?, ?, '')
+                comment_count, post_parent, menu_order, post_mime_type, post_password
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 0, ?, ?, '', ?)
             "#,
             posts = self.posts,
         )))
@@ -2732,6 +2736,7 @@ impl Repo for MysqlRepo {
         .bind(&post_type)
         .bind(parent_id)
         .bind(menu_order)
+        .bind(request.password.clone().unwrap_or_default())
         .execute(&mut *tx)
         .await?;
 
@@ -2755,6 +2760,41 @@ impl Repo for MysqlRepo {
         self.set_thumbnail(post_id, request.thumbnail_id).await?;
         self.recompute_term_counts().await?;
         Ok(post_id)
+    }
+
+    async fn post_password(&self, post_id: i64) -> RepoResult<String> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT post_password FROM {posts} WHERE ID = ?",
+            posts = self.posts,
+        )))
+        .bind(post_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(String::new());
+        };
+        let password: Option<String> = row.try_get("post_password")?;
+        Ok(password.unwrap_or_default())
+    }
+
+    async fn protected_post_ids(&self, ids: &[i64]) -> RepoResult<Vec<i64>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT CAST(ID AS SIGNED) AS ID FROM {posts} WHERE post_password <> '' AND ID IN ({placeholders})",
+            posts = self.posts,
+        )));
+        for id in ids {
+            query = query.bind(id);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        let mut protected = Vec::with_capacity(rows.len());
+        for row in rows {
+            protected.push(row.try_get::<i64, _>("ID")?);
+        }
+        Ok(protected)
     }
 
     async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> RepoResult<()> {
@@ -2830,6 +2870,7 @@ impl Repo for MysqlRepo {
             UPDATE {posts}
             SET post_title = ?, post_content = ?, post_excerpt = ?, post_name = ?,
                 post_status = ?, post_type = ?, comment_status = ?,
+                post_password = COALESCE(?, post_password),
                 post_modified = ?, post_modified_gmt = ?
             WHERE ID = ?
             "#,
@@ -2842,6 +2883,7 @@ impl Repo for MysqlRepo {
         .bind(&status)
         .bind(&post_type)
         .bind(&comment_status)
+        .bind(&request.password)
         .bind(&now)
         .bind(&now)
         .bind(post_id)
@@ -5455,8 +5497,8 @@ impl Repo for SqliteRepo {
             INSERT INTO {posts} (
                 post_author, post_date, post_content, post_title, post_excerpt,
                 post_status, comment_status, post_name, post_modified, post_type, comment_count,
-                post_parent, menu_order, post_mime_type
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '')
+                post_parent, menu_order, post_mime_type, post_password
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '', ?)
             "#,
             posts = self.posts,
         )))
@@ -5472,6 +5514,7 @@ impl Repo for SqliteRepo {
         .bind(&post_type)
         .bind(parent_id)
         .bind(menu_order)
+        .bind(request.password.clone().unwrap_or_default())
         .execute(&mut *tx)
         .await?;
 
@@ -5495,6 +5538,41 @@ impl Repo for SqliteRepo {
         self.set_thumbnail(post_id, request.thumbnail_id).await?;
         self.recompute_term_counts().await?;
         Ok(post_id)
+    }
+
+    async fn post_password(&self, post_id: i64) -> RepoResult<String> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT post_password FROM {posts} WHERE ID = ?",
+            posts = self.posts,
+        )))
+        .bind(post_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(String::new());
+        };
+        let password: Option<String> = row.try_get("post_password")?;
+        Ok(password.unwrap_or_default())
+    }
+
+    async fn protected_post_ids(&self, ids: &[i64]) -> RepoResult<Vec<i64>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT CAST(ID AS SIGNED) AS ID FROM {posts} WHERE post_password <> '' AND ID IN ({placeholders})",
+            posts = self.posts,
+        )));
+        for id in ids {
+            query = query.bind(id);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        let mut protected = Vec::with_capacity(rows.len());
+        for row in rows {
+            protected.push(row.try_get::<i64, _>("ID")?);
+        }
+        Ok(protected)
     }
 
     async fn update_post(&self, post_id: i64, request: &PostWriteRequest) -> RepoResult<()> {
@@ -5569,7 +5647,8 @@ impl Repo for SqliteRepo {
             r#"
             UPDATE {posts}
             SET post_title = ?, post_content = ?, post_excerpt = ?, post_name = ?,
-                post_status = ?, post_type = ?, comment_status = ?, post_modified = ?
+                post_status = ?, post_type = ?, comment_status = ?,
+                post_password = COALESCE(?, post_password), post_modified = ?
             WHERE ID = ?
             "#,
             posts = self.posts,
@@ -5581,6 +5660,7 @@ impl Repo for SqliteRepo {
         .bind(&status)
         .bind(&post_type)
         .bind(&comment_status)
+        .bind(&request.password)
         .bind(&now)
         .bind(post_id)
         .execute(&mut *tx)

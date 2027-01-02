@@ -571,6 +571,10 @@ pub struct PostListItem {
     pub url: String,
     pub terms: Vec<TermSummary>,
     pub thumbnail: Option<AttachmentSummary>,
+    /// 文章设了查看口令且访客尚未通过口令校验（G-20）。
+    /// 置位时 `excerpt` 已被替换为受保护提示，正文/摘要不外泄。
+    #[serde(default)]
+    pub password_required: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -603,6 +607,11 @@ pub struct PostWriteRequest {
     /// 缺省或空串表示未提交该字段（沿用既有行为）。
     #[serde(default)]
     pub scheduled_at: Option<String>,
+    /// 文章查看口令（`wp_posts.post_password`，G-20 / Q23：明文原样存、原样比较，后台可见）。
+    /// `None` 表示本次未提交该字段（更新时保留既有口令）；`Some("")` 表示清空口令、文章转公开；
+    /// `Some(s)` 表示设为 `s`（超过 255 字符由上层拒绝，对齐 `wp_posts.post_password` 列宽）。
+    #[serde(default)]
+    pub password: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -731,6 +740,9 @@ pub struct PostDetail {
     #[serde(default)]
     pub thumbnail_sizes: Option<String>,
     pub url: String,
+    /// 文章设了口令且当前请求未通过口令校验（G-20）；置位时 `content` / `excerpt` / `comments` 已清空。
+    #[serde(default)]
+    pub password_required: bool,
 }
 
 /// 前台访客评论提交。邮箱、网址、IP、UA 落库但前台 / API 继续去敏，不展示邮箱 / IP。
