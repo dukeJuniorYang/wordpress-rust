@@ -403,6 +403,20 @@ pub struct AttachmentMetadata {
     pub filesize: u64,
     #[serde(default)]
     pub sizes: std::collections::BTreeMap<String, AttachmentImageSize>,
+    /// G-29：原图被 `-scaled` / `-rotated` 替换时，记录上传原件的 basename
+    /// （对齐 `wp_create_image_subsizes()` 的 `$image_meta['original_image']`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_image: Option<String>,
+    /// G-29：EXIF/IPTC 子元数据；本项目只落 `orientation`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_meta: Option<AttachmentImageMeta>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AttachmentImageMeta {
+    /// 转正并另存 `-rotated` 后置 1，表示像素方向已是正立。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orientation: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

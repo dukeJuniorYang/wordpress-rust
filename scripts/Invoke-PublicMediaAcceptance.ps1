@@ -247,7 +247,7 @@ try {
     if ([string]::IsNullOrEmpty($attachmentDir)) { $attachmentDir = "." }
 
     $sizeFiles = Get-AttachmentSizeFiles $imageAttachmentId
-    Assert-True ($sizeFiles.Count -eq 3) "1200×800 图片生成了三档派生（实际 $($sizeFiles.Count) 档）"
+    Assert-True ($sizeFiles.Count -eq 4) "1200×800 图片生成 4 档派生（thumbnail/medium/medium_large/large，实际 $($sizeFiles.Count) 档）"
 
     # 9. 编辑页：派生档清单与旋转入口
     $editPage = Get-AdminPage "/admin/media/$imageAttachmentId/edit"
@@ -302,21 +302,23 @@ try {
         Assert-True ($postWithCover.Body -match [regex]::Escape("$imageBase-300x200.png 300w")) "封面 srcset 含 medium 候选"
     }
 
-    # 13. 图片旋转 90°：宽高互换、派生档重建
+    # 13. 图片旋转 90°：宽高互换、派生档重建（旋转后宽 800 < large 的 1024，故 large 不再生成，
+    # 与 WP `image_resize_dimensions()`「不放大」口径一致）
     $rotate = Submit-Form "/admin/media/$imageAttachmentId/rotate" @{ degrees = "90" }
     Assert-True ($rotate.Status -eq 303) "旋转 90° 返回 303 跳转（实际 $($rotate.Status)）"
 
     $rotatedPage = Get-AdminPage "/admin/media/$imageAttachmentId/edit"
     Assert-True ($rotatedPage.Body -match '尺寸：800 × 1200 像素') "旋转后编辑页尺寸为 800 × 1200"
-    Assert-True ($rotatedPage.Body -match 'large：683 × 1024 像素') "旋转后 large 派生档为 683 × 1024"
+    Assert-True ($rotatedPage.Body -match 'medium_large：768 × 1152 像素') "旋转后 medium_large 派生档为 768 × 1152"
+    Assert-True (-not ($rotatedPage.Body -match '<li>large：')) "旋转后窄边 800 小于 1024，large 档不再生成（不放大）"
 
     $rotatedMeta = Get-Text "SELECT meta_value FROM ${TablePrefix}postmeta WHERE post_id=$imageAttachmentId AND meta_key='_wp_attachment_metadata';"
     Assert-True ($rotatedMeta -match '"width":800') "元数据回写 width=800"
     Assert-True ($rotatedMeta -match '"height":1200') "元数据回写 height=1200"
-    Assert-True ($rotatedMeta -match '683x1024') "元数据派生档已按旋转后尺寸重建"
+    Assert-True ($rotatedMeta -match '768x1152') "元数据派生档已按旋转后尺寸重建"
 
-    $rotatedFile = Join-Path (Join-Path $UploadDir $attachmentDir) "$imageBase-683x1024.png"
-    Assert-True (Test-Path -LiteralPath $rotatedFile) "旋转后 large 派生文件已落盘（$imageBase-683x1024.png）"
+    $rotatedFile = Join-Path (Join-Path $UploadDir $attachmentDir) "$imageBase-768x1152.png"
+    Assert-True (Test-Path -LiteralPath $rotatedFile) "旋转后 medium_large 派生文件已落盘（$imageBase-768x1152.png）"
 
     $rotatedPageHtml = Get-Raw "/attachment/$imageAttachmentId"
     Assert-True ($rotatedPageHtml.Body -match [regex]::Escape("$imageBase.png 800w")) "旋转后 srcset 原图候选宽度更新为 800w"

@@ -1,16 +1,20 @@
 <#
 .SYNOPSIS
-  真实 MySQL 库上的媒体多尺寸缩略图（thumbnail / medium / large）回归脚本（可复跑、自清理）。
+  真实 MySQL 库上的 WP 默认派生尺寸集与 srcset 上限回归脚本（可复跑、自清理）。
 
 .DESCRIPTION
-  覆盖：
+  覆盖（G-28 / Q24）：
     1. 登录拿会话 Cookie（预置可登录哈希，结束后回退占位符）；
     2. 上传一张 1600×1000 大图；
-    3. 库内 `_wp_attachment_metadata` 的 sizes 同时含 thumbnail / medium / large；
-    4. medium 宽高 ≤300、large 宽高 ≤1024，且均小于原图；派生物理文件存在；
-    5. 清理临时附件记录、postmeta、原图与全部派生文件，user_pass 回退基线。
+    3. 库内 `_wp_attachment_metadata` 的 sizes 含 thumbnail / medium / medium_large /
+       large / 1536x1536，且不含 2048x2048（原图小于 2048，不放大）；
+    4. thumbnail 为 150×150 精确裁剪，其余档按宽等比缩、高不限；
+    5. 每个派生档的物理文件都存在；
+    6. 附件页 srcset 含 1536w 候选、且不出现超过 max_srcset_image_width（2048）的候选；
+    7. 删除附件后记录、原图与全部派生文件都清空，user_pass 回退基线。
 
-  口径：medium / large 保持比例 fit 到边界内、不放大原图；原图未超边界时不落第二档文件。
+  口径：对齐 `wp_get_registered_image_subsizes()` 与 `wp_calculate_image_srcset()`
+  （thumbnail 裁剪、medium_large 768、1536、2048、srcset 上限 2048）。
 
   前置：服务已按真实库环境变量启动（默认 http://127.0.0.1:8080），MySQL 容器在运行。
   脚本不编译、不启动服务、不重建数据库；只做 HTTP 验收与临时数据清理回退。
@@ -40,7 +44,7 @@ $failures = New-Object System.Collections.Generic.List[string]
 $sessionCookie = $null
 $createdAttachmentId = 0
 $createdAttachmentFile = ""
-$derivedFiles = New-Object System.Collections.Generic.List[string]
+$allFiles = New-Object System.Collections.Generic.List[string]
 
 function Assert-True([bool]$condition, [string]$message) {
     if ($condition) {
@@ -66,10 +70,8 @@ function Get-MetadataJson([int64]$postId) {
     ($line | Select-Object -Last 1).Trim()
 }
 
-function Get-ResponseHeader($response, [string]$name) {
-    $values = $response.Headers.GetValues($name)
-    if ($values) { return ($values | Select-Object -First 1) }
-    return $null
+function Get-UploadAbsPath([string]$relative) {
+    Join-Path $UploadDir ($relative -replace '/', [System.IO.Path]::DirectorySeparatorChar)
 }
 
 # 1. 健康检查
@@ -113,52 +115,68 @@ try {
     Assert-True ($upload.id -gt 0) "上传成功返回新附件 ID（id=$($upload.id)）"
     $createdAttachmentId = [int64]$upload.id
     $createdAttachmentFile = $upload.item.file_path
+    $allFiles.Add($createdAttachmentFile)
     Assert-True ($upload.item.width -eq 1600 -and $upload.item.height -eq 1000) "原图尺寸 1600×1000（实际 $($upload.item.width)×$($upload.item.height)）"
 
-    # 6. 解析库内 metadata，核验三档派生尺寸
+    # 6. 解析库内 metadata，核验 WP 默认尺寸集
     $metaRaw = Get-MetadataJson $createdAttachmentId
     Assert-True (-not [string]::IsNullOrEmpty($metaRaw)) "库内写入 _wp_attachment_metadata"
     $meta = $metaRaw | ConvertFrom-Json
     $sizes = $meta.sizes
-    Assert-True ($null -ne $sizes.thumbnail) "含 thumbnail 档"
-    Assert-True ($null -ne $sizes.medium) "含 medium 档"
-    Assert-True ($null -ne $sizes.large) "含 large 档"
+    $labels = @($sizes.PSObject.Properties.Name)
+    Assert-True ($labels -contains "thumbnail") "含 thumbnail 档"
+    Assert-True ($labels -contains "medium") "含 medium 档"
+    Assert-True ($labels -contains "medium_large") "含 medium_large 档（G-28 新增）"
+    Assert-True ($labels -contains "large") "含 large 档"
+    Assert-True ($labels -contains "1536x1536") "含 1536x1536 档（G-28 新增）"
+    Assert-True (-not ($labels -contains "2048x2048")) "不含 2048x2048 档（1600 宽不放大）"
+    Assert-True ($null -eq $meta.original_image) "未超 2560 阈值时不记 original_image"
 
-    if ($sizes.medium) {
-        Assert-True ([int]$sizes.medium.width -le 300 -and [int]$sizes.medium.height -le 300) "medium 宽高 ≤300（实际 $($sizes.medium.width)×$($sizes.medium.height)）"
-        Assert-True ([int]$sizes.medium.width -lt 1600) "medium 小于原图宽度"
-        $derivedFiles.Add($sizes.medium.file)
+    if ($labels -contains "thumbnail") {
+        Assert-True ([int]$sizes.thumbnail.width -eq 150 -and [int]$sizes.thumbnail.height -eq 150) "thumbnail 裁剪为 150×150（实际 $($sizes.thumbnail.width)×$($sizes.thumbnail.height)）"
     }
-    if ($sizes.large) {
-        Assert-True ([int]$sizes.large.width -le 1024 -and [int]$sizes.large.height -le 1024) "large 宽高 ≤1024（实际 $($sizes.large.width)×$($sizes.large.height)）"
-        Assert-True ([int]$sizes.large.width -lt 1600) "large 小于原图宽度"
-        $derivedFiles.Add($sizes.large.file)
+    if ($labels -contains "medium") {
+        Assert-True ([int]$sizes.medium.width -eq 300) "medium 宽 300（实际 $($sizes.medium.width)）"
     }
-    if ($sizes.thumbnail) {
-        $derivedFiles.Add($sizes.thumbnail.file)
+    if ($labels -contains "medium_large") {
+        Assert-True ([int]$sizes.medium_large.width -eq 768) "medium_large 宽 768（实际 $($sizes.medium_large.width)）"
+    }
+    if ($labels -contains "large") {
+        Assert-True ([int]$sizes.large.width -eq 1024) "large 宽 1024（实际 $($sizes.large.width)）"
+    }
+    if ($labels -contains "1536x1536") {
+        Assert-True ([int]$sizes."1536x1536".width -eq 1536) "1536x1536 宽 1536（实际 $($sizes.'1536x1536'.width)）"
     }
 
-    # 7. 派生物理文件存在
+    # 7. 每个派生档的物理文件都存在
     $fileDir = Split-Path $createdAttachmentFile -Parent
-    foreach ($derived in $derivedFiles) {
-        $rel = Join-Path $fileDir $derived
-        $abs = Join-Path $UploadDir ($rel -replace '/', [System.IO.Path]::DirectorySeparatorChar)
-        Assert-True (Test-Path $abs) "派生文件存在：$derived"
+    foreach ($label in $labels) {
+        $size = $sizes.$label
+        $rel = Join-Path $fileDir $size.file
+        $allFiles.Add(($rel -replace '\\', '/'))
+        Assert-True (Test-Path (Get-UploadAbsPath $rel)) "派生文件存在：$($size.file)"
     }
+
+    # 8. 附件页 srcset：含 1536w，且不超 2048 上限
+    $page = Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 "$BaseUrl/attachment/$createdAttachmentId"
+    $html = "$($page.Content)"
+    Assert-True ($html -match 'srcset="') "附件页输出 srcset"
+    Assert-True ($html -match "1536w") "srcset 含 1536w 候选"
+    Assert-True (-not ($html -match "2560w")) "srcset 不含超过 max_srcset_image_width 的候选"
+
+    # 9. 删除附件（走 API，验证记录 + 全部物理文件一起清理）
+    Invoke-RestMethod -UseBasicParsing -Method Post "$BaseUrl/admin/api/media/$createdAttachmentId/delete" -Headers (Get-AdminHeaders $BaseUrl $sessionCookie) | Out-Null
+    Assert-True ((Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}posts WHERE ID=$createdAttachmentId;") -eq 0) "删除后附件记录已清除"
+    $leftover = @($allFiles | Where-Object { Test-Path (Get-UploadAbsPath $_) })
+    Assert-True ($leftover.Count -eq 0) "删除后原图与派生文件全部清理（残留 $($leftover.Count) 个）"
 } finally {
-    # 8. 清理临时附件记录、postmeta、原图与派生文件，回退 user_pass。
+    # 10. 兜底清理（API 删除失败时）
     if ($createdAttachmentId -gt 0) {
         Invoke-MysqlSql "DELETE FROM ${TablePrefix}postmeta WHERE post_id=$createdAttachmentId;" | Out-Null
         Invoke-MysqlSql "DELETE FROM ${TablePrefix}posts WHERE ID=$createdAttachmentId;" | Out-Null
     }
-    if ($createdAttachmentFile) {
-        $origAbs = Join-Path $UploadDir ($createdAttachmentFile -replace '/', [System.IO.Path]::DirectorySeparatorChar)
-        if (Test-Path $origAbs) { Remove-Item $origAbs -Force }
-    }
-    foreach ($derived in $derivedFiles) {
-        $fileDir = Split-Path $createdAttachmentFile -Parent
-        $rel = Join-Path $fileDir $derived
-        $abs = Join-Path $UploadDir ($rel -replace '/', [System.IO.Path]::DirectorySeparatorChar)
+    foreach ($rel in $allFiles) {
+        $abs = Get-UploadAbsPath $rel
         if (Test-Path $abs) { Remove-Item $abs -Force }
     }
     if ($originalHash) {
@@ -168,7 +186,7 @@ try {
     if (Test-Path $pngPath) { Remove-Item $pngPath -Force -ErrorAction SilentlyContinue }
 }
 
-# 9. 基线回退核验
+# 11. 基线回退核验
 $residual = Get-Scalar "SELECT COUNT(*) FROM ${TablePrefix}posts WHERE post_type='attachment' AND ID=$createdAttachmentId;"
 Assert-True ($residual -eq 0) "临时附件记录无残留"
 
