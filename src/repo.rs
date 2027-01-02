@@ -3915,6 +3915,15 @@ impl Repo for MysqlRepo {
         .bind(attachment_id)
         .execute(&mut *tx)
         .await?;
+        // 对齐 WP `wp_delete_attachment()`：清掉别处指向该附件的 `_thumbnail_id`，
+        // 否则文章封面会留下悬空引用，渲染时静默丢图。
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {postmeta} WHERE meta_key = '_thumbnail_id' AND meta_value = ?",
+            postmeta = self.postmeta,
+        )))
+        .bind(attachment_id.to_string())
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "DELETE FROM {postmeta} WHERE post_id = ?",
             postmeta = self.postmeta,
@@ -6765,6 +6774,15 @@ impl Repo for SqliteRepo {
             comments = self.comments,
         )))
         .bind(attachment_id)
+        .execute(&mut *tx)
+        .await?;
+        // 对齐 WP `wp_delete_attachment()`：清掉别处指向该附件的 `_thumbnail_id`，
+        // 否则文章封面会留下悬空引用，渲染时静默丢图。
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {postmeta} WHERE meta_key = '_thumbnail_id' AND meta_value = ?",
+            postmeta = self.postmeta,
+        )))
+        .bind(attachment_id.to_string())
         .execute(&mut *tx)
         .await?;
         sqlx::query(sqlx::AssertSqlSafe(format!(

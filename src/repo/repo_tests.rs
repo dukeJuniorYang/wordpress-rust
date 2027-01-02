@@ -1238,6 +1238,82 @@ async fn attachment_delete_removes_record_and_meta_and_404s_missing() {
 }
 
 #[tokio::test]
+async fn attachment_delete_clears_foreign_thumbnail_reference() {
+    let repo = sqlite_repo().await;
+    let post = repo
+        .upsert_post(&PostWriteRequest {
+            title: "封面引用文章".to_string(),
+            content: "正文".to_string(),
+            excerpt: String::new(),
+            slug: "thumb-ref-post".to_string(),
+            status: "draft".to_string(),
+            post_type: "post".to_string(),
+            author_id: Some(1),
+            comment_status: "open".to_string(),
+            terms: vec![],
+            parent_id: None,
+            menu_order: None,
+            thumbnail_id: None,
+            scheduled_at: None,
+        })
+        .await
+        .expect("封面引用文章新建失败");
+
+    let attached = repo
+        .create_attachment(&AttachmentWriteRequest {
+            author_id: 1,
+            title: "封面引用附件".to_string(),
+            slug: "thumb-ref-att".to_string(),
+            mime_type: "image/png".to_string(),
+            parent_id: 0,
+            file_path: "2026/12/thumb-ref-att.png".to_string(),
+            alt: String::new(),
+            metadata_json: String::new(),
+        })
+        .await
+        .expect("封面引用附件新建失败");
+
+    repo.set_thumbnail(post, Some(attached))
+        .await
+        .expect("挂封面应成功");
+    let before_count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {postmeta} WHERE post_id = ? AND meta_key = '_thumbnail_id' AND meta_value = ?",
+        postmeta = repo.postmeta,
+    )))
+    .bind(post)
+    .bind(attached.to_string())
+    .fetch_one(&repo.pool)
+    .await
+    .expect("删除前统计封面引用失败");
+    assert_eq!(before_count, 1, "删除前文章应存一条指向该附件的封面引用");
+
+    repo.delete_attachment(attached)
+        .await
+        .expect("删除附件失败");
+
+    let after_count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM {postmeta} WHERE post_id = ? AND meta_key = '_thumbnail_id' AND meta_value = ?",
+        postmeta = repo.postmeta,
+    )))
+    .bind(post)
+    .bind(attached.to_string())
+    .fetch_one(&repo.pool)
+    .await
+    .expect("删除后统计封面引用失败");
+    assert_eq!(
+        after_count, 0,
+        "附件删除后应清掉别处的 _thumbnail_id 引用，不能留下悬空 ID"
+    );
+    assert!(
+        repo.get_post_by_id(post)
+            .await
+            .expect("删除后回读文章失败")
+            .is_some(),
+        "清封面引用不应级联删除文章"
+    );
+}
+
+#[tokio::test]
 async fn attachment_parent_must_exist_when_nonzero() {
     let repo = sqlite_repo().await;
     let post = repo
