@@ -5,7 +5,7 @@
 //! 未配置 `SMTP_HOST` 时不发起任何外发；真实投递链路的端到端联调由部署环境提供。
 
 use crate::error::{RepoError, RepoResult};
-use crate::models::CommentVerdict;
+use crate::models::{CommentNotifyTargets, CommentVerdict};
 use lettre::{
     Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
     message::{Mailbox, header::ContentType},
@@ -319,6 +319,99 @@ pub fn build_comment_moderation_notify(
     }
 }
 
+/// 评论通过后的作者通知收件人（对齐 WP `wp_notify_postauthor()`）。
+///
+/// 收件人集合是文章作者 + 父评论作者，按顺序去空、去重、并跳过评论者本人；
+/// 第二项布尔值表示「这是对父评论的回复」（父评论作者收「新回复」，文章作者收「新评论」）。
+pub fn comment_author_recipients(targets: &CommentNotifyTargets) -> Vec<(String, bool)> {
+    let commenter = targets.commenter_email.trim().to_lowercase();
+    let mut recipients: Vec<(String, bool)> = Vec::new();
+    for (raw, is_reply) in [
+        (targets.post_author_email.as_str(), false),
+        (targets.parent_author_email.as_str(), true),
+    ] {
+        let email = raw.trim();
+        if email.is_empty() || email.to_lowercase() == commenter {
+            continue;
+        }
+        if recipients
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(email))
+        {
+            continue;
+        }
+        recipients.push((email.to_string(), is_reply));
+    }
+    recipients
+}
+
+/// 构建「您的文章有评论 / 您的评论有新回复」通知邮件（G-14）。
+///
+/// 收件人为文章作者或父评论作者，由 [`comment_author_recipients()`] 选定。
+pub fn build_comment_author_notify(
+    site_title: &str,
+    post_title: &str,
+    comment_author: &str,
+    comment_content: &str,
+    post_url: &str,
+    recipient: &str,
+    is_reply: bool,
+) -> MailMessage {
+    let subject = match is_reply {
+        true => format!("[{}] 您的评论有新回复：{}", site_title, post_title),
+        false => format!("[{}] 您的文章有新评论：{}", site_title, post_title),
+    };
+    let lead = match is_reply {
+        true => "您在下面这篇文章的评论收到了一条新回复。",
+        false => "您的文章收到了一条新评论。",
+    };
+    let body = format!(
+        "站点「{site_title}」的文章《{post_title}》{lead}\n\n\
+         评论作者：{author}\n\
+         评论内容：\n{content}\n\n\
+         文章链接：{post_url}\n",
+        site_title = escape_mail_text(site_title),
+        post_title = escape_mail_text(post_title),
+        lead = lead,
+        author = escape_mail_text(comment_author),
+        content = escape_mail_text(comment_content),
+        post_url = escape_mail_text(post_url),
+    );
+    MailMessage {
+        to: recipient.to_string(),
+        subject,
+        body,
+    }
+}
+
+/// 构建「新用户注册」管理员通知邮件（G-14，对齐 WP `wp_new_user_notification( …, 'admin' )`）。
+///
+/// 收件人为站点 `admin_email`；为空时调用方不应构造邮件。
+pub fn build_new_user_notify(
+    site_title: &str,
+    user_login: &str,
+    user_email: &str,
+    admin_url: &str,
+    recipient: &str,
+) -> MailMessage {
+    let subject = format!("[{}] 新用户注册：{}", site_title, user_login);
+    let body = format!(
+        "站点「{site_title}」有新用户注册。\n\n\
+         用户名：{login}\n\
+         邮箱：{email}\n\n\
+         用户管理：{admin_url}\n",
+        site_title = escape_mail_text(site_title),
+        login = escape_mail_text(user_login),
+        email = escape_mail_text(user_email),
+        admin_url = escape_mail_text(admin_url),
+    );
+    MailMessage {
+        to: recipient.to_string(),
+        subject,
+        body,
+    }
+}
+
 /// 构建「找回密码」通知邮件：收件人由调用方传入，正文含一次性重置链接。
 pub fn build_reset_password_notify(
     site_title: &str,
@@ -480,5 +573,102 @@ mod tests {
             mailer.send(&msg).await,
             Err(RepoError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn comment_author_recipients_dedupes_and_skips_commenter() {
+        let targets = CommentNotifyTargets {
+            post_author_email: "author@example.test".into(),
+            parent_author_email: "parent@example.test".into(),
+            commenter_email: "commenter@example.test".into(),
+            comment_parent: 7,
+        };
+        let recipients = comment_author_recipients(&targets);
+        assert_eq!(
+            recipients,
+            vec![
+                ("author@example.test".to_string(), false),
+                ("parent@example.test".to_string(), true),
+            ]
+        );
+
+        // 评论者本人是文章作者：跳过文章作者，只留父评论作者。
+        let self_post = CommentNotifyTargets {
+            post_author_email: "same@example.test".into(),
+            parent_author_email: "author@example.test".into(),
+            commenter_email: "SAME@example.test".into(),
+            comment_parent: 3,
+        };
+        assert_eq!(
+            comment_author_recipients(&self_post),
+            vec![("author@example.test".to_string(), true)]
+        );
+
+        // 文章作者与父评论作者同一人：只发一封「新评论」。
+        let same = CommentNotifyTargets {
+            post_author_email: "author@example.test".into(),
+            parent_author_email: "AUTHOR@example.test".into(),
+            commenter_email: "c@example.test".into(),
+            comment_parent: 1,
+        };
+        assert_eq!(
+            comment_author_recipients(&same),
+            vec![("author@example.test".to_string(), false)]
+        );
+
+        // 没有父评论且作者邮箱为空：没有收件人。
+        let empty = CommentNotifyTargets {
+            post_author_email: "  ".into(),
+            parent_author_email: String::new(),
+            commenter_email: "c@example.test".into(),
+            comment_parent: 0,
+        };
+        assert!(comment_author_recipients(&empty).is_empty());
+    }
+
+    #[test]
+    fn comment_author_notify_distinguishes_reply_from_new_comment() {
+        let reply = build_comment_author_notify(
+            "示例站点",
+            "标题",
+            "回复者",
+            "回复内容",
+            "http://localhost/posts/x",
+            "parent@example.test",
+            true,
+        );
+        assert_eq!(reply.subject, "[示例站点] 您的评论有新回复：标题");
+        assert!(reply.body.contains("收到了一条新回复"));
+        assert_eq!(reply.to, "parent@example.test");
+
+        let fresh = build_comment_author_notify(
+            "示例站点",
+            "标题 & <>",
+            "评论者",
+            "<b>内容</b>",
+            "http://localhost/posts/x",
+            "author@example.test",
+            false,
+        );
+        assert_eq!(fresh.subject, "[示例站点] 您的文章有新评论：标题 & <>");
+        assert!(fresh.body.contains("您的文章收到了一条新评论"));
+        assert!(!fresh.body.contains("<b>内容</b>"), "正文需转义");
+        assert!(fresh.body.contains("&lt;b&gt;内容&lt;/b&gt;"));
+    }
+
+    #[test]
+    fn new_user_notify_carries_login_and_admin_url() {
+        let mail = build_new_user_notify(
+            "示例站点",
+            "newbie",
+            "newbie@example.test",
+            "http://localhost/admin/users",
+            "admin@example.test",
+        );
+        assert_eq!(mail.to, "admin@example.test");
+        assert_eq!(mail.subject, "[示例站点] 新用户注册：newbie");
+        assert!(mail.body.contains("用户名：newbie"));
+        assert!(mail.body.contains("邮箱：newbie@example.test"));
+        assert!(mail.body.contains("http://localhost/admin/users"));
     }
 }

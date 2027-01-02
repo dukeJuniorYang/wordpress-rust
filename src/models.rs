@@ -509,6 +509,17 @@ pub fn build_comment_tree(rows: Vec<CommentRow>) -> Vec<CommentNode> {
         .collect()
 }
 
+/// 评论通知收件人快照（G-14）：评论通过后通知文章作者与被回复的评论作者。
+///
+/// `comment_parent` 非 0 表示该评论是回复，用来决定父评论作者的措辞是「回复」而非「新评论」。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommentNotifyTargets {
+    pub post_author_email: String,
+    pub parent_author_email: String,
+    pub commenter_email: String,
+    pub comment_parent: i64,
+}
+
 /// 后台评论列表摘要：额外带上所属文章标题，供后台列表展示。
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
 pub struct CommentSummary {
