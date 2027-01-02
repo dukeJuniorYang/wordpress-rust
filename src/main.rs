@@ -627,23 +627,23 @@ fn weekday_name(year: i32, month: u32, day: u32) -> Option<&'static str> {
     NAMES.get((index + 7) as usize % 7).copied()
 }
 
-/// `/robots.txt`：对齐 WP `do_robots()` 的两种形态——站点允许收录时只挡后台，
-/// 关闭收录（`blog_public=0`）时整站 `Disallow: /`。
+/// `/robots.txt`：对齐 WP `do_robots()` 与 `WP_Sitemaps::add_robots()` 的两种形态——
+/// 站点允许收录时只挡后台并追加 `Sitemap:` 指针，关闭收录（`blog_public=0`）时整站
+/// `Disallow: /` 且不给 sitemap 指针。
 async fn robots_txt(State(state): State<AppState>) -> Response {
-    let public = match state.repo.site_options().await {
-        Ok(options) => options.blog_public,
+    let options = match state.repo.site_options().await {
+        Ok(options) => options,
         Err(err) => return repo_error_response(err),
     };
-    let body = if public {
-        "User-agent: *\nDisallow: /admin\n"
+    let body = if options.blog_public {
+        format!(
+            "User-agent: *\nDisallow: /admin\nSitemap: {}/sitemap.xml\n",
+            options.home.trim_end_matches('/')
+        )
     } else {
-        "User-agent: *\nDisallow: /\n"
+        "User-agent: *\nDisallow: /\n".to_string()
     };
-    (
-        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-        body.to_string(),
-    )
-        .into_response()
+    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body).into_response()
 }
 
 /// 站点层响应头：基础安全头 + `blog_public` 关闭时给 HTML 页面注入 `noindex`。

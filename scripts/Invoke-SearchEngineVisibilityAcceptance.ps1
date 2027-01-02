@@ -83,6 +83,21 @@ try {
     Assert-True ($robotsOpen.Content.Contains("User-agent: *")) "/robots.txt 含 User-agent: *"
     Assert-True ($robotsOpen.Content.Contains("Disallow: /admin")) "允许收录时只挡后台（Disallow: /admin）"
     Assert-True (-not $robotsOpen.Content.Contains("Disallow: /`n")) "允许收录时不整站屏蔽"
+    # sitemap 指针的 host 来自库中 home 选项（可能与脚本用的 BaseUrl 主机名不同），
+    # 因此断言「形态正确 + 指针所指地址真的能取到 sitemap」，不强绑 BaseUrl。
+    $sitemapLine = ($robotsOpen.Content -split "`n" | Where-Object { $_ -match '^\s*Sitemap:' } | Select-Object -First 1)
+    Assert-True ($null -ne $sitemapLine) "允许收录时 /robots.txt 给出 Sitemap 指针"
+    $sitemapUrl = ""
+    if ($sitemapLine) { $sitemapUrl = ($sitemapLine -replace '^\s*Sitemap:\s*', '').Trim() }
+    Assert-True ($sitemapUrl -match '^https?://[^/\s]+(:[0-9]+)?/sitemap\.xml$') "Sitemap 指针形态正确（$sitemapUrl）"
+    if ($sitemapUrl) {
+        $sitemapStatus = 0
+        try {
+            $smResp = Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 $sitemapUrl
+            $sitemapStatus = [int]$smResp.StatusCode
+        } catch { $sitemapStatus = 0 }
+        Assert-True ($sitemapStatus -eq 200) "robots 指针所指 sitemap 可访问（实际 $sitemapStatus）"
+    }
 
     $frontOpen = Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 "$BaseUrl/"
     Assert-True (-not $frontOpen.Content.Contains("noindex")) "允许收录时前台 HTML 不带 noindex"
@@ -91,6 +106,7 @@ try {
     Invoke-MysqlSql "UPDATE ${TablePrefix}options SET option_value='0' WHERE option_name='blog_public';" | Out-Null
     $robotsClosed = Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 "$BaseUrl/robots.txt"
     Assert-True ($robotsClosed.Content.Contains("Disallow: /")) "关闭收录时 /robots.txt 整站屏蔽（Disallow: /）"
+    Assert-True (-not $robotsClosed.Content.Contains("Sitemap:")) "关闭收录时 /robots.txt 不给 sitemap 指针"
 
     $frontClosed = Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 "$BaseUrl/"
     Assert-True ($frontClosed.StatusCode -eq 200) "关闭收录后前台页面仍可访问（200）"
