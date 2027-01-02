@@ -589,6 +589,9 @@ pub struct PostListItem {
     /// 置位时 `excerpt` 已被替换为受保护提示，正文/摘要不外泄。
     #[serde(default)]
     pub password_required: bool,
+    /// 文章格式 slug（`post_format` 分类法；无格式为 `"standard"`，对齐 WP REST 的 `format`）。
+    #[serde(default)]
+    pub format: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -626,6 +629,11 @@ pub struct PostWriteRequest {
     /// `Some(s)` 表示设为 `s`（超过 255 字符由上层拒绝，对齐 `wp_posts.post_password` 列宽）。
     #[serde(default)]
     pub password: Option<String>,
+    /// 文章格式（G-21）：`None` = 未提交该字段（更新时保留既有格式）；
+    /// `Some("")` / `Some("standard")` = 标准格式（清除 `post_format` 术语）；
+    /// `Some(slug)` = 该格式（未知 slug 按 WP `set_post_format()` 收敛为标准格式）。
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -757,6 +765,9 @@ pub struct PostDetail {
     /// 文章设了口令且当前请求未通过口令校验（G-20）；置位时 `content` / `excerpt` / `comments` 已清空。
     #[serde(default)]
     pub password_required: bool,
+    /// 文章格式 slug（G-21；无格式为 `"standard"`，对齐 WP REST 的 `format`）。
+    #[serde(default)]
+    pub format: String,
 }
 
 /// 前台访客评论提交。邮箱、网址、IP、UA 落库但前台 / API 继续去敏，不展示邮箱 / IP。
