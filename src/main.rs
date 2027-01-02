@@ -1,8 +1,8 @@
 use wordpress_rust::{
     auth, config, date_fmt,
     error::{RepoError, RepoResult},
-    logging, mail, media, models, publish_tick, ratelimit, repo, request_trace, site_time, state,
-    trash_sweep, util,
+    logging, mail, media, models, post_format, publish_tick, ratelimit, repo, request_trace,
+    site_time, state, trash_sweep, util,
 };
 
 use auth::AdminAuth;
@@ -1740,6 +1740,7 @@ async fn admin_post_new_page(
         offset_minutes,
         &[],
         "",
+        post_format::STANDARD,
     ))
     .into_response()
 }
@@ -1789,6 +1790,13 @@ async fn admin_post_edit_page(
                 &custom_fields,
                 // 口令明文回显（Q23）：后台要能看见 / 改 / 清空当前口令。
                 &state.repo.post_password(post.id).await.unwrap_or_default(),
+                // 格式单选（G-21）：当前 `post_format` 术语对应的 slug，无格式回显标准。
+                &state
+                    .repo
+                    .post_format(post.id)
+                    .await
+                    .unwrap_or_default()
+                    .unwrap_or_else(|| post_format::STANDARD.to_string()),
             ))
             .into_response()
         }
@@ -1990,6 +1998,8 @@ fn build_post_write_from_quick(existing: &PostRow, input: &QuickEditRequest) -> 
         scheduled_at: input.scheduled_at.clone(),
         // 快速编辑不碰口令：`None` 让 UPDATE 走 `COALESCE(?, post_password)` 保留既有值（G-20）。
         password: None,
+        // 快速编辑也不碰格式：`None` 让 `update_post` 保住既有 `post_format` 关系（G-21）。
+        format: None,
     }
 }
 
@@ -3158,10 +3168,20 @@ async fn render_article_list(state: &AppState, search: ListQuery) -> Response {
                     date_fmt::format_datetime(date, offset_minutes, date_format, time_format);
                 let url = post["url"].as_str().unwrap_or_default();
                 let comment_count = post["comment_count"].as_i64().unwrap_or_default();
+                // 文章格式（G-21）：列表项容器带 `format-{slug}`，对齐 `get_post_class()`。
+                let format = post["format"]
+                    .as_str()
+                    .map(post_format::normalize)
+                    .unwrap_or_else(|| post_format::STANDARD.to_string());
+                let format_meta = if format == post_format::STANDARD {
+                    String::new()
+                } else {
+                    format!(" · 格式：{}", html_escape(post_format::label(&format)))
+                };
                 rows.push_str(&format!(
-                    r#"<article class="post">
+                    r#"<article class="post format-{format}">
   <h2><a href="{}">{}</a></h2>
-  <p class="meta">{} · {} · {} 条评论</p>
+  <p class="meta">{} · {} · {} 条评论{}</p>
   <p>{}</p>
 </article>"#,
                     html_escape(url),
@@ -3169,6 +3189,7 @@ async fn render_article_list(state: &AppState, search: ListQuery) -> Response {
                     html_escape(author),
                     html_escape(&formatted_date),
                     comment_count,
+                    format_meta,
                     html_escape(excerpt)
                 ));
             }
@@ -3515,6 +3536,7 @@ fn render_password_gate(options: &SiteOptions, detail: &PostDetail, failed: bool
     } else {
         ""
     };
+    let format_class = format!("format-{}", html_escape(&detail.format));
     format!(
         r#"<!doctype html>
 <html lang="zh-CN">
@@ -3528,7 +3550,7 @@ fn render_password_gate(options: &SiteOptions, detail: &PostDetail, failed: bool
   </style>
 </head>
 <body>
-  <article class="post-password-required">
+  <article class="post-password-required format-{format_class}">
     <h1>受保护：{title}</h1>
     <p class="meta">{author} · {date}</p>
     <form action="/postpass" class="post-password-form" method="post">
@@ -3549,6 +3571,7 @@ fn render_password_gate(options: &SiteOptions, detail: &PostDetail, failed: bool
         post_id = detail.id,
         redirect_to = html_escape(&postpass_redirect_path(&options.home, &detail.url)),
         invalid = invalid,
+        format_class = format_class,
     )
 }
 
@@ -3929,6 +3952,8 @@ async fn build_author_list(
     let post_ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
     let terms_map = state.repo.terms_for_posts(&post_ids).await?;
     let thumbs = state.repo.thumbnails_for_posts(&post_ids).await?;
+    // 文章格式（G-21）：一次批量取回，保证列表项带 `format` 且不多打 N 次查询。
+    let formats = state.repo.post_formats(&post_ids).await?;
 
     for post in posts {
         let terms = terms_map.get(&post.id).cloned().unwrap_or_default();
@@ -3939,6 +3964,7 @@ async fn build_author_list(
             author.display_name.clone(),
             &author.nicename,
             terms,
+            post_format_of(&formats, post.id),
             thumbnail,
         ))?);
     }
@@ -3983,6 +4009,8 @@ async fn build_term_list(
     let authors = state.repo.authors_by_ids(&author_ids).await?;
     let terms_map = state.repo.terms_for_posts(&post_ids).await?;
     let thumbs = state.repo.thumbnails_for_posts(&post_ids).await?;
+    // 文章格式（G-21）：一次批量取回，保证列表项带 `format` 且不多打 N 次查询。
+    let formats = state.repo.post_formats(&post_ids).await?;
 
     for post in posts {
         let author = authors.get(&post.author_id).cloned().unwrap_or(Author {
@@ -3998,6 +4026,7 @@ async fn build_term_list(
             author.display_name,
             &author.nicename,
             terms,
+            post_format_of(&formats, post.id),
             thumbnail,
         ))?);
     }
@@ -4052,6 +4081,8 @@ async fn build_date_archive(
     let authors = state.repo.authors_by_ids(&author_ids).await?;
     let terms_map = state.repo.terms_for_posts(&post_ids).await?;
     let thumbs = state.repo.thumbnails_for_posts(&post_ids).await?;
+    // 文章格式（G-21）：一次批量取回，保证列表项带 `format` 且不多打 N 次查询。
+    let formats = state.repo.post_formats(&post_ids).await?;
 
     for post in posts {
         let author = authors.get(&post.author_id).cloned().unwrap_or(Author {
@@ -4067,6 +4098,7 @@ async fn build_date_archive(
             author.display_name,
             &author.nicename,
             terms,
+            post_format_of(&formats, post.id),
             thumbnail,
         ))?);
     }
@@ -4155,6 +4187,8 @@ async fn build_list(state: &AppState, query: ListQuery) -> RepoResult<serde_json
     let authors = state.repo.authors_by_ids(&author_ids).await?;
     let terms_map = state.repo.terms_for_posts(&post_ids).await?;
     let thumbs = state.repo.thumbnails_for_posts(&post_ids).await?;
+    // 文章格式（G-21）：一次批量取回，保证列表项带 `format` 且不多打 N 次查询。
+    let formats = state.repo.post_formats(&post_ids).await?;
     // 受保护文章（G-20）：一次批量问出哪些文章设了口令，列表 / feed 只把摘要换成提示；
     // 正文本来就不进列表装配，这里再掐掉摘要，受保护内容不会从列表渗出。
     let protected_ids: std::collections::HashSet<i64> = state
@@ -4178,6 +4212,7 @@ async fn build_list(state: &AppState, query: ListQuery) -> RepoResult<serde_json
             author.display_name,
             &author.nicename,
             terms,
+            post_format_of(&formats, post.id),
             thumbnail,
         );
         if protected_ids.contains(&post.id) {
@@ -4294,6 +4329,11 @@ async fn build_detail_row(
         author.display_name,
         &author.nicename,
         terms,
+        state
+            .repo
+            .post_format(post.id)
+            .await?
+            .unwrap_or_else(|| post_format::STANDARD.to_string()),
         comments,
         comment_page,
         comment_total_pages,
@@ -4303,12 +4343,21 @@ async fn build_detail_row(
     ))
 }
 
+/// 列表装配时的格式取值：命中批量结果用该 slug，否则按 WP `get_post_class()` 的 `format-standard`。
+fn post_format_of(formats: &HashMap<i64, String>, post_id: i64) -> String {
+    formats
+        .get(&post_id)
+        .cloned()
+        .unwrap_or_else(|| post_format::STANDARD.to_string())
+}
+
 fn to_list_item(
     options: &SiteOptions,
     post: &PostRow,
     author: String,
     author_nicename: &str,
     terms: Vec<TermSummary>,
+    format: String,
     thumbnail: Option<models::AttachmentSummary>,
 ) -> PostListItem {
     // 对齐 WP REST：`date` / `modified` 给站点本地时间，`*_gmt` 给库内 UTC 原值。
@@ -4329,6 +4378,7 @@ fn to_list_item(
         terms,
         thumbnail,
         password_required: false,
+        format,
     }
 }
 
@@ -4339,6 +4389,7 @@ fn to_detail(
     author: String,
     author_nicename: &str,
     terms: Vec<TermSummary>,
+    format: String,
     comments: Vec<models::CommentRow>,
     comment_page: i64,
     comment_total_pages: i64,
@@ -4371,6 +4422,7 @@ fn to_detail(
         thumbnail_sizes,
         url,
         password_required: false,
+        format,
     }
 }
 
@@ -4982,6 +5034,18 @@ fn render_detail(
         ""
     };
 
+    // 文章格式（G-21）：容器带 `format-{slug}` / `format-standard`（对齐 `get_post_class()`），
+    // 非标准格式再在 meta 行尾附中文标签，避免只有 CSS 类没有可读信息。
+    let format_class = format!("format-{}", detail.format);
+    let format_meta = if detail.format == post_format::STANDARD {
+        String::new()
+    } else {
+        format!(
+            " · 格式：{}",
+            html_escape(post_format::label(&detail.format))
+        )
+    };
+
     format!(
         r#"<!doctype html>
 <html lang="zh-CN">
@@ -5000,10 +5064,10 @@ fn render_detail(
   </style>
 </head>
 <body>
-  <article>
+  <article class="post {format_class}">
     {thumbnail_block}
     <h1>{title}</h1>
-    <p class="meta">{author} · {date} · 最后更新 {modified}</p>
+    <p class="meta">{author} · {date} · 最后更新 {modified}{format_meta}</p>
     <div class="content">{content}</div>
     <p class="terms">分类/标签：{terms}</p>
     {notice}
@@ -5020,7 +5084,9 @@ fn render_detail(
         terms = term_links.join(" "),
         notice = notice,
         comments_block = comments_block,
-        thumbnail_block = thumbnail_block
+        thumbnail_block = thumbnail_block,
+        format_class = format_class,
+        format_meta = format_meta
     )
 }
 
@@ -6583,6 +6649,7 @@ fn render_admin_post_form(
     offset_minutes: i32,
     custom_fields: &[(String, String)],
     password: &str,
+    format: &str,
 ) -> String {
     let is_new = post.is_none();
     let id = post.map(|p| p.id).unwrap_or_default();
@@ -6601,6 +6668,27 @@ fn render_admin_post_form(
         .join(",");
     let thumbnail_value = thumbnail.map(|t| t.id.to_string()).unwrap_or_default();
     let thumbnail_id = thumbnail.map(|t| t.id);
+    // 文章格式（G-21）：当前格式单选状态，`standard` 对应 WP 后台的 `value="0"`。
+    let current_format = post_format::normalize(format);
+    let mut format_radios = String::new();
+    for (slug, label) in post_format::STRINGS {
+        let value = if slug == post_format::STANDARD {
+            "0"
+        } else {
+            slug
+        };
+        let checked = if current_format == slug {
+            " checked"
+        } else {
+            ""
+        };
+        format_radios.push_str(&format!(
+            r#"<label class="post-format-option"><input type="radio" name="format" value="{value}"{checked}> {label}</label>"#,
+            label = html_escape(label),
+            value = value,
+            checked = checked,
+        ));
+    }
     // 定时时刻按站点本地时间回显（仅定时状态有值），空值表示未排期。
     let scheduled_local = match post {
         Some(row) if row.status == "future" => {
@@ -6722,6 +6810,7 @@ fn render_admin_post_form(
   <label>定时发布时刻（站点本地时间）<input name="scheduled_at" type="datetime-local" step="60" value="{scheduled_local}"><small>仅状态为「定时」时生效；早于当前时刻会立即发布。</small></label>
   <label>类型<input name="post_type" value="{post_type}"></label>
   <label>评论开关<input name="comment_status" value="{comment_status}"></label>
+  <fieldset class="post-format-picker"><legend>格式</legend>{format_radios}</fieldset>
   <label>关联分类/标签 ID（逗号分隔）<input name="terms" value="{term_ids}"></label>
   <label>查看口令<input name="password" value="{password}" autocomplete="off"><small>留空表示公开；填写后前台需输入该口令才能看正文（G-20，明文保存，后台可见）。</small></label>
   <fieldset class="cover-picker">
@@ -6783,6 +6872,7 @@ fn render_admin_post_form(
       post_type:data.get('post_type')||'post',
       comment_status:data.get('comment_status')||'open',
       terms:terms,
+      format:data.get('format')||'0',
       scheduled_at:data.get('scheduled_at')||null,
       password:data.get('password')||''
     }};
@@ -6811,6 +6901,7 @@ fn render_admin_post_form(
         post_type = html_escape(post_type),
         comment_status = html_escape(comment_status),
         term_ids = html_escape(&term_ids),
+        format_radios = format_radios,
         thumbnail_value = html_escape(&thumbnail_value),
         preview_html = preview_html,
         candidate_cards = candidate_cards,
@@ -7278,7 +7369,18 @@ mod tests {
             page: 1,
             total_pages: 1,
         };
-        let html = render_admin_post_form(None, None, None, &cover, &[], &[], 480, &[], "");
+        let html = render_admin_post_form(
+            None,
+            None,
+            None,
+            &cover,
+            &[],
+            &[],
+            480,
+            &[],
+            "",
+            post_format::STANDARD,
+        );
         assert!(html.contains("name=\"q\""));
         assert!(html.contains("value=\"旅行\""));
         assert!(html.contains("清除筛选"));
@@ -7292,7 +7394,18 @@ mod tests {
             page: 1,
             total_pages: 1,
         };
-        let html = render_admin_post_form(None, None, None, &cover, &[], &[], 480, &[], "");
+        let html = render_admin_post_form(
+            None,
+            None,
+            None,
+            &cover,
+            &[],
+            &[],
+            480,
+            &[],
+            "",
+            post_format::STANDARD,
+        );
         assert!(
             html.contains("<option value=\"future\" "),
             "新建页应有「定时」状态"
@@ -7316,7 +7429,18 @@ mod tests {
             page: 1,
             total_pages: 1,
         };
-        let html = render_admin_post_form(None, None, None, &cover, &[], &[], 480, &[], "秘密口令");
+        let html = render_admin_post_form(
+            None,
+            None,
+            None,
+            &cover,
+            &[],
+            &[],
+            480,
+            &[],
+            "秘密口令",
+            post_format::STANDARD,
+        );
         assert!(
             html.contains("name=\"password\" value=\"秘密口令\""),
             "后台应能看见并可修改当前口令（Q23 明文口径）"
@@ -7324,6 +7448,61 @@ mod tests {
         assert!(
             html.contains("password:data.get('password')"),
             "编辑器应经 JSON 提交 password"
+        );
+    }
+
+    #[test]
+    fn post_editor_renders_post_format_radios() {
+        let cover = CoverPickerState {
+            candidates: Vec::new(),
+            keyword: String::new(),
+            page: 1,
+            total_pages: 1,
+        };
+        let html =
+            render_admin_post_form(None, None, None, &cover, &[], &[], 480, &[], "", "aside");
+        // 十项单选：标准用 `0`，九种格式用 slug（对齐 WP `post_format_meta_box()` 的取值形态）。
+        assert!(
+            html.contains("name=\"format\" value=\"0\""),
+            "应有标准格式单选"
+        );
+        for slug in post_format::SLUGS {
+            assert!(
+                html.contains(&format!("name=\"format\" value=\"{slug}\"")),
+                "应列出格式 {slug}"
+            );
+        }
+        assert!(
+            html.contains("value=\"aside\" checked"),
+            "当前格式应回显为选中态"
+        );
+        assert!(
+            html.contains("format:data.get('format')"),
+            "编辑器应经 JSON 提交 format"
+        );
+    }
+
+    #[test]
+    fn detail_page_marks_post_format_class_and_label() {
+        let options = SiteOptions {
+            home: "http://localhost:8080".to_string(),
+            ..SiteOptions::default()
+        };
+        let mut detail = sample_detail();
+        detail.password_required = false;
+        let standard_html = render_detail(&options, &detail, false, None, 480);
+        assert!(
+            standard_html.contains(r#"<article class="post format-standard">"#),
+            "无格式文章应带 format-standard（对齐 get_post_class()）"
+        );
+        assert!(!standard_html.contains("格式："), "标准格式不额外显示标签");
+
+        detail.format = "quote".to_string();
+        let quote_html = render_detail(&options, &detail, false, None, 480);
+        assert!(quote_html.contains(r#"<article class="post format-quote">"#));
+        assert!(
+            quote_html.contains("格式：引语"),
+            "非标准格式应显示中文标签"
         );
     }
 
@@ -7349,6 +7528,7 @@ mod tests {
             thumbnail_sizes: None,
             url: "http://localhost:8080/2027/01/02/protected-sample/".to_string(),
             password_required: false,
+            format: post_format::STANDARD.to_string(),
         }
     }
 
@@ -7535,6 +7715,7 @@ mod tests {
             "作者".to_string(),
             "duke",
             Vec::new(),
+            post_format::STANDARD.to_string(),
             None,
         );
         assert_eq!(item.date, "2027-01-02 04:00:00", "date 应是站点本地时间");
@@ -7556,6 +7737,7 @@ mod tests {
             "作者".to_string(),
             "duke",
             Vec::new(),
+            post_format::STANDARD.to_string(),
             None,
         );
         assert_eq!(utc_item.date, utc_item.date_gmt);
@@ -7658,7 +7840,15 @@ mod tests {
         ];
         // 主分类取 terms 里第一个 category 项，作者段取 user_nicename。
         assert_eq!(primary_category_slug(&terms), "news");
-        let item = to_list_item(&options, &post, "作者".to_string(), "duke", terms, None);
+        let item = to_list_item(
+            &options,
+            &post,
+            "作者".to_string(),
+            "duke",
+            terms,
+            post_format::STANDARD.to_string(),
+            None,
+        );
         assert_eq!(
             item.url,
             "http://localhost/2027/news/duke/term-permalink-sample/"

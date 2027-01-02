@@ -718,6 +718,14 @@ pub trait Repo: Send + Sync {
     /// 批量取文章术语：按文章 ID 集合返回 `post_id -> 术语列表`，排序口径同 [`Self::terms_for_post`]。
     async fn terms_for_posts(&self, post_ids: &[i64])
     -> RepoResult<HashMap<i64, Vec<TermSummary>>>;
+    /// 文章格式 slug（G-21）：读 `post_format` 分类法术语并去掉 `post-format-` 前缀；
+    /// 没有格式返回 `Ok(None)`（对齐 `get_post_format()` 的 `false`）。
+    async fn post_format(&self, post_id: i64) -> RepoResult<Option<String>>;
+    /// 批量取文章格式：`post_id -> 格式 slug`，无格式的文章不出现在结果里。
+    async fn post_formats(&self, post_ids: &[i64]) -> RepoResult<HashMap<i64, String>>;
+    /// 写文章格式（对齐 `set_post_format()`）：空串 / `standard` 清空既有格式；
+    /// 其余先按 slug 复用或建出 `post-format-{slug}` 术语，再替换该文章的格式关系。
+    async fn set_post_format(&self, post_id: i64, format: &str) -> RepoResult<()>;
     async fn term_by_slug(&self, taxonomy: &str, slug: &str) -> RepoResult<Option<TermSummary>>;
     async fn list_posts_by_term(
         &self,
@@ -2759,6 +2767,10 @@ impl Repo for MysqlRepo {
 
         tx.commit().await?;
         self.set_thumbnail(post_id, request.thumbnail_id).await?;
+        // 文章格式（G-21）：`None` = 未提交（保留既有格式）。
+        if let Some(format) = request.format.as_deref() {
+            self.set_post_format(post_id, format).await?;
+        }
         self.recompute_term_counts().await?;
         Ok(post_id)
     }
@@ -2905,8 +2917,14 @@ impl Repo for MysqlRepo {
         }
 
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM {term_relationships} WHERE object_id = ?",
+            r#"
+            DELETE FROM {term_relationships}
+            WHERE object_id = ? AND term_taxonomy_id NOT IN (
+                SELECT term_taxonomy_id FROM {term_taxonomy} WHERE taxonomy = 'post_format'
+            )
+            "#,
             term_relationships = self.term_relationships,
+            term_taxonomy = self.term_taxonomy,
         )))
         .bind(post_id)
         .execute(&mut *tx)
@@ -2925,6 +2943,10 @@ impl Repo for MysqlRepo {
 
         tx.commit().await?;
         self.set_thumbnail(post_id, request.thumbnail_id).await?;
+        // 文章格式（G-21）：`None` = 未提交（保留既有格式，关系已在上面按 taxonomy 保住）。
+        if let Some(format) = request.format.as_deref() {
+            self.set_post_format(post_id, format).await?;
+        }
         self.recompute_term_counts().await?;
         Ok(())
     }
@@ -3292,6 +3314,7 @@ impl Repo for MysqlRepo {
             JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
             JOIN {term_relationships} tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
             WHERE tr.object_id = ?
+              AND tt.taxonomy <> 'post_format'
             ORDER BY tt.taxonomy, t.name
             "#,
             terms = self.terms,
@@ -3320,6 +3343,7 @@ impl Repo for MysqlRepo {
             JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
             JOIN {term_relationships} tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
             WHERE tr.object_id IN ({placeholders})
+              AND tt.taxonomy <> 'post_format'
             ORDER BY tr.object_id, tt.taxonomy, t.name
             "#,
             terms = self.terms,
@@ -3343,6 +3367,149 @@ impl Repo for MysqlRepo {
             });
         }
         Ok(map)
+    }
+
+    async fn post_format(&self, post_id: i64) -> RepoResult<Option<String>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            SELECT t.slug FROM {terms} t
+            JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
+            JOIN {term_relationships} tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+            WHERE tr.object_id = ? AND tt.taxonomy = 'post_format'
+            LIMIT 1
+            "#,
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+            term_relationships = self.term_relationships,
+        )))
+        .bind(post_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let slug: String = row.try_get("slug")?;
+        Ok(crate::post_format::slug_from_term(&slug).map(str::to_string))
+    }
+
+    async fn post_formats(&self, post_ids: &[i64]) -> RepoResult<HashMap<i64, String>> {
+        let mut map: HashMap<i64, String> = HashMap::new();
+        if post_ids.is_empty() {
+            return Ok(map);
+        }
+        let placeholders = post_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            SELECT CAST(tr.object_id AS SIGNED) AS post_id, t.slug FROM {terms} t
+            JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
+            JOIN {term_relationships} tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+            WHERE tr.object_id IN ({placeholders}) AND tt.taxonomy = 'post_format'
+            "#,
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+            term_relationships = self.term_relationships,
+        )));
+        for id in post_ids {
+            query = query.bind(*id);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        for row in rows {
+            let post_id: i64 = row.try_get("post_id")?;
+            let slug: String = row.try_get("slug")?;
+            if let Some(format) = crate::post_format::slug_from_term(&slug) {
+                map.insert(post_id, format.to_string());
+            }
+        }
+        Ok(map)
+    }
+
+    async fn set_post_format(&self, post_id: i64, format: &str) -> RepoResult<()> {
+        let normalized = crate::post_format::normalize(format);
+        let term_slug = crate::post_format::term_slug(&normalized);
+        let mut tx = self.pool.begin().await?;
+        // 先清掉该文章既有的格式关系；`standard` 到此为止
+        // （对齐 `wp_set_post_terms( $id, '', 'post_format' )` 只删不加）。
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            DELETE FROM {term_relationships}
+            WHERE object_id = ? AND term_taxonomy_id IN (
+                SELECT term_taxonomy_id FROM {term_taxonomy} WHERE taxonomy = 'post_format'
+            )
+            "#,
+            term_relationships = self.term_relationships,
+            term_taxonomy = self.term_taxonomy,
+        )))
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await?;
+        if term_slug.is_empty() {
+            tx.commit().await?;
+            return Ok(());
+        }
+        // 术语按 slug 复用；不存在时按 slug 建出（名称落中文标签，WP 侧名称由过滤器覆盖）。
+        let existing = sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            SELECT CAST(tt.term_taxonomy_id AS SIGNED) AS term_taxonomy_id FROM {terms} t
+            JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
+            WHERE tt.taxonomy = 'post_format' AND t.slug = ?
+            LIMIT 1
+            "#,
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+        )))
+        .bind(&term_slug)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let term_taxonomy_id: i64 = match existing {
+            Some(row) => row.try_get("term_taxonomy_id")?,
+            None => {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "INSERT INTO {terms} (name, slug, term_group) VALUES (?, ?, 0)",
+                    terms = self.terms,
+                )))
+                .bind(crate::post_format::label(&normalized))
+                .bind(&term_slug)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    r#"
+                    INSERT INTO {term_taxonomy} (term_id, taxonomy, description, parent, count)
+                    SELECT term_id, 'post_format', '', 0, 0 FROM {terms}
+                    WHERE slug = ? ORDER BY term_id DESC LIMIT 1
+                    "#,
+                    term_taxonomy = self.term_taxonomy,
+                    terms = self.terms,
+                )))
+                .bind(&term_slug)
+                .execute(&mut *tx)
+                .await?;
+                let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    r#"
+                    SELECT CAST(tt.term_taxonomy_id AS SIGNED) AS term_taxonomy_id FROM {terms} t
+                    JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
+                    WHERE tt.taxonomy = 'post_format' AND t.slug = ?
+                    LIMIT 1
+                    "#,
+                    terms = self.terms,
+                    term_taxonomy = self.term_taxonomy,
+                )))
+                .bind(&term_slug)
+                .fetch_one(&mut *tx)
+                .await?;
+                row.try_get("term_taxonomy_id")?
+            }
+        };
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {term_relationships} (object_id, term_taxonomy_id, term_order) VALUES (?, ?, 0)",
+            term_relationships = self.term_relationships,
+        )))
+        .bind(post_id)
+        .bind(term_taxonomy_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.recompute_term_counts().await?;
+        Ok(())
     }
 
     async fn term_by_slug(&self, taxonomy: &str, slug: &str) -> RepoResult<Option<TermSummary>> {
@@ -5537,6 +5704,10 @@ impl Repo for SqliteRepo {
 
         tx.commit().await?;
         self.set_thumbnail(post_id, request.thumbnail_id).await?;
+        // 文章格式（G-21）：`None` = 未提交（保留既有格式）。
+        if let Some(format) = request.format.as_deref() {
+            self.set_post_format(post_id, format).await?;
+        }
         self.recompute_term_counts().await?;
         Ok(post_id)
     }
@@ -5681,8 +5852,14 @@ impl Repo for SqliteRepo {
         }
 
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "DELETE FROM {term_relationships} WHERE object_id = ?",
+            r#"
+            DELETE FROM {term_relationships}
+            WHERE object_id = ? AND term_taxonomy_id NOT IN (
+                SELECT term_taxonomy_id FROM {term_taxonomy} WHERE taxonomy = 'post_format'
+            )
+            "#,
             term_relationships = self.term_relationships,
+            term_taxonomy = self.term_taxonomy,
         )))
         .bind(post_id)
         .execute(&mut *tx)
@@ -5701,6 +5878,10 @@ impl Repo for SqliteRepo {
 
         tx.commit().await?;
         self.set_thumbnail(post_id, request.thumbnail_id).await?;
+        // 文章格式（G-21）：`None` = 未提交（保留既有格式，关系已在上面按 taxonomy 保住）。
+        if let Some(format) = request.format.as_deref() {
+            self.set_post_format(post_id, format).await?;
+        }
         self.recompute_term_counts().await?;
         Ok(())
     }
@@ -6274,6 +6455,7 @@ impl Repo for SqliteRepo {
             JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
             JOIN {term_relationships} tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
             WHERE tr.object_id = ?
+              AND tt.taxonomy <> 'post_format'
             ORDER BY tt.taxonomy, t.name
             "#,
             terms = self.terms,
@@ -6302,6 +6484,7 @@ impl Repo for SqliteRepo {
             JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
             JOIN {term_relationships} tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
             WHERE tr.object_id IN ({placeholders})
+              AND tt.taxonomy <> 'post_format'
             ORDER BY tr.object_id, tt.taxonomy, t.name
             "#,
             terms = self.terms,
@@ -6325,6 +6508,149 @@ impl Repo for SqliteRepo {
             });
         }
         Ok(map)
+    }
+
+    async fn post_format(&self, post_id: i64) -> RepoResult<Option<String>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            SELECT t.slug FROM {terms} t
+            JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
+            JOIN {term_relationships} tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+            WHERE tr.object_id = ? AND tt.taxonomy = 'post_format'
+            LIMIT 1
+            "#,
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+            term_relationships = self.term_relationships,
+        )))
+        .bind(post_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let slug: String = row.try_get("slug")?;
+        Ok(crate::post_format::slug_from_term(&slug).map(str::to_string))
+    }
+
+    async fn post_formats(&self, post_ids: &[i64]) -> RepoResult<HashMap<i64, String>> {
+        let mut map: HashMap<i64, String> = HashMap::new();
+        if post_ids.is_empty() {
+            return Ok(map);
+        }
+        let placeholders = post_ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            SELECT CAST(tr.object_id AS SIGNED) AS post_id, t.slug FROM {terms} t
+            JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
+            JOIN {term_relationships} tr ON tr.term_taxonomy_id = tt.term_taxonomy_id
+            WHERE tr.object_id IN ({placeholders}) AND tt.taxonomy = 'post_format'
+            "#,
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+            term_relationships = self.term_relationships,
+        )));
+        for id in post_ids {
+            query = query.bind(*id);
+        }
+        let rows = query.fetch_all(&self.pool).await?;
+        for row in rows {
+            let post_id: i64 = row.try_get("post_id")?;
+            let slug: String = row.try_get("slug")?;
+            if let Some(format) = crate::post_format::slug_from_term(&slug) {
+                map.insert(post_id, format.to_string());
+            }
+        }
+        Ok(map)
+    }
+
+    async fn set_post_format(&self, post_id: i64, format: &str) -> RepoResult<()> {
+        let normalized = crate::post_format::normalize(format);
+        let term_slug = crate::post_format::term_slug(&normalized);
+        let mut tx = self.pool.begin().await?;
+        // 先清掉该文章既有的格式关系；`standard` 到此为止
+        // （对齐 `wp_set_post_terms( $id, '', 'post_format' )` 只删不加）。
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            DELETE FROM {term_relationships}
+            WHERE object_id = ? AND term_taxonomy_id IN (
+                SELECT term_taxonomy_id FROM {term_taxonomy} WHERE taxonomy = 'post_format'
+            )
+            "#,
+            term_relationships = self.term_relationships,
+            term_taxonomy = self.term_taxonomy,
+        )))
+        .bind(post_id)
+        .execute(&mut *tx)
+        .await?;
+        if term_slug.is_empty() {
+            tx.commit().await?;
+            return Ok(());
+        }
+        // 术语按 slug 复用；不存在时按 slug 建出（名称落中文标签，WP 侧名称由过滤器覆盖）。
+        let existing = sqlx::query(sqlx::AssertSqlSafe(format!(
+            r#"
+            SELECT CAST(tt.term_taxonomy_id AS SIGNED) AS term_taxonomy_id FROM {terms} t
+            JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
+            WHERE tt.taxonomy = 'post_format' AND t.slug = ?
+            LIMIT 1
+            "#,
+            terms = self.terms,
+            term_taxonomy = self.term_taxonomy,
+        )))
+        .bind(&term_slug)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let term_taxonomy_id: i64 = match existing {
+            Some(row) => row.try_get("term_taxonomy_id")?,
+            None => {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "INSERT INTO {terms} (name, slug, term_group) VALUES (?, ?, 0)",
+                    terms = self.terms,
+                )))
+                .bind(crate::post_format::label(&normalized))
+                .bind(&term_slug)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    r#"
+                    INSERT INTO {term_taxonomy} (term_id, taxonomy, description, parent, count)
+                    SELECT term_id, 'post_format', '', 0, 0 FROM {terms}
+                    WHERE slug = ? ORDER BY term_id DESC LIMIT 1
+                    "#,
+                    term_taxonomy = self.term_taxonomy,
+                    terms = self.terms,
+                )))
+                .bind(&term_slug)
+                .execute(&mut *tx)
+                .await?;
+                let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+                    r#"
+                    SELECT CAST(tt.term_taxonomy_id AS SIGNED) AS term_taxonomy_id FROM {terms} t
+                    JOIN {term_taxonomy} tt ON t.term_id = tt.term_id
+                    WHERE tt.taxonomy = 'post_format' AND t.slug = ?
+                    LIMIT 1
+                    "#,
+                    terms = self.terms,
+                    term_taxonomy = self.term_taxonomy,
+                )))
+                .bind(&term_slug)
+                .fetch_one(&mut *tx)
+                .await?;
+                row.try_get("term_taxonomy_id")?
+            }
+        };
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {term_relationships} (object_id, term_taxonomy_id, term_order) VALUES (?, ?, 0)",
+            term_relationships = self.term_relationships,
+        )))
+        .bind(post_id)
+        .bind(term_taxonomy_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        self.recompute_term_counts().await?;
+        Ok(())
     }
 
     async fn term_by_slug(&self, taxonomy: &str, slug: &str) -> RepoResult<Option<TermSummary>> {

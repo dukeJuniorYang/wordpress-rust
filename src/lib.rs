@@ -12,6 +12,7 @@ pub mod media;
 pub mod migrations;
 pub mod models;
 pub mod password_hash;
+pub mod post_format;
 pub mod publish_tick;
 pub mod ratelimit;
 pub mod repo;

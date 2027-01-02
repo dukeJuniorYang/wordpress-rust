@@ -123,6 +123,7 @@ async fn list_pages_orders_by_parent_menu_order_id() {
             thumbnail_id: None,
             scheduled_at: None,
             password: None,
+            format: None,
         }
     };
 
@@ -1353,6 +1354,7 @@ async fn attachment_delete_clears_foreign_thumbnail_reference() {
             thumbnail_id: None,
             scheduled_at: None,
             password: None,
+            format: None,
         })
         .await
         .expect("封面引用文章新建失败");
@@ -1430,6 +1432,7 @@ async fn attachment_parent_must_exist_when_nonzero() {
             thumbnail_id: None,
             scheduled_at: None,
             password: None,
+            format: None,
         })
         .await
         .expect("临时文章新建失败");
@@ -1547,6 +1550,7 @@ async fn attachment_update_rewrites_title_alt_and_parent() {
             thumbnail_id: None,
             scheduled_at: None,
             password: None,
+            format: None,
         })
         .await
         .expect("临时文章新建失败");
@@ -1797,6 +1801,7 @@ async fn admin_post_list_limit_offset_and_count_pagination() {
             thumbnail_id: None,
             scheduled_at: None,
             password: None,
+            format: None,
         };
         ids.push(repo.upsert_post(&req).await.expect("临时文章新建失败"));
     }
@@ -1964,6 +1969,7 @@ async fn sticky_post_sorts_to_front_of_front_list() {
         thumbnail_id: None,
         scheduled_at: None,
         password: None,
+        format: None,
     };
     let id_a = repo
         .upsert_post(&mk("reg-sticky-a", "置顶 A"))
@@ -2040,6 +2046,7 @@ async fn revision_snapshots_persist_list_and_cascade_delete() {
         thumbnail_id: None,
         scheduled_at: None,
         password: None,
+        format: None,
     };
     let id = repo
         .upsert_post(&mk("初版标题", "初版正文", "rev-a"))
@@ -2097,6 +2104,7 @@ async fn restore_revision_copies_snapshot_back_and_keeps_pre_restore_snapshot() 
         thumbnail_id: None,
         scheduled_at: None,
         password: None,
+        format: None,
     };
     let id = repo
         .upsert_post(&mk("初版标题", "初版正文", "rev-r"))
@@ -2377,6 +2385,7 @@ async fn post_can_be_trashed_and_deleted_permanently() {
         thumbnail_id: None,
         scheduled_at: None,
         password: None,
+        format: None,
     };
     let id = repo.upsert_post(&req).await.expect("临时文章新建失败");
 
@@ -2435,6 +2444,78 @@ async fn post_can_be_trashed_and_deleted_permanently() {
 }
 
 #[tokio::test]
+async fn post_format_round_trip_keeps_existing_term_and_clears_on_standard() {
+    let repo = sqlite_repo().await;
+    let base = |slug: &str, format: Option<&str>| PostWriteRequest {
+        title: "格式样本文章".to_string(),
+        content: "正文".to_string(),
+        excerpt: String::new(),
+        slug: slug.to_string(),
+        status: "draft".to_string(),
+        post_type: "post".to_string(),
+        author_id: Some(1),
+        comment_status: "open".to_string(),
+        terms: vec![],
+        parent_id: None,
+        menu_order: None,
+        thumbnail_id: None,
+        scheduled_at: None,
+        password: None,
+        format: format.map(str::to_string),
+    };
+
+    // 新建即带格式：术语按 `post-format-quote` 建出，关系挂到文章上。
+    let id = repo
+        .upsert_post(&base("reg-format-post", Some("quote")))
+        .await
+        .expect("带格式的文章新建失败");
+    assert_eq!(
+        repo.post_format(id).await.expect("读取格式失败"),
+        Some("quote".to_string())
+    );
+    let formats = repo.post_formats(&[id]).await.expect("批量读取格式失败");
+    assert_eq!(formats.get(&id).map(String::as_str), Some("quote"));
+
+    // `terms_for_post` 只回分类 / 标签：`post_format` 术语不能混进术语面板与 `term_ids`。
+    let terms = repo.terms_for_post(id).await.expect("读取术语失败");
+    assert!(
+        terms.iter().all(|term| term.taxonomy != "post_format"),
+        "post_format 术语不应出现在文章术语列表里"
+    );
+
+    // 未提交格式（`None`）时更新不清格式：关系按 taxonomy 保住。
+    let mut update = base("reg-format-post", None);
+    update.title = "格式样本文章（改标题）".to_string();
+    repo.update_post(id, &update).await.expect("更新失败");
+    assert_eq!(
+        repo.post_format(id).await.expect("更新后读取格式失败"),
+        Some("quote".to_string()),
+        "只改标题不应丢掉既有格式"
+    );
+
+    // 未知 slug 按 `set_post_format()` 收敛为标准格式。
+    repo.update_post(id, &base("reg-format-post", Some("podcast")))
+        .await
+        .expect("写入未知格式不应报错");
+    assert_eq!(repo.post_format(id).await.expect("读取格式失败"), None);
+
+    // 再设一次格式，然后用空串显式清空。
+    repo.set_post_format(id, "gallery")
+        .await
+        .expect("直接设格式失败");
+    assert_eq!(
+        repo.post_format(id).await.expect("读取格式失败"),
+        Some("gallery".to_string())
+    );
+    repo.set_post_format(id, "").await.expect("清除格式失败");
+    assert_eq!(repo.post_format(id).await.expect("读取格式失败"), None);
+
+    repo.delete_post_permanently(id)
+        .await
+        .expect("清理临时文章失败");
+}
+
+#[tokio::test]
 async fn post_slug_gets_unique_suffix_on_conflict() {
     let repo = sqlite_repo().await;
 
@@ -2453,6 +2534,7 @@ async fn post_slug_gets_unique_suffix_on_conflict() {
         thumbnail_id: None,
         scheduled_at: None,
         password: None,
+        format: None,
     };
 
     let id_a = repo
@@ -2498,6 +2580,7 @@ async fn post_slug_gets_unique_suffix_on_conflict() {
         thumbnail_id: None,
         scheduled_at: None,
         password: None,
+        format: None,
     };
     let id_chinese = repo.upsert_post(&chinese).await.expect("中文标题新建失败");
     let slug_chinese = repo.get_post_by_id(id_chinese).await.unwrap().unwrap().slug;
@@ -2527,6 +2610,7 @@ async fn post_slug_gets_unique_suffix_on_conflict() {
         thumbnail_id: None,
         scheduled_at: None,
         password: None,
+        format: None,
     };
     let id_empty = repo.upsert_post(&punct).await.expect("纯标点标题新建失败");
     let slug_empty = repo.get_post_by_id(id_empty).await.unwrap().unwrap().slug;
@@ -2563,6 +2647,7 @@ async fn post_thumbnail_can_be_attached_replaced_unbound_and_rejected() {
         thumbnail_id,
         scheduled_at: None,
         password: None,
+        format: None,
     };
 
     // 新建文章挂封面到样例附件 6。
@@ -2692,6 +2777,7 @@ async fn search_keyword_with_injection_vector_is_treated_as_literal() {
         thumbnail_id: None,
         scheduled_at: None,
         password: None,
+        format: None,
     };
     let id = repo
         .upsert_post(&req)
@@ -3056,6 +3142,7 @@ async fn publish_due_future_posts_converts_only_due_posts() {
         thumbnail_id: None,
         scheduled_at: None,
         password: None,
+        format: None,
     };
 
     let due_id = repo
@@ -3150,6 +3237,7 @@ async fn scheduled_status_converts_local_input_to_utc_post_date() {
         thumbnail_id: None,
         scheduled_at: scheduled.map(str::to_string),
         password: None,
+        format: None,
     };
 
     // 未来时刻：状态保持 future，post_date 存换算后的 UTC。
@@ -3238,6 +3326,7 @@ async fn update_post_reschedules_future_and_publishes_when_due() {
         thumbnail_id: None,
         scheduled_at: scheduled.map(str::to_string),
         password: None,
+        format: None,
     };
 
     let id = repo
@@ -3375,6 +3464,7 @@ async fn admin_post_filter_narrows_list_and_count_consistently() {
         thumbnail_id: None,
         scheduled_at: None,
         password: None,
+        format: None,
     };
     let category_id = repo
         .list_admin_terms(Some("category"))
@@ -3610,6 +3700,7 @@ async fn admin_user_filter_paginates_and_delete_reassigns_posts() {
             thumbnail_id: None,
             scheduled_at: None,
             password: None,
+            format: None,
         })
         .await
         .expect("新建待转移文章失败");
@@ -3679,6 +3770,7 @@ async fn trash_sweep_only_picks_expired_trash_and_clears_old_spam() {
         thumbnail_id: None,
         scheduled_at: None,
         password: None,
+        format: None,
     };
 
     let expired = repo

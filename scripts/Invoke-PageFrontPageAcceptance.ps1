@@ -116,7 +116,7 @@ INSERT INTO ${TablePrefix}posts (
 
     # 4. 博客页守卫：HTML 渲染文章列表
     $blogHtml = Invoke-WebRequest -UseBasicParsing "$BaseUrl/$tempSlug"
-    $blogIsList = $blogHtml.Content -match 'article class="post"'
+    $blogIsList = $blogHtml.Content -match 'article class="post format-'
     $blogHasMarker = $blogHtml.Content -match $tempMarker
     Assert-True ($blogHtml.StatusCode -eq 200) "博客页 HTML 状态 200（实际 $($blogHtml.StatusCode)）"
     Assert-True $blogIsList "博客页 slug 渲染文章列表（命中文章条目）"
@@ -130,13 +130,13 @@ INSERT INTO ${TablePrefix}posts (
 
     # 6. 既有静态页面：仍渲染静态页，不进入文章列表
     $staticPage = Invoke-WebRequest -UseBasicParsing "$BaseUrl/$ExistingPageSlug"
-    $staticIsList = $staticPage.Content -match 'article class="post"'
+    $staticIsList = $staticPage.Content -match 'article class="post format-'
     Assert-True ($staticPage.StatusCode -eq 200) "既有静态页状态 200（实际 $($staticPage.StatusCode)）"
     Assert-True (-not $staticIsList) "既有静态页不进入文章列表"
 
     # 7. 首页：按 page_on_front 渲染静态页，不渲染文章列表
     $front = Invoke-WebRequest -UseBasicParsing "$BaseUrl/"
-    $frontIsList = $front.Content -match 'article class="post"'
+    $frontIsList = $front.Content -match 'article class="post format-'
     Assert-True ($front.StatusCode -eq 200) "首页状态 200（实际 $($front.StatusCode)）"
     Assert-True (-not $frontIsList) "静态首页渲染既有页面，不渲染文章列表"
 
